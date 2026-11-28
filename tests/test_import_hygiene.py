@@ -35,9 +35,9 @@ def _imported_module_names(tree: ast.AST) -> set[str]:
             first = node.args[0]
             if not (isinstance(first, ast.Constant) and isinstance(first.value, str)):
                 continue
-            if (isinstance(node.func, ast.Name) and node.func.id == "__import__") or (
-                isinstance(node.func, ast.Attribute) and node.func.attr == "import_module"
-            ):
+            if (
+                isinstance(node.func, ast.Name) and node.func.id in {"__import__", "import_module"}
+            ) or (isinstance(node.func, ast.Attribute) and node.func.attr == "import_module"):
                 names.add(first.value)
     return names
 
@@ -72,6 +72,7 @@ def test_production_imports_are_stdlib_local_or_declared_runtime_dependencies():
         ("import gateway.run", "gateway"),
         ("import run_agent", "run_agent"),
         ('importlib.import_module("hermes_cli.main")', "hermes_cli"),
+        ('from importlib import import_module\nimport_module("hermes_cli.main")', "hermes_cli"),
         ('__import__("agent.loop")', "agent"),
     ],
 )

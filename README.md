@@ -357,7 +357,7 @@ hermesd --no-color
 hermesd --version
 
 # Write a one-shot overview snapshot outside the Hermes home
-hermesd --snapshot-file /tmp/hermesd.txt
+hermesd --snapshot-file "$HOME/.cache/hermesd/overview.txt"
 
 # Export a single panel detail snapshot
 hermesd --snapshot-panel 10

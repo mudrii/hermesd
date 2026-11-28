@@ -61,8 +61,9 @@ A tag is publish-eligible only when all of the following hold:
    refuses publication.
 3. Tag/package-version/changelog agreement (checked in `release-build`),
    with wheel/sdist smoke installs executed against isolated copies of the
-   built artifacts and SHA-256 digests (`SHA256SUMS.txt`) verified before
-   upload and again in `pypi-publish` prior to publication.
+   built artifacts and SHA-256 digests (`wheel-sha256` / `sdist-sha256` job
+   outputs) verified before upload and again in `pypi-publish` prior to
+   publication.
 4. The `pypi` GitHub environment accepts only `v*` tag refs. Publication uses
    OIDC trusted publishing after the eligibility and release-test jobs succeed.
 

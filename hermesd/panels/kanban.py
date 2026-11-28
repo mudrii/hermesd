@@ -360,11 +360,17 @@ def _task_table(tasks: list[KanbanTaskSummary], theme: Theme, *, now: float) -> 
             if task.breaker_tripped
             else str(task.consecutive_failures)
         )
-        title_cell = escape(task.title)
         err_text = truncate_terminal_text(task.last_failure_error, 80)
+        title_cell: Text | str
         if err_text:
-            err_markup = f"[{theme.ui_error}]{escape(err_text)}[/]"
-            title_cell = f"{title_cell}\n{err_markup}" if title_cell else err_markup
+            title_cell = Text()
+            clean_title = sanitize_terminal_text(task.title)
+            if clean_title:
+                title_cell.append(clean_title)
+                title_cell.append("\n")
+            title_cell.append(err_text, style=theme.ui_error)
+        else:
+            title_cell = Text(sanitize_terminal_text(task.title))
         table.add_row(
             escape(task.task_id),
             escape(task.status),
@@ -429,4 +435,4 @@ def _task_metadata_table(
 def _age_label(timestamp: int, now: float) -> str:
     if timestamp <= 0:
         return "—"
-    return fmt_age_seconds(int(now) - timestamp)
+    return fmt_age_seconds(now - timestamp)

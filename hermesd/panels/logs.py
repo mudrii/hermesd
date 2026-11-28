@@ -138,7 +138,8 @@ def _detail_available_rows(
         # Position indicator row: [a-b/total] ↑ ↓ j/k scroll
         pos_line = Text(f" [{filtered_count}-{filtered_count}/{filtered_count}] ↑ ↓ j/k scroll")
         chrome += _wrapped_rows(pos_line, inner)
-    return max(_MIN_DETAIL_VISIBLE_LOG_LINES, detail_height - chrome)
+    avail = detail_height - chrome
+    return avail if avail >= 1 else _MIN_DETAIL_VISIBLE_LOG_LINES
 
 
 def _compute_log_window(

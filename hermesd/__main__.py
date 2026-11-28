@@ -254,7 +254,14 @@ def main(argv: list[str] | None = None) -> None:
                         "Error: --snapshot-file must not write under hermes home", file=sys.stderr
                     )
                     sys.exit(1)
-                _write_snapshot_file(output_path, snapshot_text)
+                try:
+                    _write_snapshot_file(output_path, snapshot_text)
+                except OSError as exc:
+                    print(
+                        f"Error: failed to write --snapshot-file {output_path}: {exc}",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
             else:
                 if args.snapshot_format == "json":
                     print(snapshot_text)

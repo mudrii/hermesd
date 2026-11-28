@@ -209,7 +209,7 @@ from hermesd.collect.operations import (
     _live_log_tail,
     _moa_latest_record_summary,
     _model_cache_counts,
-    _pending_record_created_at_strict,
+    _pending_record_created_at,
     _read_checkpoint_prune_marker,
     _read_corrupt_ledger_marker,
     _read_delegation_live_manifests,
@@ -2439,7 +2439,9 @@ class Collector:
             all_readable = True
             for path in candidate_paths:
                 data = self._read_json_cached(path)
-                if self._file_cache.last_read_was_stale(path):
+                if self._file_cache.last_read_was_stale(path) or (
+                    not data and _exists_strict(path)
+                ):
                     all_readable = False
                 elif data:
                     rows.append(_receipt_history_row(data))
@@ -2496,7 +2498,14 @@ class Collector:
                     lpid = 0 if isinstance(raw_pid, bool) else _coerce_int(raw_pid)
                     if lpid > 0 and self._pid_exists(lpid):
                         return lpid
-            except (ValueError, json.JSONDecodeError, ProcessLookupError, PermissionError, OSError):
+            except (
+                ValueError,
+                RecursionError,
+                json.JSONDecodeError,
+                ProcessLookupError,
+                PermissionError,
+                OSError,
+            ):
                 pass
         return None
 
@@ -3717,7 +3726,7 @@ class Collector:
             and not boards_dir.is_symlink()
             and _path_resolves_under(boards_dir, self._paths.root_home)
         ):
-            for board_dir in sorted(boards_dir.iterdir()):
+            for board_dir in sorted(islice(boards_dir.iterdir(), _BOUNDED_SCAN_LIMIT)):
                 db_path = board_dir / "kanban.db"
                 if (
                     not board_dir.is_dir()
@@ -3874,7 +3883,7 @@ class Collector:
             return None
         return frozenset(
             entry.name
-            for entry in profiles_dir.iterdir()
+            for entry in islice(profiles_dir.iterdir(), _BOUNDED_SCAN_LIMIT)
             if entry.is_dir()
             and not entry.is_symlink()
             and _path_resolves_under(entry, profiles_dir)
@@ -4169,7 +4178,7 @@ class Collector:
             return self._signature_cached(
                 "pending-created-at",
                 path,
-                lambda: _pending_record_created_at_strict(path, home),
+                lambda: _pending_record_created_at(path, home),
             )
         except OSError:
             return None
@@ -4215,6 +4224,17 @@ class Collector:
             journal_mode=self._cached_journal_mode,
         )
 
+    def _cached_snapshot_manifest(self, snap: Path, home: Path) -> dict[str, Any]:
+        """Signature-cached snapshot manifest that never caches transient OSError."""
+        try:
+            return self._signature_cached(
+                "snapshot-manifest",
+                snap / "manifest.json",
+                lambda: _snapshot_manifest_update(snap, home, strict=True),
+            )
+        except OSError:
+            return {}
+
     def _with_state_snapshots(self, operations: OperationsState) -> OperationsState:
         return operations.model_copy(
             update=_read_state_snapshots(
@@ -4222,11 +4242,7 @@ class Collector:
                 self._paths.root_home,
                 now=self._clock(),
                 size_cache=self._tree_size_cache,
-                manifest_reader=lambda snap, home: self._signature_cached(
-                    "snapshot-manifest",
-                    snap / "manifest.json",
-                    lambda: _snapshot_manifest_update(snap, home),
-                ),
+                manifest_reader=self._cached_snapshot_manifest,
             )
         )
 
@@ -4979,8 +4995,8 @@ class Collector:
             )
         if cache_path.is_symlink() or not _path_resolves_under(cache_path, self._paths.root_home):
             raise RuntimeError(f"unsafe plugin catalog cache: {cache_path.name}")
-        raw_catalog = self._read_json_reporting_stale(cache_path)
         sig = _file_signature(cache_path)
+        raw_catalog = self._read_json_reporting_stale(cache_path)
         cached_catalog = self._plugin_catalog_cache
         if cached_catalog is not None and sig is not None and cached_catalog[0] == sig:
             indexed = cached_catalog[1]
@@ -5143,8 +5159,8 @@ class Collector:
             requires = ""
         else:
             name = str(raw.get("name") or plugin_dir.name)
-            version = str(raw.get("version") or "")
-            description = str(raw.get("description") or "")
+            version = _excerpt(raw.get("version") or "", 64)
+            description = _excerpt(raw.get("description") or "", 200)
             kind = resolve_plugin_kind(
                 raw.get("kind"),
                 self._plugin_init_source(plugin_dir),
@@ -5525,7 +5541,7 @@ class Collector:
             return ProfilesState()
         profiles = [
             self._summarize_profile(profile_dir.name, profile_dir)
-            for profile_dir in sorted(profiles_dir.iterdir())
+            for profile_dir in sorted(islice(profiles_dir.iterdir(), _BOUNDED_SCAN_LIMIT))
             if profile_dir.is_dir()
             and not profile_dir.is_symlink()
             and _path_resolves_under(profile_dir, profiles_dir)

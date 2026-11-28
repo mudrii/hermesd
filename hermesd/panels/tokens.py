@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import rich.box
 from rich.console import Group, RenderableType
 from rich.panel import Panel
@@ -38,7 +40,8 @@ def _fmt_cost(value: float, *, estimated: bool) -> str:
 
     Routes through fmt_usd so negatives render as -$x.xx (not $-x.xx).
     """
-    return f"~{fmt_usd(value)}" if estimated else fmt_usd(value)
+    rendered = fmt_usd(value)
+    return f"~{rendered}" if estimated and rendered != "—" else rendered
 
 
 def render_tokens(state: DashboardState, theme: Theme, detail: bool = False) -> Panel:
@@ -395,7 +398,7 @@ def _windows_table(analytics: TokenAnalytics, theme: Theme, estimated: bool) -> 
             str(window.session_count),
             fmt_tokens(window.input_tokens),
             fmt_tokens(window.output_tokens),
-            f"{window.cache_ratio * 100:.0f}%",
+            f"{window.cache_ratio * 100:.0f}%" if math.isfinite(window.cache_ratio) else "—",
             _fmt_cost(window.total_cost_usd, estimated=win_est),
         )
     return windows

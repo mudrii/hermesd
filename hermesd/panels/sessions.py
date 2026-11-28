@@ -325,8 +325,9 @@ def _sessions_table(sessions: list[SessionInfo], theme: Theme) -> Table:
             sid.append(f"{_PIN_MARKER} ", style=theme.ui_accent)
         sid.append(tail_terminal_text(s.session_id, 8))
         cost_estimated = not _is_cost_authoritative(s)
+        rendered_cost = fmt_usd(_display_cost(s))
         cost_label = (
-            f"~{fmt_usd(_display_cost(s))}" if cost_estimated else fmt_usd(_display_cost(s))
+            f"~{rendered_cost}" if cost_estimated and rendered_cost != "—" else rendered_cost
         )
         table.add_row(
             sid,

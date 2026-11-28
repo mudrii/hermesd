@@ -105,7 +105,10 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
     summary.add_row("Run", escape(cur.stamp) if cur.stamp else "—")
     if cur.started_at:
         summary.add_row("Started", escape(cur.started_at))
-    summary.add_row("Duration", f"{cur.duration_seconds:.1f}s")
+    summary.add_row(
+        "Duration",
+        f"{cur.duration_seconds:.1f}s" if math.isfinite(cur.duration_seconds) else "—",
+    )
     summary.add_row("Model", escape(cur.model) if cur.model else "—")
     summary.add_row("Provider", escape(cur.provider) if cur.provider else "—")
     summary.add_row("Skills", _delta_label(cur))
@@ -304,6 +307,7 @@ def _scheduler_table(cur: CuratorRun, theme: Theme) -> Table:
         "Last Duration",
         f"{cur.last_run_duration_seconds:.1f}s"
         if cur.last_run_duration_seconds is not None
+        and math.isfinite(cur.last_run_duration_seconds)
         else "—",
     )
     return table

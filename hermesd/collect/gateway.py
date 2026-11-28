@@ -32,6 +32,7 @@ from hermesd.collect.common import (
     _coerce_finite_float_or_none,
     _coerce_float,
     _coerce_int,
+    _coerce_pid,
     _excerpt,
     _file_size,
     _iso_to_epoch,
@@ -533,7 +534,7 @@ def _loop_tick_probe_plan(
     """
     if not running or not heartbeat:
         return None
-    pid = _coerce_int(heartbeat.get("pid"))
+    pid = _coerce_pid(heartbeat.get("pid"))
     if pid <= 0 or gateway_pid <= 0 or pid != gateway_pid:
         return None
     raw_armed = heartbeat.get("loop_tick_socket")
@@ -658,7 +659,7 @@ def _lifecycle_status(data: JsonMapping, pid_exists: Callable[[int], bool]) -> _
     if not data:
         return _LifecycleStatus()
     phase = str(data.get("phase") or "")
-    pid = _coerce_int(data.get("pid"))
+    pid = _coerce_pid(data.get("pid"))
     return _LifecycleStatus(
         phase=phase,
         last_exit_code=_optional_int(data.get("exit_code")),

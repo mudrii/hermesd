@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat as stat_mod
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -96,6 +97,7 @@ class LastGoodFileCache:
             load_errors=(OSError, UnicodeError, yaml.YAMLError, RecursionError),
             is_valid=_is_json_mapping,
             default_factory=dict,
+            follow_symlinks=follow_symlinks,
         )
 
     def _cached_read(
@@ -108,20 +110,27 @@ class LastGoodFileCache:
         load_errors: tuple[type[Exception], ...],
         is_valid: Callable[[object], TypeGuard[T]],
         default_factory: Callable[[], T],
+        *,
+        follow_symlinks: bool = False,
     ) -> T:
         with self._lock:
             key = str(path)
             try:
-                stat = path.stat()
+                stat = path.stat() if follow_symlinks else path.lstat()
             except FileNotFoundError:
                 # The source is gone, not transiently unreadable: evict rather
                 # than serve a deleted file's value forever.
                 signatures.pop(key, None)
                 bad_signatures.pop(key, None)
                 values.pop(key, None)
-                self._stale_reads[key] = False
+                self._stale_reads.pop(key, None)
                 return default_factory()
             except OSError:
+                return self._stale(key, values, default_factory)
+            if not follow_symlinks and stat_mod.S_ISLNK(stat.st_mode):
+                # A symlink where a regular file is expected (including a
+                # dangling symlink swapped in place of a previously good file)
+                # must not follow the target or silently evict last-good state.
                 return self._stale(key, values, default_factory)
             signature = _signature(stat)
             if signatures.get(key) == signature and key in values:
@@ -156,7 +165,8 @@ class LastGoodFileCache:
                 self._trim_dict(bad_signatures)
                 return self._stale(key, values, default_factory)
             try:
-                post_read_signature = _signature(path.stat())
+                post_stat = path.stat() if follow_symlinks else path.lstat()
+                post_read_signature = _signature(post_stat)
             except OSError:
                 post_read_signature = signature
             if post_read_signature != signature:

@@ -246,7 +246,7 @@ def _read_json_object(path: Path, root: Path) -> dict[str, Any]:
         raise RuntimeError(f"{path.name} is present but could not be read")
     try:
         decoded = json.loads(text)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise RuntimeError(f"{path.name} is not valid JSON") from exc
     if not isinstance(decoded, dict):
         raise RuntimeError(f"{path.name} is not a JSON object")

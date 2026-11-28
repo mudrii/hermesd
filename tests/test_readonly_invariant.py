@@ -170,10 +170,18 @@ def test_live_wal_databases_do_not_mutate_hermes_home(tmp_path: Path):
             _open_live_wal_db(
                 home / "kanban.db",
                 "CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, status TEXT, "
-                "assignee TEXT, updated_at INTEGER, created_at INTEGER);"
-                "CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, status TEXT);"
-                "INSERT INTO tasks VALUES ('t1', 'task', 'in_progress', 'bot', 100, 100);"
-                "INSERT INTO task_runs VALUES (1, 't1', 'running');",
+                "assignee TEXT, updated_at INTEGER, created_at INTEGER, started_at INTEGER, "
+                "last_heartbeat_at INTEGER, claim_expires INTEGER, current_run_id INTEGER, "
+                "worker_pid INTEGER, consecutive_failures INTEGER, last_failure_error TEXT);"
+                "CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, status TEXT, "
+                "profile TEXT, outcome TEXT, worker_pid INTEGER, started_at INTEGER, "
+                "ended_at INTEGER, error TEXT, summary TEXT);"
+                "CREATE TABLE task_events (id INTEGER PRIMARY KEY, task_id TEXT, created_at INTEGER);"
+                "CREATE TABLE task_comments (id INTEGER PRIMARY KEY, task_id TEXT, body TEXT);"
+                "INSERT INTO tasks VALUES ('t1', 'task', 'in_progress', 'bot', 100, 100, "
+                "100, 100, NULL, 1, 0, 0, '');"
+                "INSERT INTO task_runs VALUES (1, 't1', 'running', 'default', '', 0, 100, "
+                "NULL, '', '');",
             )
         )
         conns.append(
@@ -221,17 +229,20 @@ def test_live_wal_databases_do_not_mutate_hermes_home(tmp_path: Path):
         conns.append(
             _open_live_wal_db(
                 home / "cron" / "executions.db",
-                "CREATE TABLE executions (execution_id TEXT PRIMARY KEY, job_id TEXT, "
-                "status TEXT, started_at REAL);"
-                "INSERT INTO executions VALUES ('e1', 'j1', 'completed', 1700000000.0);",
+                "CREATE TABLE executions (id INTEGER PRIMARY KEY, execution_id TEXT, "
+                "job_id TEXT, job_name TEXT, status TEXT, claimed_at TEXT, "
+                "finished_at TEXT, error TEXT);"
+                "INSERT INTO executions VALUES (1, 'e1', 'j1', 'daily', 'completed', "
+                "'2026-11-28T00:00:00Z', '2026-11-28T00:01:00Z', NULL);",
             )
         )
         conns.append(
             _open_live_wal_db(
                 home / "cron" / "deliveries.db",
-                "CREATE TABLE deliveries (id INTEGER PRIMARY KEY, execution_id TEXT, "
-                "status TEXT, created_at REAL);"
-                "INSERT INTO deliveries VALUES (1, 'e1', 'pending', 1700000000.0);",
+                "CREATE TABLE deliveries (execution_id TEXT PRIMARY KEY, status TEXT, "
+                "for_failure INTEGER, created_at TEXT, finished_at TEXT, error TEXT);"
+                "INSERT INTO deliveries VALUES ('e1', 'pending', 0, "
+                "'2026-11-28T00:00:00Z', NULL, NULL);",
             )
         )
         # Confirm live WAL sidecars actually exist before snapshotting the manifest.
@@ -243,11 +254,14 @@ def test_live_wal_databases_do_not_mutate_hermes_home(tmp_path: Path):
         try:
             state = collector.collect()
             collector.collect()
+            assert state.health.failed_sources == []
             assert collector.search_session_ids_by_message("hello") == {"s1"}
             assert state.operations.response_store_present is True
             assert state.operations.projects_db_present is True
             assert state.operations.hosted_rooms.db_present is True
             assert state.operations.api_runs.db_present is True
+            assert state.cron_executions.db_present is True
+            assert state.cron_deliveries.db_present is True
         finally:
             collector.close()
 

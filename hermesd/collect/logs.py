@@ -274,12 +274,12 @@ class IncrementalLogScanner:
         if self._out_of_order:
             for key, events in list(self._events.items()):
                 self._events[key] = deque(
-                    (when for when in events if when >= cutoff),
+                    sorted(when for when in events if when >= cutoff),
                     maxlen=_LOG_HEALTH_MAX_EVENTS_PER_BUCKET,
                 )
             for sig, events in list(self._signatures.items()):
                 self._signatures[sig] = deque(
-                    (when for when in events if when >= cutoff),
+                    sorted(when for when in events if when >= cutoff),
                     maxlen=_LOG_HEALTH_MAX_EVENTS_PER_BUCKET,
                 )
             self._out_of_order = False

@@ -127,7 +127,7 @@ Test categories:
 - `test_formatting.py` — shared panel formatting helpers
 - `test_main.py` — CLI argument parsing, snapshot modes, signal exit codes
 - `test_app.py` / `test_app_extended.py` / `test_app_input.py` / `test_detail_render_cache.py` — TUI key handling, input thread, layout, detail viewport cache, lifecycle
-- `test_panels.py` / `test_panels_extended.py` / `test_phase4_resilience.py` / `test_phase5_panels_tui.py` — cross-panel rendering (compact + detail) and audit regression suites
+- `test_panels.py` / `test_panels_extended.py` / `test_phase4_resilience.py` / `test_phase5_panels_tui.py` / `test_audit_remediation_bdd.py` — cross-panel rendering (compact + detail) and BDD/TDD audit remediation suites
 - `test_<panel>_panel.py` — one file per panel (`gateway`, `sessions`, `tokens`, `tools`, `config`, `cron`, `skills`, `logs`, `profiles`, `memory`, `kanban`, `operations`, `curator`), plus `test_gateway_panel_sync.py` for the gateway degraded, migration, memory, dead-target and restart-backlog views
 - `test_markup_safety.py` / `test_unicode_rendering.py` — Rich markup escaping, secret-redaction safety and CJK/wide-character rendering across every panel
 - `test_*_resilience.py` (`collector`, `db`, `gateway`, `curator`, `domain_collector`) — every test injects an error and asserts the next read returns last-good data

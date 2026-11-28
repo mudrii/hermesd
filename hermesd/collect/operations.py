@@ -719,7 +719,11 @@ def _cached_process_receipt(
                 "finished_age_seconds": _age_seconds(mtime, now),
             }
         )
-    parsed = _process_receipt_with_started(path, home, mtime=mtime, now=now)
+    try:
+        parsed = _process_receipt_with_started(path, home, mtime=mtime, now=now)
+    except OSError:
+        # Never cache transient I/O errors (e.g. PermissionError) under sig.
+        return None
     started_at, receipt = (None, None) if parsed is None else parsed
     if sig is not None:
         if len(cache) >= _MAX_PROCESS_RECEIPT_CACHE:
@@ -737,14 +741,17 @@ def _process_receipt_from_file(
     can legitimately approach 200 KiB of output, so refusing at the shared cap
     keeps a worst-case file from being read whole while counting it above.
     """
-    parsed = _process_receipt_with_started(path, home, mtime=mtime, now=now)
+    try:
+        parsed = _process_receipt_with_started(path, home, mtime=mtime, now=now)
+    except OSError:
+        return None
     return None if parsed is None else parsed[1]
 
 
 def _process_receipt_with_started(
     path: Path, home: Path, *, mtime: float, now: float
 ) -> tuple[float | None, ProcessReceipt] | None:
-    data = _json_object_capped(_read_text_capped(path, home), max_bytes=_MAX_TEXT_READ_BYTES)
+    data = _json_object_capped(_read_text_capped_strict(path, home), max_bytes=_MAX_TEXT_READ_BYTES)
     if data is None:
         return None
     output = str(data.get("output") or "")
@@ -954,15 +961,28 @@ def _snapshot_text_list(value: object) -> list[str]:
     ]
 
 
-def _snapshot_manifest_update(snapshot: Path, home: Path) -> dict[str, Any]:
+def _snapshot_manifest_update(
+    snapshot: Path,
+    home: Path,
+    *,
+    strict: bool = False,
+) -> dict[str, Any]:
     """Fields from one quick snapshot's ``manifest.json``; {} when absent or torn.
 
     Upstream writes it last into the staging dir before the rename
     (``hermes_cli/backup.py:1271-1276``). ``files`` is never read: the counts
     are enough, and the list names every copied file.
     """
+    manifest_path = snapshot / "manifest.json"
+    if strict:
+        try:
+            raw_text = _read_text_capped_strict(manifest_path, home)
+        except FileNotFoundError:
+            return {}
+    else:
+        raw_text = _read_text_capped(manifest_path, home)
     data = _json_object_capped(
-        _read_text_capped(snapshot / "manifest.json", home),
+        raw_text,
         max_bytes=_SNAPSHOT_MANIFEST_MAX_BYTES,
     )
     if data is None:
@@ -1266,24 +1286,11 @@ _MAX_PENDING_SUBSYSTEMS = 16
 
 
 def _pending_record_created_at(path: Path, home: Path) -> float | None:
-    """``created_at`` of one staged record, None when unreadable or absent.
+    """``created_at`` of one staged record, propagating I/O errors so callers don't cache them.
 
     The record carries the full staged ``payload`` (``tools/write_approval.py:
     71-86``); it is parsed only to reach ``created_at`` and never retained.
     """
-    try:
-        text = _read_text_capped_strict(path, home)
-    except OSError:
-        return None
-    data = _json_object_capped(text, max_bytes=_MAX_TEXT_READ_BYTES)
-    if data is None:
-        return None
-    created_at = _coerce_float(data.get("created_at"))
-    return created_at if created_at > 0 else math.nan
-
-
-def _pending_record_created_at_strict(path: Path, home: Path) -> float | None:
-    """Like ``_pending_record_created_at``, propagating I/O errors so callers don't cache them."""
     data = _json_object_capped(_read_text_capped_strict(path, home), max_bytes=_MAX_TEXT_READ_BYTES)
     if data is None:
         return None

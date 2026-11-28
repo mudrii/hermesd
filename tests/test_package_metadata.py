@@ -11,7 +11,7 @@ SETUP_UV_ACTION = "astral-sh/setup-uv"
 UPLOAD_ARTIFACT_ACTION = "actions/upload-artifact"
 DOWNLOAD_ARTIFACT_ACTION = "actions/download-artifact"
 PYPI_PUBLISH_ACTION = "pypa/gh-action-pypi-publish"
-UV_VERSION = "0.12.10"
+UV_VERSION = "0.13.10"
 
 
 def test_docker_includes_and_smokes_git_checkpoint_support():

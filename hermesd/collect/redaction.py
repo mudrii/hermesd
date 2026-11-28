@@ -141,17 +141,21 @@ def _redact_secret_url_path(host: str, path: str) -> str:
     return path
 
 
-def _redact_url_value(value: str) -> str:
-    if "://" in value:
-        return _redact_secret_url(value)
-    if "%3a%2f%2f" in value.lower():
-        decoded = unquote_plus(value)
-        if "://" in decoded:
-            return _redact_secret_url(decoded)
+_MAX_URL_REDACT_DEPTH = 8
+
+
+def _redact_url_value(value: str, *, _depth: int = 0) -> str:
+    if _depth < _MAX_URL_REDACT_DEPTH:
+        if "://" in value:
+            return _redact_secret_url(value, _depth=_depth + 1)
+        if "%3a%2f%2f" in value.lower():
+            decoded = unquote_plus(value)
+            if "://" in decoded:
+                return _redact_secret_url(decoded, _depth=_depth + 1)
     return _redact_bare_credentials(value, token_start=True)
 
 
-def _redact_url_fragment(fragment: str) -> str:
+def _redact_url_fragment(fragment: str, *, _depth: int = 0) -> str:
     if not fragment:
         return ""
     if "=" in fragment:
@@ -161,25 +165,27 @@ def _redact_url_fragment(fragment: str) -> str:
             if sep and _is_secret_url_query_key(unquote_plus(key)):
                 pairs.append(f"{key}=[REDACTED]")
             elif sep:
-                pairs.append(f"{key}={_redact_url_value(item_value)}")
+                pairs.append(f"{key}={_redact_url_value(item_value, _depth=_depth)}")
             else:
-                pairs.append(_redact_url_value(pair))
+                pairs.append(_redact_url_value(pair, _depth=_depth))
         return "&".join(pairs)
-    return _redact_url_value(fragment)
+    return _redact_url_value(fragment, _depth=_depth)
 
 
-def _redact_secret_url(value: str) -> str:
+def _redact_secret_url(value: str, *, _depth: int = 0) -> str:
     if not value:
         return ""
+    if _depth >= _MAX_URL_REDACT_DEPTH:
+        return _redact_bare_credentials(value, token_start=True)
     try:
         parts = urlsplit(value)
     except ValueError:
-        return _redact_malformed_url(value)
+        return _redact_malformed_url(value, _depth=_depth)
     if not parts.scheme or not parts.netloc:
         return value
     parts = parts._replace(
         path=_redact_secret_url_path(parts.hostname or "", parts.path),
-        fragment=_redact_url_fragment(parts.fragment),
+        fragment=_redact_url_fragment(parts.fragment, _depth=_depth),
     )
     netloc = parts.netloc
     if parts.username or parts.password:
@@ -197,22 +203,22 @@ def _redact_secret_url(value: str) -> str:
     if not query_pairs:
         return urlunsplit(parts._replace(netloc=netloc))
     redacted_query = "&".join(
-        f"{key}={'[REDACTED]' if _is_secret_url_query_key(key) else _redact_url_value(item_value)}"
+        f"{key}={'[REDACTED]' if _is_secret_url_query_key(key) else _redact_url_value(item_value, _depth=_depth)}"
         for key, item_value in query_pairs
     )
     return urlunsplit(parts._replace(netloc=netloc, query=redacted_query))
 
 
-def _redact_malformed_query_pair(pair: str) -> str:
+def _redact_malformed_query_pair(pair: str, *, _depth: int = 0) -> str:
     key, sep, item_value = pair.partition("=")
     if sep and _is_secret_url_query_key(unquote_plus(key)):
         return f"{key}=[REDACTED]"
     if sep:
-        return f"{key}={_redact_url_value(item_value)}"
-    return _redact_url_value(pair)
+        return f"{key}={_redact_url_value(item_value, _depth=_depth)}"
+    return _redact_url_value(pair, _depth=_depth)
 
 
-def _redact_malformed_url(value: str) -> str:
+def _redact_malformed_url(value: str, *, _depth: int = 0) -> str:
     # urlsplit failed (e.g. an unmatched IPv6 bracket); strip credentials with
     # bounded string ops so userinfo, secret paths, query params, and fragments
     # never pass through.
@@ -232,7 +238,7 @@ def _redact_malformed_url(value: str) -> str:
     rest = value[path_start:]
     frag_sep = rest.find("#")
     if frag_sep >= 0:
-        fragment = _redact_url_fragment(rest[frag_sep + 1 :])
+        fragment = _redact_url_fragment(rest[frag_sep + 1 :], _depth=_depth)
         rest = rest[:frag_sep]
     else:
         fragment = ""
@@ -240,7 +246,8 @@ def _redact_malformed_url(value: str) -> str:
     if query_start >= 0:
         path_part = _redact_secret_url_path(host_hint, rest[:query_start])
         redacted_pairs = [
-            _redact_malformed_query_pair(p) for p in rest[query_start + 1 :].split("&")
+            _redact_malformed_query_pair(p, _depth=_depth)
+            for p in rest[query_start + 1 :].split("&")
         ]
         rest = f"{path_part}?{'&'.join(redacted_pairs)}"
     else:
@@ -270,7 +277,7 @@ def _redact_secret_args(args: object) -> list[str]:
             arg.startswith("-")
             and not arg.startswith("--")
             and len(arg) > 2
-            and "=" not in arg
+            and arg[2] != "="
             and arg[1].lower() in _ATTACHED_SHORT_SECRET_FLAGS
             and not (arg[1].lower() == "p" and arg[2:].isdigit())
         ):
@@ -449,7 +456,7 @@ def _redact_secret_text_uncached(value: str) -> str:
         value,
     )
     redacted = re.sub(r"(?i)(bearer)\s+[^,\s]+", r"\1 [REDACTED]", redacted)
-    return _redact_text_fields(_redact_bare_credentials(redacted, token_start=True))
+    return _redact_bare_credentials(_redact_text_fields(redacted), token_start=True)
 
 
 # Log tails, delegation goals and error excerpts are re-read unchanged on every

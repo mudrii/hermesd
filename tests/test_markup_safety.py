@@ -18,6 +18,7 @@ from hermesd.models import (
     ConfigBackupKind,
     ConfigSourceStamp,
     ConfigSummary,
+    ConversationGeneration,
     CredentialPoolEntry,
     CronBotChatReceipt,
     CronBotChatState,
@@ -55,6 +56,7 @@ from hermesd.models import (
     GatewayRouteState,
     GatewayState,
     GoalSummary,
+    HealthSummary,
     HookInfo,
     HostedRoomState,
     HostedRoomSummary,
@@ -165,9 +167,8 @@ def _state_for(panel_num: int) -> DashboardState:
                 served_profiles=[INJECT],
                 dead_target_count=1,
                 dead_targets=[DeadTargetSummary(platform=INJECT, reason=INJECT)],
-                serve_restart_obligations=[
-                    ServeRestartObligation(kind=INJECT, profile=INJECT, count=1)
-                ],
+                serve_restart_pending_count=1,
+                serve_restart_pending=[ServeRestartObligation(kind=INJECT, profile=INJECT)],
                 update_failures=[UpdateReceiptSummary(outcome=INJECT, failed_step=INJECT)],
                 gateway_backend_groups=[GatewayBackendGroup(profile=INJECT, host=INJECT)],
                 pending_deliveries=[
@@ -185,8 +186,12 @@ def _state_for(panel_num: int) -> DashboardState:
             ),
             migration=MigrationState(
                 manifest_present=True,
+                manifest_parsed=True,
+                manifest_schema_valid=True,
                 migrated_at=INJECT,
-                profiles=[MigrationProfileRecord(profile=INJECT, home=INJECT, service_kind=INJECT)],
+                secondaries=[
+                    MigrationProfileRecord(profile=INJECT, home=INJECT, service_kind=INJECT)
+                ],
             ),
             channels=ChannelDirectoryState(
                 platform_count=1,
@@ -285,6 +290,10 @@ def _state_for(panel_num: int) -> DashboardState:
                         was_auto_reset=True,
                     )
                 ],
+                generations=[
+                    ConversationGeneration(conversation_id=INJECT, generation=2, age_seconds=10.0)
+                ],
+                generation_total=1,
             ),
             terminal_sessions=TerminalSessionReadout(
                 sessions=[
@@ -299,7 +308,7 @@ def _state_for(panel_num: int) -> DashboardState:
         return DashboardState(
             sessions=[SessionInfo(session_id="sess_injection_tok", source=INJECT, model=INJECT)],
             token_analytics=TokenAnalytics(
-                windows=[TokenWindowSummary(label=INJECT, session_count=1, total_tokens=100)],
+                windows=[TokenWindowSummary(label=INJECT, session_count=1, input_tokens=100)],
                 by_model=[TokenBreakdown(label=INJECT, session_count=1)],
                 by_provider=[TokenBreakdown(label=INJECT, session_count=1)],
                 usage_source="session_model_usage",
@@ -316,17 +325,17 @@ def _state_for(panel_num: int) -> DashboardState:
                 ],
             ),
             usage_analytics=UsageAnalytics(
-                top_sessions=[
+                top_sessions_7d=[
                     TopSession(
                         session_id=INJECT,
                         title=INJECT,
                         source=INJECT,
                         model=INJECT,
-                        total_tokens=100,
+                        input_tokens=100,
                     )
                 ],
-                repos=[RepoActivity(repo_root=INJECT, session_count=1)],
-                daily=[DailyUsage(day=INJECT, session_count=1, total_tokens=100)],
+                repos=[RepoActivity(repo_root=INJECT, sessions_7d=1, sessions_30d=1)],
+                daily=[DailyUsage(day=INJECT, sessions=1, input_tokens=100)],
             ),
         )
     if panel_num == 4:  # Tools
@@ -612,7 +621,7 @@ def _state_for(panel_num: int) -> DashboardState:
                         stream="agent",
                         path=INJECT,
                         counters=[LogHealthCounter(key="err", label=INJECT, last_1h=1, last_24h=1)],
-                        top=[LogSignatureCount(signature=INJECT, count=1)],
+                        top=[LogSignatureCount(signature=INJECT, last_24h=1)],
                     )
                 ],
             )
@@ -1027,7 +1036,7 @@ def test_split_field_markup_recombination_is_inert() -> None:
                     databases=[
                         DatabaseJournal(
                             name="a[/bold",
-                            journal_mode="wal",
+                            journal_mode="",
                             error="bad]",
                         )
                     ]
@@ -1052,6 +1061,12 @@ def test_app_header_and_footer_sanitize_control_sequences(hermes_home) -> None:
         state = DashboardState(
             profile_mode_label="profile:x\x1b[2J\x1b]52;c;QUFB\x07\nline2",
             active_skin="ares\x1b[31m\nfoo",
+            health=HealthSummary(
+                total_sources=2,
+                ok_sources=1,
+                failed_sources=["src\x1b[2J\nboom"],
+                errors={"src": "err\x1b[31m\nline"},
+            ),
             runtime=RuntimeStatus(
                 banner="AGENT OFFLINE\x1b[2J\nboom",
                 estop_engaged=True,

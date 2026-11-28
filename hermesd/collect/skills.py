@@ -7,6 +7,7 @@ import math
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -340,13 +341,16 @@ def _usage_indicates_learned(metadata: dict[str, Any]) -> bool:
     )
 
 
+_LEARNED_SKILL_SCAN_LIMIT = 200
+
+
 def _learned_skill_names(skills_dir: Path) -> list[str]:
     learned_dir = skills_dir / "learned"
     if not learned_dir.is_dir() or learned_dir.is_symlink():
         return []
     return [
         skill_dir.name
-        for skill_dir in sorted(learned_dir.iterdir())
+        for skill_dir in sorted(islice(learned_dir.iterdir(), _LEARNED_SKILL_SCAN_LIMIT))
         if skill_dir.is_dir() and not skill_dir.is_symlink()
     ]
 

@@ -1026,7 +1026,10 @@ class DashboardApp:
             failed = ",".join(state.health.failed_sources[:3])
             if len(state.health.failed_sources) > 3:
                 failed = f"{failed},+{len(state.health.failed_sources) - 3}"
-            text.append(f" {failed}", style=f"{theme.banner_dim} on {bg}")
+            text.append(
+                f" {sanitize_single_line_text(failed)}",
+                style=f"{theme.banner_dim} on {bg}",
+            )
         text.append(
             f"   {spinner} {self._refresh_rate}s{stale}",
             style=f"{theme.session_border} on {bg}",

@@ -107,7 +107,6 @@ def test_split_field_rich_markup_injection_is_blocked() -> None:
             blocked_script_count=2,
             blocked_script_names=["[bold red", "evil.sh]"],
             db_recovery=DbRecoveryState(
-                artifacts_present=True,
                 retired_wal_count=1,
                 newest_retired_wal=RetiredWalGeneration(
                     manifest_present=True,

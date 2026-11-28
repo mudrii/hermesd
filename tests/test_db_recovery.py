@@ -755,7 +755,7 @@ def test_detail_renders_the_recovery_section() -> None:
     assert "Repair Ledger" in rendered
     assert "1 failed · budget 1/3 · last 2h ago" in rendered
     assert "Malformed Backups" in rendered
-    assert "2 · 1.5G · newest 3d ago" in rendered
+    assert "2 · 1.4 GB · newest 3d ago" in rendered
     assert "Retired WAL" in rendered
     assert "wal_generation_lost" in rendered
     assert "header_only" in rendered

@@ -52,7 +52,7 @@ class IdentityMemo(Generic[T]):
 
 def _same_key(cached: tuple[object, ...], key: tuple[object, ...]) -> bool:
     return len(cached) == len(key) and all(
-        old is new or (isinstance(old, str) and old == new)
+        old is new or (type(old) is type(new) and isinstance(old, (str, int)) and old == new)
         for old, new in zip(cached, key, strict=True)
     )
 

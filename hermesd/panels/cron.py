@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
 
 import rich.box
@@ -372,7 +373,13 @@ def _dispatch_flag(job: CronJob) -> str:
     """
     kind = sanitize_terminal_text(job.dispatch_kind)
     label = _DISPATCH_KIND_LABELS.get(kind) or kind or "dispatch"
-    return f"{label} {job.dispatch_lateness_seconds:.1f}s"
+    lateness = (
+        f"{job.dispatch_lateness_seconds:.1f}s"
+        if job.dispatch_lateness_seconds is not None
+        and math.isfinite(job.dispatch_lateness_seconds)
+        else "—"
+    )
+    return f"{label} {lateness}"
 
 
 def _window_counters(stats: CronJobExecutionStats | None) -> str:
@@ -912,7 +919,7 @@ def _usage_sections(usage: CronUsageState, theme: Theme) -> list[RenderableType]
                 last.append(fmt_tokens(job.last_total_tokens))
             if job.last_model:
                 last.append(job.last_model)
-            if job.last_duration_seconds is not None:
+            if job.last_duration_seconds is not None and math.isfinite(job.last_duration_seconds):
                 last.append(f"{job.last_duration_seconds:.1f}s")
             parts.append(" ".join(last))
         if job.last_error_excerpt:
