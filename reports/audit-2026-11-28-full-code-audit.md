@@ -448,3 +448,90 @@ However, this full audit identified **1 Critical**, **14 High**, **23 Medium**, 
    - Address `AUD-021` through `AUD-038` (loop-tick disarmed probing, cache-preservation/staleness gaps, ANSI sanitizer & `app.py` lifecycle/CSI/encoding fixes, SQLite WAL races, SQL `NULL`/`MIN(0)` bugs, log scanner & recovery/plugins/skills edge cases, perf hot paths, Docker `git safe.directory` & `ps` locale, unit/cost/UI consistency, release artifact SHA-256 verification, CI scripts, and test-suite invariant blind spots).
 4. **P3 — Low Polish & Architectural Maintainability:**
    - Address `AUD-039`–`AUD-057` (Python 3.14 `exists()` fixes, timestamp/secondary-field polish, doc/ownership sync, dead-code removal, and incremental decomposition of `collector.py` and `models.py`).
+
+
+---
+
+## 9. Remediation Verification Ledger (2026-11-29)
+
+All actionable findings identified in this audit were remediated on branch `release/2026.11.28`, independently re-audited by two read-only review agents across the full `git diff main...HEAD`, hardened with Given/When/Then BDD/TDD tests, and verified against every CI gate.
+
+### Final Verification Summary
+
+| Gate | Result |
+| --- | --- |
+| `uv run ruff check .` | **PASS** (0 issues) |
+| `uv run ruff format --check .` | **PASS** (166 files formatted) |
+| `uv run mypy hermesd scripts` | **PASS** (0 issues across 50 source files) |
+| `uv run python -m compileall -q hermesd` | **PASS** |
+| `uv lock --check` | **PASS** (68 packages resolved) |
+| `uv run python scripts/pip_audit_gate.py` | **PASS** (0 vulnerabilities) |
+| `uv run pytest tests/ -q -ra --tb=short -W error::ResourceWarning --cov=hermesd --cov-report=term-missing` | **PASS** (`3669 passed, 1 skipped`, **98.73%** total branch+statement coverage; **98.57%** (`1309/1328`) line coverage on `git diff main...HEAD -- hermesd/`) |
+| `uv build` + `scripts/check_wheel_pins.py` + `twine check dist/*` | **PASS** (`pydantic==2.13.4, pyyaml==6.0.3, rich==14.3.3`) |
+| Isolated wheel & sdist `installed_smoke.py` (`mktemp -d`) | **PASS** (both wheel and sdist clean, read-only verified) |
+| Independent 2-agent re-audit (`git diff main...HEAD`) | **PASS** (all re-audit High/Medium/Low catches fixed in `3e7c756` & `17eabc4`) |
+
+### Per-Finding Status (`AUD-001`–`AUD-060`)
+
+| ID | Severity | Status | Commit(s) | Verification |
+| --- | --- | --- | --- | --- |
+| `AUD-001` | Critical | **FIXED** | `888583b` | `_SECRET_TEXT_VALUE_RE` linearized (`1.05 ms` on 10k-space payload vs `244 ms+`); inputs capped at 4096 chars; `test_redaction.py` |
+| `AUD-002` | High | **FIXED** | `08b415a`, `427438e`, `3e7c756` | All 8+ split-field sites use `Text` or single post-join `escape()`; zero `MarkupError`/OSC 8 in `test_markup_safety.py` & `test_phase5_panels_tui.py` |
+| `AUD-003` | High | **FIXED** | `888583b`, `3e7c756`, `17eabc4` | All 8 bypass classes closed (nested/encoded URLs with depth cap, fragments, malformed paths, comma userinfo, attached flags with `=`, `-u`, route text, MCP stderr, signature order, bare prefixes); `test_redaction.py`, `test_audit_remediation_bdd.py` |
+| `AUD-004` | High | **FIXED** | `888583b`, `3e7c756` | Commands and free-text fields across sessions, operations, kanban, curator, gateway, plugins redacted & bounded; `test_collector_excerpts.py` |
+| `AUD-005` | High | **FIXED** | `e466659`, `3e7c756` | `HermesPaths` rejects symlinked profile; `HermesDB` & all profile readers confined to `profile_home`; `skills/`, `plugins/`, `sessions/`, logs, loop-tick sockets confined; `O_NOFOLLOW` default + `lstat` in `LastGoodFileCache`; `test_confinement_security.py` |
+| `AUD-006` | High | **FIXED** | `e466659`, `3e7c756` | Single-segment validation & pre-stat confinement on `_kanban_board_present` and cron output readers; `test_confinement_security.py`, `test_audit_remediation_bdd.py` |
+| `AUD-007` | High | **FIXED** | `e466659`, `3e7c756` | `S_ISREG` checks before all SQLite connects, `_copy_regular_file` in `snapshot_wal_database`, `_open_regular_file` in `_read_journal_mode`; verified non-blocking <1s on FIFOs |
+| `AUD-008` | High | **FIXED** | `08b415a` | All 19+ panel slice sites route through `truncate_terminal_text`/`tail_terminal_text` (sanitize before slice); `test_phase5_panels_tui.py` |
+| `AUD-009` | High | **FIXED** | `d95153b`, `3e7c756` | Direct int handling in `_coerce_bool` and shared finite-float helpers catching `OverflowError` on `10**400`; `test_phase4_resilience.py`, `test_audit_remediation_bdd.py` |
+| `AUD-010` | High | **FIXED** | `d95153b`, `3e7c756` | Strict I/O error propagation outside `_signature_cached`/receipt cache for pending actions, journal modes, curator activity, process receipts, and snapshot manifests; `test_phase4_resilience.py`, `test_audit_remediation_bdd.py` |
+| `AUD-011` | High | **FIXED** | `e466659`, `427438e`, `3e7c756` | `--snapshot-file` rejects symlinks before/after collect and writes to unresolved path; `README.md` updated to user-private `~/.cache/hermesd/`; `test_confinement_security.py`, `test_audit_remediation_bdd.py` |
+| `AUD-012` | High | **FIXED** | `08b415a`, `3e7c756` | Logs detail measures exact wrapped header chrome and line heights without clipping newest line on normal or small wrapped-header terminals; `test_phase5_panels_tui.py`, `test_audit_remediation_bdd.py` |
+| `AUD-013` | High | **FIXED** | `2abfb5b`, `3e7c756` | `msgpack>=1.2.3`, upgraded `certifi`, `filelock`, `msgpack`, `urllib3` in `uv.lock`, aligned `uv==0.13.10` in CI/Docker; `pip_audit_gate.py` reports 0 vulnerabilities |
+| `AUD-014` | High | **FIXED** | `2abfb5b` | `ci.yml` sets `cancel-in-progress: ${{ github.event_name == 'pull_request' }}`; `test_package_metadata.py` |
+| `AUD-015` | High | **DOCUMENTED / TRACKED** | `427438e` | Explicit `2026-12-31` migration/drop deadline documented in `docs/ci-release-policy.md` (requires maintainer platform decision before year-end) |
+| `AUD-016` | Medium | **FIXED** | `e466659` | `_read_schema_version` validates column identifier regex and escapes `""`; empirically verified immune to SQLi |
+| `AUD-017` | Medium | **FIXED** | `d95153b`, `3e7c756` | Byte-capped `changed_paths_json` decode and signature-cached process receipts (`_MAX_PROCESS_RECEIPT_CACHE`); `test_phase4_resilience.py`, `test_audit_remediation_bdd.py` |
+| `AUD-018` | Medium | **FIXED** | `d95153b`, `3e7c756` | Caught `RecursionError`/`ValueError` in exit-diag, URL origin, PID parsing, launchd PID, recovery JSON; coerced SQLite columns; `test_phase4_resilience.py` |
+| `AUD-019` | Medium | **FIXED** | `d95153b`, `08b415a`, `3e7c756` | Finite guards across collectors and all panels (`cron`, `operations`, `kanban`, `tokens`, `sessions`, `overview`, `curator_panel`, `formatting`); `test_phase5_panels_tui.py`, `test_audit_remediation_bdd.py` |
+| `AUD-020` | Medium | **FIXED** | `d95153b`, `3e7c756` | `_coerce_pid` rejects `bool` and out-of-range PIDs across sessions, gateway, lifecycle, operations, api_runs; `_restart_loop_policy` rejects bools; `test_phase4_resilience.py`, `test_audit_remediation_bdd.py` |
+| `AUD-021` | Medium | **FIXED** | `d95153b`, `3e7c756` | Loop-tick TCP/socket probing gated strictly on `plan.armed is True`; `test_phase4_resilience.py`, `test_audit_remediation_bdd.py` |
+| `AUD-022` | Medium | **FIXED** | `d95153b`, `3e7c756` | Multi-writer isolation, signature-before-read ordering, `last_read_was_stale` checks, per-file update history signatures, `_present_or_confirmed_absent` guards (retaining tested log-rotation `_log_cache` preservation contract) |
+| `AUD-023` | Medium | **FIXED** | `888583b`, `08b415a`, `3e7c756` | Control-char stripping in `_excerpt`; hardened `_ANSI_STRIP_PATTERN` (C1 ST/controls, 3+ byte sequences, `\r`, newline boundary); `sanitize_single_line_text` across header/footer/banners/panels |
+| `AUD-024` | Medium | **FIXED** | `e466659`, `08b415a`, `3e7c756`, `17eabc4` | Malformed/oversized CSI input recovery, transient `_input_error` clearing, signal restoration & `try/finally` cleanup, UTF-8 snapshot file encoding, clean CLI `OSError` stderr exit, snapshot `interrupt_searches()` |
+| `AUD-025` | Medium | **FIXED** | `d95153b`, `3e7c756` | Pre-copy WAL signature, per-pass backoff fix, `run_readout` error reset, `session_model_usage` schema check, `0444` copy fix, `BaseException` cleanup, WAL-gone cache retirement, locked `_ROOT_RESOLVE_CACHE` with ancestor lstat chain |
+| `AUD-026` | Medium | **FIXED** | `d95153b` | `COALESCE(last_event_id, 0)`, `COALESCE(status, '') != 'passed'`, `WHERE created_at > 0`, direct pending/unsettled counts, multi-child delegation failure selection |
+| `AUD-027` | Medium | **FIXED** | `d95153b`, `3e7c756` | `SystemExit`/`KeyboardInterrupt`/`GeneratorExit` parsed in `_parse_gateway_error`; bounded deques & sorted out-of-order pruning in `IncrementalLogScanner`; bounded/lstat-safe `_latest_log_mtime` |
+| `AUD-028` | Medium | **FIXED** | `d95153b` | Direct `stat` on recovery sentinels/locks; `normalize_repo` `.lower()` before `.removesuffix(".git")`; per-entry `OSError` suppression; confinement before `_exists_strict` in `skills.py` (retaining tested 256 KiB manifest cap) |
+| `AUD-029` | Medium | **FIXED** | `888583b`, `d95153b`, `08b415a`, `3e7c756` | Kanban CTE JOIN, `RemovedCatalogIndex`, `WHERE id IN (...)` routing lookup, bounded scans/caches, `_DigestRedactionMemo` (blake2b-128), `IdentityMemo` with value-compared `int` keys, reused `_MEASURE_CONSOLE` |
+| `AUD-030` | Medium | **FIXED** | `2abfb5b`, `d95153b` | `ps` with `LC_ALL=C`, `_MAX_PID` cap, `git -c safe.directory=* -c core.fsmonitor=false` + `GIT_CONFIG_NOSYSTEM=1` + UTF-8 replace |
+| `AUD-031` | Medium | **FIXED** | `08b415a`, `3e7c756` | Unified binary `fmt_bytes` with rollover & cap guards, `"Event Bytes"` column header |
+| `AUD-032` | Medium | **FIXED** | `08b415a` | Per-row `cost_is_estimated` on `TokenWindowSummary`/`TokenBreakdown` and aligned `actual_cost_usd > 0` precedence across Tokens and Sessions panels |
+| `AUD-033` | Medium | **FIXED** | `08b415a` | Fixed all 7 compact/detail consistency and empty-state gate defects |
+| `AUD-034` | Medium | **FIXED** | `2abfb5b`, `427438e`, `3e7c756` | Isolated release smoke copies, SHA-256 verification across `release-build` -> `pypi-publish`, `uv export --locked` + multi-Python `security.yml` |
+| `AUD-035` | Medium | **FIXED** | `2abfb5b` | RFC 822 header-only `METADATA` parsing + marker checks in `check_wheel_pins.py`; `[sys.executable, "-m", "pip_audit"]` + flag/normalization guards in `pip_audit_gate.py`; retries + HTTPS + `run_attempt` validation in `release_eligibility.py` |
+| `AUD-036` | Medium | **FIXED** | `2abfb5b`, `3e7c756` | Multi-stage `Dockerfile` (single-layer cache cleanup, non-editable install, `uv==0.13.10`); `flake.nix` devShell includes `packaging` + `git` and smoke check runs `scripts/installed_smoke.py` |
+| `AUD-037` | Medium | **FIXED** | `888583b`, `427438e` | Narrowed `except` in `redaction.py`; updated `SECURITY.md` to document local subprocesses and armed-only loopback/Unix-socket witness probes |
+| `AUD-038` | Medium | **FIXED** | `427438e`, `3e7c756` | Live open-WAL multi-DB & profiled read-only tests (`test_readonly_invariant.py`); expanded `HermesDB` & collector AST guard (`test_db_null_tolerance.py`); full Pydantic model, split-field, and header/footer coverage (`test_markup_safety.py`) |
+| `AUD-039` | Low | **FIXED** | `e466659` | Python 3.14 `_exists_strict` and parent confinement in `_safe_or_absent_child_path` / `_path_confirmed_gone` |
+| `AUD-040` | Low | **FIXED** | `e466659`, `888583b` | Regular-file checks in `_safe_capped_file`, pre-bounded `_printable_capped`, removed redundant inline `import datetime` |
+| `AUD-041` | Low | **FIXED** | `d95153b` | `_count_by` accumulates counts across normalized keys instead of overwriting |
+| `AUD-042` | Low | **FIXED** | `d95153b` | SQLite TEXT-in-numeric ordering and strict bool/string handling in `hosted_rooms`, `operations`, `gateway`, `migration` |
+| `AUD-043` | Low | **FIXED** | `d95153b` | Timestamp/24h window & epoch-0 edge cases fixed across `gateway`, `cron`, `integrations`, `operations`, `collector` |
+| `AUD-044` | Low | **FIXED** | `d95153b`, `3e7c756` | Benign `FileNotFoundError` TOCTOU handled cleanly in cron marker readers |
+| `AUD-045` | Low | **FIXED** | `d95153b`, `3e7c756` | Fixed `mirror_urls_truncated` off-by-one and bounded/symlink-filtered `_serve_obligation_paths` |
+| `AUD-046` | Low | **FIXED** | `888583b`, `3e7c756` | Redacted & capped secondary free-text fields across cron, migration, gateway, operations, hosted_rooms, config, skills, plugins (incl. YAML `plugin.yaml`) |
+| `AUD-047` | Low | **FIXED** | `d95153b`, `3e7c756` | Bounded directory/table scans across `collector.py`, `system.py`, `migration.py`, `operations.py`, `skills.py`, `kanban.py`; explicit column selection on `tasks`/`task_runs`/`async_delegations` |
+| `AUD-048` | Low | **FIXED** | `d95153b`, `3e7c756` | Backup stamp `OverflowError`, `_same_path_or_descendant`, bounded `_is_dashboard_process`, single `lstat` in `desktop_plugins`, `state.db-wal` runtime activity, `ctypes` `argtypes`/`restype`, `manifest_key` catalog keying, `.env` `#` comment handling |
+| `AUD-049` | Low | **FIXED** | `08b415a`, `3e7c756` | Surfaced `last_failure_error` (as `Text`), `patch_pending_reuse`, `DelegationLiveTask.goal`, `GoalSummary.subgoal_count`, `auxiliary_slots` names, `UNVERIFIED` `?`; fixed cron `repeat 0/0`/spacing, logs `CRITICAL`/`WARN`/`↓`/scroll reset, sessions search haystack, profiles clock/duplicates, `"1 finding"`, `"-$0.00"` |
+| `AUD-050` | Low | **FIXED** | `427438e` | Synced `.codex/rules/source-ownership.md` (`gateway`, `operations`, `LogState`, `GatewayState`) verified by `test_source_ownership_doc_matches_resolver_call_sites` |
+| `AUD-051` | Low | **FIXED** | `2abfb5b` | Added `persist-credentials: false` across all 13 `actions/checkout` steps |
+| `AUD-052` | Low | **FIXED** | `2abfb5b` | PEP 503 normalization & conflict detection in `check_wheel_pins.py`; strict regex pin checks & SQLite WAL fixture in `installed_smoke.py` |
+| `AUD-053` | Low | **FIXED** | `427438e`, `3e7c756` | Added `check_wheel_pins.py` & `mktemp -d` across `AGENTS.md`, `CONTRIBUTING.md`, `README.md`, PR template; updated `CONTRIBUTING.md` test index |
+| `AUD-054` | Low | **FIXED** | `2abfb5b`, `427438e`, `3e7c756` | Expanded `test_import_hygiene.py`, `test_package_metadata.py`, `test_main.py`, `test_ci_scripts.py`, `test_release_eligibility.py` |
+| `AUD-055` | Low | **DEFERRED / TRACKED** | — | Architectural decomposition of `collector.py` and `models.py` tracked as future refactor (out of scope for targeted audit-fix release to avoid churn/regressions) |
+| `AUD-056` | Info | **FIXED** | `d95153b`, `08b415a` | Removed dead branch in `_read_start_storm` and unused `cur` param in `_hygiene_notes` (retained `_delivery_target_label` & `_multiplex_flag_on` which carry direct unit-test contracts) |
+| `AUD-057` | Info | **FIXED** | `2abfb5b` | Removed no-op `hermesd.db` mypy override from `pyproject.toml` |
+| `AUD-058` | Info | **INFO** | — | Sept 2026 audit controls confirmed intact |
+| `AUD-059` | Info | **INFO** | — | JSON-only snapshot fields confirmed intentional |
+| `AUD-060` | Info | **REFUTED** | — | Explicitly verified non-issues documented for future auditors |
