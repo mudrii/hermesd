@@ -192,8 +192,13 @@ def _summary_table(kanban: KanbanState, theme: Theme) -> Table:
         summary.add_row("Attachments", str(kanban.attachment_count))
     if kanban.board_count:
         summary.add_row("Boards", str(kanban.board_count))
+    if kanban.archived_board_count:
+        summary.add_row("Archived Boards", str(kanban.archived_board_count))
     if kanban.current_board:
-        summary.add_row("Current Board", escape(kanban.current_board))
+        current_label = escape(kanban.current_board)
+        if kanban.current_board_archived:
+            current_label += " (⚠ archived)"
+        summary.add_row("Current Board", current_label)
     if kanban.stale_claim_count:
         summary.add_row("Stale Claims", str(kanban.stale_claim_count))
     if kanban.worker_pid_reused_count:
@@ -371,9 +376,13 @@ def _task_table(tasks: list[KanbanTaskSummary], theme: Theme, *, now: float) -> 
             title_cell.append(err_text, style=theme.ui_error)
         else:
             title_cell = Text(sanitize_terminal_text(task.title))
+        status_label = escape(task.status)
+        if task.block_kind:
+            rec = f" x{task.block_recurrences}" if task.block_recurrences > 1 else ""
+            status_label += f" ({escape(task.block_kind)}{rec})"
         table.add_row(
             escape(task.task_id),
-            escape(task.status),
+            status_label,
             escape(task.assignee) if task.assignee else "—",
             _worker_pid_label(task.worker_pid, task.worker_identity),
             _age_label(task.last_heartbeat_at, now),

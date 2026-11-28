@@ -22,7 +22,7 @@ import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import islice
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any, Literal, NamedTuple, Never, TypeVar
 
 from pydantic import BaseModel
@@ -102,9 +102,9 @@ from hermesd.collect.cron import (
     _cron_job_quota_hold,
     _cron_job_repeat,
     _cron_suggestion_count,
-    _cron_ticker_ages,
     _cron_ticker_health,
     _cron_ticker_last_error,
+    _cron_ticker_status,
     _cron_usage_state,
     _delivery_target_label,
     _latest_cron_output_excerpt,
@@ -178,6 +178,7 @@ from hermesd.collect.integrations import (
 )
 from hermesd.collect.kanban import (
     _kanban_claim_ttl_seconds,
+    _read_kanban_board_block_kinds,
     _read_kanban_board_summary,
     _read_kanban_notify,
     _read_kanban_state,
@@ -281,6 +282,7 @@ from hermesd.collect.sessions import (
     _usage_analytics,
 )
 from hermesd.collect.skills import (
+    _char_count,
     _count_skills,
     _learning_summary,
     _mcp_schema_cache_summary,
@@ -303,6 +305,9 @@ from hermesd.collect.system import (
     _RECENT_ACTIVITY_WINDOW_SECONDS,
     _git_checkpoint_summary,
     _git_ref_signature,
+    _git_v2_project_refs,
+    _git_v2_ref_signature,
+    _is_safe_checkpoint_hash,
     _kanban_worker_identity,
     _latest_runtime_activity_age,
     _lease_age_seconds,
@@ -820,8 +825,13 @@ def _path_confirmed_gone(path: Path) -> bool:
         return False
 
 
+def _is_memory_drift_backup(name: str) -> bool:
+    """True for v0.23 drift-protection backups like ``MEMORY.md.bak.<ts>``."""
+    return ".bak." in name or name.endswith(".bak")
+
+
 def _memory_file_names(memories_dir: Path, *, root: Path | None = None) -> list[str]:
-    """Sorted memory documents, excluding the agent's ``*.lock`` files and dotfiles."""
+    """Sorted active memory documents, excluding locks, dotfiles and drift backups."""
     if memories_dir.is_symlink() or (root is not None and not _safe_child_path(memories_dir, root)):
         return []
     if not memories_dir.is_dir():
@@ -833,6 +843,23 @@ def _memory_file_names(memories_dir: Path, *, root: Path | None = None) -> list[
         and path.is_file()
         and not path.name.startswith(".")
         and path.suffix != ".lock"
+        and not _is_memory_drift_backup(path.name)
+    )
+
+
+def _memory_drift_backup_names(memories_dir: Path, *, root: Path | None = None) -> list[str]:
+    """Sorted drift-protection backup files under ``memories/``."""
+    if memories_dir.is_symlink() or (root is not None and not _safe_child_path(memories_dir, root)):
+        return []
+    if not memories_dir.is_dir():
+        return []
+    return sorted(
+        path.name
+        for path in islice(memories_dir.iterdir(), _BOUNDED_SCAN_LIMIT)
+        if not path.is_symlink()
+        and path.is_file()
+        and not path.name.startswith(".")
+        and _is_memory_drift_backup(path.name)
     )
 
 
@@ -1106,7 +1133,7 @@ class Collector:
         self._checkpoint_summary_cache = {
             key: entry
             for key, entry in self._checkpoint_summary_cache.items()
-            if not _path_confirmed_gone(Path(key))
+            if not _path_confirmed_gone(Path(key.partition(":refs/hermes/")[0]))
         }
         profiles_dir = self._paths.shared_path("profiles")
         self._profile_count_cache = {
@@ -1951,6 +1978,9 @@ class Collector:
     def _cached_word_count(self, path: Path, root: Path) -> int:
         return self._signature_cached("words", path, lambda: _word_count(path, root))
 
+    def _cached_char_count(self, path: Path, root: Path) -> int:
+        return self._signature_cached("chars", path, lambda: _char_count(path, root))
+
     def _cached_card_count(self, path: Path, root: Path) -> int:
         return self._signature_cached("cards", path, lambda: _memory_card_count(path, root))
 
@@ -2597,6 +2627,7 @@ class Collector:
                 # source falls back to last-good; only a missing column defaults.
                 session_id=r.get("id", ""),  # row-get-ok
                 source=str(r.get("source") or ""),
+                created_source=str(r.get("created_source") or ""),
                 model=str(r.get("model") or ""),
                 parent_session_id=str(r.get("parent_session_id") or ""),
                 billing_provider=str(r.get("billing_provider") or ""),
@@ -2625,6 +2656,7 @@ class Collector:
                 # affinity converts a numeric spelling, but a text 'false'
                 # survives as TEXT and bool() would call it archived.
                 archived=_coerce_bool(r.get("archived")),
+                auto_archived=_coerce_bool(r.get("auto_archived")),
                 rewind_count=_coerce_int(r.get("rewind_count")),
                 handoff_state=str(r.get("handoff_state") or ""),
                 handoff_platform=str(r.get("handoff_platform") or ""),
@@ -2663,6 +2695,7 @@ class Collector:
                 ),
                 compression_fallback_streak=_coerce_int(r.get("compression_fallback_streak")),
                 compression_ineffective_count=_coerce_int(r.get("compression_ineffective_count")),
+                compression_overload_streak=_coerce_int(r.get("compression_overload_streak")),
                 compression_recovery_deadline=_optional_epoch(
                     r.get("compression_recovery_deadline")
                 ),
@@ -3457,13 +3490,19 @@ class Collector:
 
         cron_dir = self._paths.shared_path("cron")
         root = self._paths.root_home
-        heartbeat_age, last_success_age = _cron_ticker_ages(cron_dir, now=now, root=root)
+        heartbeat_age, last_success_age, heartbeat_pid = _cron_ticker_status(
+            cron_dir, now=now, root=root
+        )
         ticker_error, ticker_error_age = _cron_ticker_last_error(cron_dir, now=now, root=root)
         catch_up_count, catch_up_recorded = _cron_catch_up_occurrences(cron_dir, root)
         catch_up_missed, catch_up_missed_set = _cron_catch_up_policy(cron_cfg)
         return CronState(
             last_tick_ago_seconds=last_tick,
             ticker_heartbeat_age_seconds=heartbeat_age,
+            ticker_heartbeat_pid=heartbeat_pid,
+            ticker_heartbeat_pid_alive=(
+                self._process_alive(heartbeat_pid) if heartbeat_pid is not None else None
+            ),
             ticker_last_success_age_seconds=last_success_age,
             ticker_health=_cron_ticker_health(
                 heartbeat_age,
@@ -3740,12 +3779,22 @@ class Collector:
 
     def _with_kanban_boards(self, state: KanbanState) -> KanbanState:
         boards: list[KanbanBoardSummary] = []
+        archived_board_count = 0
+        archived_slugs: set[str] = set()
         root_db = self._paths.shared_path("kanban.db")
         if (
             root_db.exists()
             and not root_db.is_symlink()
             and _path_resolves_under(root_db, self._paths.root_home)
         ):
+            root_block_kinds: dict[str, int] = {}
+            with contextlib.suppress(sqlite3.Error, OSError):
+                read_path, snapshotted = self._kanban_read_path(root_db)
+                root_block_kinds = _read_kanban_board_block_kinds(
+                    read_path,
+                    resolved=snapshotted,
+                    protected_home=self._paths.root_home,
+                )
             boards.append(
                 KanbanBoardSummary(
                     slug="root",
@@ -3757,6 +3806,7 @@ class Collector:
                         for status in ("blocked", "failed", "error")
                     ),
                     stale_claim_count=state.stale_claim_count,
+                    block_kind_counts=root_block_kinds,
                 )
             )
 
@@ -3768,11 +3818,30 @@ class Collector:
             and _path_resolves_under(boards_dir, self._paths.root_home)
         ):
             for board_dir in sorted(islice(boards_dir.iterdir(), _BOUNDED_SCAN_LIMIT)):
+                if not board_dir.is_dir() or board_dir.is_symlink():
+                    continue
+                if board_dir.name == "_archived":
+                    with contextlib.suppress(OSError):
+                        archived_board_count += sum(
+                            1
+                            for child in islice(board_dir.iterdir(), _BOUNDED_SCAN_LIMIT)
+                            if child.is_dir() and not child.is_symlink()
+                        )
+                    continue
+                if board_dir.name.startswith("."):
+                    continue
+                board_meta_path = board_dir / "board.json"
+                if (
+                    _exists_strict(board_meta_path)
+                    and _safe_child_path(board_meta_path, self._paths.root_home)
+                    and _coerce_bool(self._read_json_cached(board_meta_path).get("archived"))
+                ):
+                    archived_board_count += 1
+                    archived_slugs.add(board_dir.name)
+                    continue
                 db_path = board_dir / "kanban.db"
                 if (
-                    not board_dir.is_dir()
-                    or board_dir.is_symlink()
-                    or not db_path.exists()
+                    not db_path.exists()
                     or db_path.is_symlink()
                     or not _path_resolves_under(db_path, self._paths.root_home)
                 ):
@@ -3802,7 +3871,16 @@ class Collector:
                     continue
                 self._kanban_board_cache[board_dir.name] = summary
                 boards.append(summary)
-        return state.model_copy(update={"board_count": len(boards), "boards": boards})
+        return state.model_copy(
+            update={
+                "board_count": len(boards),
+                "archived_board_count": archived_board_count,
+                "current_board_archived": bool(
+                    state.current_board and state.current_board in archived_slugs
+                ),
+                "boards": boards,
+            }
+        )
 
     def _with_kanban_notify(self, state: KanbanState) -> KanbanState:
         """Merge notify-subscription health into the board state.
@@ -3929,6 +4007,7 @@ class Collector:
             for entry in islice(profiles_dir.iterdir(), _BOUNDED_SCAN_LIMIT)
             if entry.is_dir()
             and not entry.is_symlink()
+            and not entry.name.startswith(".")
             and _path_resolves_under(entry, profiles_dir)
         )
 
@@ -4600,7 +4679,7 @@ class Collector:
         claim_age: float | None = None
         claim_present = _exists_strict(claim)
         if claim_present:
-            claim_pid = _claim_pid(self._text_reader(claim, root)[:32])
+            claim_pid = _claim_pid(self._text_reader(claim, root)[:4096])
             claim_age = _age_seconds(_mtime(claim), self._clock())
         return current.model_copy(
             update={
@@ -4764,6 +4843,7 @@ class Collector:
         root = self._paths.profile_home
 
         memory_files = _memory_file_names(memories_dir, root=root)
+        drift_backups = _memory_drift_backup_names(memories_dir, root=root)
         memory_md = memories_dir / "MEMORY.md"
         user_md = memories_dir / "USER.md"
         learning_summary = _learning_summary(
@@ -4772,15 +4852,37 @@ class Collector:
             frontmatter=self._cached_frontmatter,
             root=root,
         )
+        raw_mem_limit = _coerce_int(memory_cfg.get("memory_char_limit"))
+        raw_user_limit = _coerce_int(memory_cfg.get("user_char_limit"))
+        provider = str(memory_cfg.get("provider") or "").strip()
+        disabled_plugins = plugin_name_set(_as_dict(cfg.get("plugins")).get("disabled"))
+        provider_disabled = bool(
+            provider and (provider in disabled_plugins or f"memory/{provider}" in disabled_plugins)
+        )
+        provider_migration_failures = 0
+        if provider and PurePath(provider).name == provider and provider not in {".", ".."}:
+            failed_marker = self._paths.profile_path("cache", f"left-core-{provider}.failed")
+            if _safe_child_path(failed_marker, root) and failed_marker.is_file():
+                provider_migration_failures = max(
+                    0, _coerce_int(_read_text_capped(failed_marker, root).strip())
+                )
 
         return MemoryOverview(
-            provider=str(memory_cfg.get("provider") or ""),
+            provider=provider,
             memory_file_count=len(memory_files),
             memory_word_count=self._cached_word_count(memory_md, root),
             user_word_count=self._cached_word_count(user_md, root),
+            memory_char_count=self._cached_char_count(memory_md, root),
+            user_char_count=self._cached_char_count(user_md, root),
+            memory_char_limit=raw_mem_limit if raw_mem_limit > 0 else 2200,
+            user_char_limit=raw_user_limit if raw_user_limit > 0 else 1375,
             soul_size_bytes=_file_size(soul_path) if _safe_child_path(soul_path, root) else 0,
             soul_excerpt=self._cached_soul_excerpt(soul_path, root),
             memory_files=memory_files,
+            drift_backup_count=len(drift_backups),
+            drift_backup_files=drift_backups[:10],
+            provider_disabled=provider_disabled,
+            provider_migration_failures=provider_migration_failures,
             skill_usage_count=learning_summary["used"],
             learned_skill_count=learning_summary["learned"],
             pinned_skill_count=learning_summary["pinned"],
@@ -5343,8 +5445,25 @@ class Collector:
             cp.repo_id: cp for cp in (self._last_good_by_source.get("checkpoints") or ())
         }
         checkpoints: list[CheckpointInfo] = []
+        seen_ids: set[str] = set()
+
+        # v2 shared store: checkpoints/store/ with refs/hermes/<hash16> and projects/<hash16>.json
+        store_dir = checkpoints_dir / "store"
+        if (
+            not store_dir.is_symlink()
+            and store_dir.is_dir()
+            and _path_resolves_under(store_dir, self._paths.profile_home)
+        ):
+            checkpoints.extend(self._collect_checkpoints_v2(store_dir, prior_by_id))
+            seen_ids.update(cp.repo_id for cp in checkpoints)
+
+        # Legacy v1 per-workdir bare repos directly under checkpoints/<hash16>/
         for repo_dir in sorted(islice(checkpoints_dir.iterdir(), _BOUNDED_SCAN_LIMIT)):
             if repo_dir.is_symlink() or not repo_dir.is_dir():
+                continue
+            if repo_dir.name == "store" or repo_dir.name.startswith(("legacy-", ".")):
+                continue
+            if repo_dir.name in seen_ids:
                 continue
             try:
                 checkpoints.append(self._summarize_checkpoint(repo_dir))
@@ -5354,6 +5473,104 @@ class Collector:
                 if cached is not None:
                     checkpoints.append(cached)
         return checkpoints
+
+    def _collect_checkpoints_v2(
+        self, store_dir: Path, prior_by_id: Mapping[str, CheckpointInfo]
+    ) -> list[CheckpointInfo]:
+        """Enumerate per-project checkpoint refs inside a v2 shared git store."""
+        gc_marker = store_dir / ".gc-pending"
+        gc_pending = (
+            _safe_child_path(gc_marker, store_dir)
+            and _exists_strict(gc_marker)
+            and gc_marker.is_file()
+        )
+        project_meta: dict[str, dict[str, Any]] = {}
+        projects_dir = store_dir / "projects"
+        if (
+            not projects_dir.is_symlink()
+            and projects_dir.is_dir()
+            and _path_resolves_under(projects_dir, store_dir)
+        ):
+            with contextlib.suppress(OSError):
+                for entry in sorted(islice(projects_dir.iterdir(), _BOUNDED_SCAN_LIMIT)):
+                    if (
+                        entry.suffix != ".json"
+                        or entry.is_symlink()
+                        or not entry.is_file()
+                        or not _is_safe_checkpoint_hash(entry.stem)
+                        or not _path_resolves_under(entry, projects_dir)
+                    ):
+                        continue
+                    data = self._read_json_confined(entry, root=self._paths.profile_home)
+                    if data:
+                        project_meta[entry.stem] = data
+        hash_ids = sorted(set(_git_v2_project_refs(store_dir)) | set(project_meta))[
+            :_BOUNDED_SCAN_LIMIT
+        ]
+        results: list[CheckpointInfo] = []
+        for hash_id in hash_ids:
+            try:
+                results.append(
+                    self._summarize_checkpoint_v2(
+                        store_dir,
+                        hash_id,
+                        project_meta.get(hash_id) or {},
+                        gc_pending=gc_pending,
+                    )
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                self._checkpoint_errors.append(f"{hash_id}: {_safe_exception_text(exc)}")
+                cached = prior_by_id.get(hash_id)
+                if cached is not None:
+                    results.append(cached)
+        return results
+
+    def _summarize_checkpoint_v2(
+        self,
+        store_dir: Path,
+        hash_id: str,
+        meta: Mapping[str, Any],
+        *,
+        gc_pending: bool,
+    ) -> CheckpointInfo:
+        raw_workdir = str(meta.get("workdir") or "").strip()
+        workdir = _printable_capped(_redact_secret_text(raw_workdir[:4096]), 256)
+        commit_count, last_checkpoint_at, last_reason = self._checkpoint_v2_summary(
+            store_dir, hash_id
+        )
+        if last_checkpoint_at is None:
+            last_touch = _coerce_float(meta.get("last_touch"))
+            if last_touch > 0:
+                last_checkpoint_at = last_touch
+        workdir_name = Path(workdir).name if workdir else ""
+        return CheckpointInfo(
+            repo_id=hash_id,
+            workdir=workdir,
+            workdir_name=workdir_name,
+            commit_count=commit_count,
+            last_reason=_excerpt(last_reason, 200),
+            last_checkpoint_at=last_checkpoint_at,
+            storage_version=2,
+            gc_pending=gc_pending,
+        )
+
+    def _checkpoint_v2_summary(
+        self, store_dir: Path, hash_id: str
+    ) -> tuple[int, float | None, str]:
+        ref_name = f"refs/hermes/{hash_id}"
+        key = f"{store_dir}:{ref_name}"
+        head_path = store_dir / "HEAD"
+        if head_path.is_symlink():
+            raise OSError(f"Refusing to inspect symlinked checkpoint store HEAD: {head_path}")
+        if not _exists_strict(head_path):
+            return 0, None, ""
+        signature = _git_v2_ref_signature(store_dir, hash_id)
+        cached = self._checkpoint_summary_cache.get(key)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+        summary = _git_checkpoint_summary(store_dir, ref=ref_name)
+        self._checkpoint_summary_cache[key] = (signature, summary)
+        return summary
 
     def _summarize_checkpoint(self, repo_dir: Path) -> CheckpointInfo:
         workdir_file = repo_dir / "HERMES_WORKDIR"
@@ -5596,14 +5813,37 @@ class Collector:
             or not profiles_dir.is_dir()
         ):
             return ProfilesState()
+        deleted_names: set[str] = set()
+        incomplete_deletes: list[str] = []
+        deleted_dir = profiles_dir / ".deleted"
+        if (
+            not deleted_dir.is_symlink()
+            and deleted_dir.is_dir()
+            and _path_resolves_under(deleted_dir, profiles_dir)
+        ):
+            with contextlib.suppress(OSError):
+                for entry in sorted(islice(deleted_dir.iterdir(), _BOUNDED_SCAN_LIMIT)):
+                    if entry.is_symlink() or not entry.is_file() or entry.name.startswith("."):
+                        continue
+                    deleted_names.add(entry.name)
+                    marker = _read_text_capped(entry, deleted_dir).strip().lower()
+                    if "incomplete" in marker:
+                        incomplete_deletes.append(entry.name)
         profiles = [
             self._summarize_profile(profile_dir.name, profile_dir)
             for profile_dir in sorted(islice(profiles_dir.iterdir(), _BOUNDED_SCAN_LIMIT))
             if profile_dir.is_dir()
             and not profile_dir.is_symlink()
+            and not profile_dir.name.startswith(".")
+            and profile_dir.name not in deleted_names
             and _path_resolves_under(profile_dir, profiles_dir)
         ]
-        return ProfilesState(profile_count=len(profiles), profiles=profiles)
+        return ProfilesState(
+            profile_count=len(profiles),
+            profiles=profiles,
+            deleted_tombstone_count=len(deleted_names),
+            incomplete_delete_profiles=sorted(incomplete_deletes),
+        )
 
     def _collect_runtime_status(
         self, gateway: GatewayState, sessions: list[SessionInfo]
@@ -5644,8 +5884,14 @@ class Collector:
         ):
             raise RuntimeError(f"profile {name} contains an unsafe replacement path")
         session_count = self._profile_session_count(name, db_path) if db_safe else 0
+        profile_yaml = profile_home / "profile.yaml"
+        meta: JsonMapping = {}
+        if _safe_capped_file(profile_yaml, profile_home):
+            meta = self._file_cache.read_yaml_mapping(profile_yaml)
         return ProfileSummary(
             name=name,
+            display_name=_excerpt(meta.get("display_name") or "", 120),
+            description=_excerpt(meta.get("description") or "", 200),
             session_count=session_count,
             latest_log_mtime=_latest_log_mtime(logs_path) if logs_safe else None,
             skill_count=_count_skills(skills_path) if skills_safe else 0,

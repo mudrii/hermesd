@@ -67,6 +67,8 @@ _LAST_STATUS_STYLES = {
     "delivery_failed": "ui_warn",
     "delivery_queued": "ui_warn",
     "blocked_config": "ui_warn",
+    "cancelled": "banner_dim",
+    "missed": "ui_warn",
 }
 
 # Incident lifecycle is detected -> alerted -> resolved | closed
@@ -177,6 +179,11 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     lines.append_text(_delivery_queue_compact(state.cron_deliveries, theme))
     lines.append_text(_bot_chat_compact(state.cron_bot_chat, theme))
     lines.append_text(_recovery_compact(state.cron_recovery, theme))
+    if executions.wedged_claim_count:
+        lines.append(
+            f"  ⚠ {executions.wedged_claim_count} wedged execution claim(s)\n",
+            style=theme.ui_error,
+        )
     if executions.open_incident_count:
         lines.append("  Incidents: ", style=theme.ui_label)
         # ``acked_at`` is written only together with ``closed_at`` upstream, so an
@@ -287,9 +294,13 @@ def _cron_header(c: CronState, theme: Theme) -> Text:
     )
     header.append("Ticker: ", style=theme.ui_label)
     header.append(c.ticker_health.value, style=getattr(theme, _TICKER_STYLES[c.ticker_health]))
+    pid_suffix = ""
+    if c.ticker_heartbeat_pid is not None:
+        dead_mark = " ✗" if c.ticker_heartbeat_pid_alive is False else ""
+        pid_suffix = f", pid {c.ticker_heartbeat_pid}{dead_mark}"
     header.append(
         f"  (beat {fmt_age_seconds(c.ticker_heartbeat_age_seconds)}, "
-        f"success {fmt_age_seconds(c.ticker_last_success_age_seconds)})\n\n",
+        f"success {fmt_age_seconds(c.ticker_last_success_age_seconds)}{pid_suffix})\n\n",
         style=theme.banner_dim,
     )
     header.append(
@@ -397,6 +408,10 @@ def _window_counters(stats: CronJobExecutionStats | None) -> str:
         parts.append(f"{stats.failed_24h}✗")
     if stats.running_24h:
         parts.append(f"{stats.running_24h}▶")
+    if stats.cancelled_24h:
+        parts.append(f"{stats.cancelled_24h}⊘")
+    if stats.missed_24h:
+        parts.append(f"{stats.missed_24h}⏭")
     if stats.unknown_24h:
         parts.append(f"{stats.unknown_24h}?")
     return " ".join(parts) if parts else "—"
@@ -586,6 +601,12 @@ def _retention_line(executions: CronExecutionsState, theme: Theme) -> Text | Non
             f" to {fmt_age_seconds(executions.oldest_claimed_age_seconds)} ago",
             style=theme.banner_dim,
         )
+    if executions.wedged_claim_count:
+        line.append(
+            f"\n  ⚠ {executions.wedged_claim_count} wedged running/claimed execution(s)"
+            " with no progress for >2h",
+            style=theme.ui_error,
+        )
     if executions.at_retention_cap:
         line.append(
             f"\n  ⚠ at the {executions.retention_cap}-record retention cap — older terminal runs"
@@ -613,7 +634,14 @@ def _recent_executions_table(executions: CronExecutionsState, theme: Theme) -> T
     table.add_column("Error", style=theme.ui_error)
 
     for run in executions.recent:
-        status_color = theme.ui_error if run.status == "failed" else theme.banner_text
+        if run.status == "failed":
+            status_color = theme.ui_error
+        elif run.status == "missed":
+            status_color = theme.ui_warn
+        elif run.status == "cancelled":
+            status_color = theme.banner_dim
+        else:
+            status_color = theme.banner_text
         delivery = [_delivery_cell(run, theme)] if show_delivery else []
         table.add_row(
             escape(run.job_name or run.job_id or "—"),

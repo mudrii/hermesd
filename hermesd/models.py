@@ -565,6 +565,9 @@ class MigrationState(BaseModel):
 class SessionInfo(BaseModel):
     session_id: str
     source: str = ""
+    # v0.23+: local TUI/desktop/web sessions normalize `source` to "local" while
+    # preserving the originating surface in `created_source` ("tui", "desktop", ...).
+    created_source: str = ""
     model: str = ""
     parent_session_id: str = ""
     billing_provider: str = ""
@@ -586,6 +589,7 @@ class SessionInfo(BaseModel):
     api_call_count: int = 0
     cwd: str = ""
     archived: bool = False
+    auto_archived: bool = False
     rewind_count: int = 0
     handoff_state: str = ""
     handoff_platform: str = ""
@@ -617,7 +621,13 @@ class SessionInfo(BaseModel):
     compression_failure_cooldown_until: float | None = None
     compression_fallback_streak: int = 0
     compression_ineffective_count: int = 0
+    compression_overload_streak: int = 0
     compression_recovery_deadline: float | None = None
+
+    @property
+    def effective_source(self) -> str:
+        """Originating surface when ``source`` was normalized to ``local``."""
+        return self.created_source or self.source
 
     @property
     def has_authoritative_cost(self) -> bool:
@@ -1126,6 +1136,8 @@ class CheckpointInfo(BaseModel):
     commit_count: int = 0
     last_reason: str = ""
     last_checkpoint_at: float | None = None
+    storage_version: int = 1
+    gc_pending: bool = False
 
 
 class CronModelSource(StrEnum):
@@ -1222,6 +1234,7 @@ class CronExecution(BaseModel):
     status: str = ""
     started_age_seconds: float | None = None
     duration_seconds: float | None = None
+    progress_age_seconds: float | None = None
     error_excerpt: str = ""
     # Delivery is a separate question from execution: "" means the schema or the
     # row records no outcome, which is not the same as a failed delivery.
@@ -1233,7 +1246,7 @@ class CronExecution(BaseModel):
 class CronJobExecutionStats(BaseModel):
     """One job's recorded executions inside the 24-hour window.
 
-    ``total_24h`` is the denominator the four buckets reconcile against, so a
+    ``total_24h`` is the denominator the buckets reconcile against, so a
     window can be checked for arithmetic that silently dropped a row. ``unknown``
     is a real upstream terminal status and also catches any value hermesd has not
     seen; it is never folded into ``failed``, which would imply a retry is safe.
@@ -1249,6 +1262,8 @@ class CronJobExecutionStats(BaseModel):
     completed_24h: int = 0
     failed_24h: int = 0
     running_24h: int = 0
+    cancelled_24h: int = 0
+    missed_24h: int = 0
     unknown_24h: int = 0
     delivery_tracked: bool = False
     delivery_outcomes_24h: dict[str, int] = Field(default_factory=dict)
@@ -1298,6 +1313,8 @@ class CronExecutionsState(BaseModel):
     at_retention_cap: bool = False
     oldest_claimed_age_seconds: float | None = None
     newest_claimed_age_seconds: float | None = None
+    # Running/claimed rows with no progress_at (or claim) update for > 2 hours.
+    wedged_claim_count: int = 0
 
 
 class CronJobUsage(BaseModel):
@@ -1426,6 +1443,8 @@ class CronRecoveryState(BaseModel):
 class CronState(BaseModel):
     last_tick_ago_seconds: float | None = None
     ticker_heartbeat_age_seconds: float | None = None
+    ticker_heartbeat_pid: int | None = None
+    ticker_heartbeat_pid_alive: bool | None = None
     ticker_last_success_age_seconds: float | None = None
     ticker_health: CronTickerHealth = CronTickerHealth.UNKNOWN
     # ``cron/ticker_last_error`` is ``"<epoch>\n<message>"`` and is *unlinked* on
@@ -2055,6 +2074,8 @@ class SkillsPromptSnapshot(BaseModel):
 
     prompted_skill_count: int = 0
     prompt_snapshot_age_seconds: float | None = None
+    snapshot_version: int = 0
+    desc_limit: int = 0
 
 
 class MemoryOverview(BaseModel):
@@ -2062,9 +2083,17 @@ class MemoryOverview(BaseModel):
     memory_file_count: int = 0
     memory_word_count: int = 0
     user_word_count: int = 0
+    memory_char_count: int = 0
+    user_char_count: int = 0
+    memory_char_limit: int = 2200
+    user_char_limit: int = 1375
     soul_size_bytes: int = 0
     soul_excerpt: str = ""
     memory_files: list[str] = Field(default_factory=list)
+    drift_backup_count: int = 0
+    drift_backup_files: list[str] = Field(default_factory=list)
+    provider_disabled: bool = False
+    provider_migration_failures: int = 0
     skill_usage_count: int = 0
     learned_skill_count: int = 0
     pinned_skill_count: int = 0
@@ -2074,6 +2103,8 @@ class MemoryOverview(BaseModel):
 
 class ProfileSummary(BaseModel):
     name: str
+    display_name: str = ""
+    description: str = ""
     session_count: int = 0
     latest_log_mtime: float | None = None
     skill_count: int = 0
@@ -2101,6 +2132,8 @@ class DuplicatePlatformCredential(BaseModel):
 class ProfilesState(BaseModel):
     profile_count: int = 0
     profiles: list[ProfileSummary] = Field(default_factory=list)
+    deleted_tombstone_count: int = 0
+    incomplete_delete_profiles: list[str] = Field(default_factory=list)
     # `profile_credentials` source: root .env ("default") and profiles/*/.env.
     duplicate_platform_credentials: list[DuplicatePlatformCredential] = Field(default_factory=list)
 
@@ -2231,12 +2264,16 @@ class KanbanTaskSummary(BaseModel):
     claim_expires: int = 0
     current_run_id: int = 0
     model_override: str = ""
+    provider_override: str = ""
+    reasoning_effort: str = ""
     branch_name: str = ""
     skills: str = ""
     completed_at: int = 0
     workspace_path: str = ""
     goal_mode: str = ""
     current_step_key: str = ""
+    block_kind: str = ""
+    block_recurrences: int = 0
     # Completion contract: "" (local-only), "OWNER/REPO", or an exact PR URL.
     # A PR-contract task gates completion on repository exact-head CI
     # (tools/kanban_tools_schemas.py:461-464), so a done-looking review card
@@ -2321,7 +2358,9 @@ class KanbanState(BaseModel):
     link_count: int = 0
     attachment_count: int = 0
     board_count: int = 0
+    archived_board_count: int = 0
     current_board: str = ""
+    current_board_archived: bool = False
     stale_claim_count: int = 0
     # Listed tasks and runs whose live worker pid now belongs to another
     # process (``kanban_worker_identity`` source).
@@ -2985,6 +3024,9 @@ class DiskUsageState(BaseModel):
     checkpoints_enabled: bool = False
     checkpoints_cap_mb: int = 500
     checkpoints_over_cap: bool = False
+    checkpoint_gc_pending: bool = False
+    checkpoint_legacy_count: int = 0
+    checkpoint_legacy_bytes: int = 0
     scratch_bytes: int = 0
     scratch_truncated: bool = False
     # cache/* dirs outside the pruned scratch/terminal at or above 1 GiB
@@ -3162,6 +3204,7 @@ class SkillCurationWindow(BaseModel):
     name: str
     state: str = ""
     pinned: bool = False
+    locked: bool = False
     patch_pending_reuse: bool = False
     last_activity_age_seconds: float | None = None
     days_until_stale: float | None = None
@@ -3216,6 +3259,7 @@ class CuratorRun(BaseModel):
     state_archived_count: int = 0
     state_unknown_count: int = 0
     pinned_count: int = 0
+    locked_count: int = 0
     # Display-bounded slice of the per-skill windows, soonest deadline first;
     # managed_skill_count is the complete number.
     skill_windows: list[SkillCurationWindow] = Field(default_factory=list)

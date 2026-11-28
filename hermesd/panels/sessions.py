@@ -190,7 +190,7 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     for s in state.sessions[:4]:
         sid_short = tail_terminal_text(s.session_id, 6)
         lines.append(f"  #{sid_short}", style=theme.session_label)
-        lines.append(f" {sanitize_terminal_text(s.source):<4}", style=theme.ui_label)
+        lines.append(f" {sanitize_terminal_text(s.effective_source):<4}", style=theme.ui_label)
         if s.is_active:
             lines.append(" ● ", style=f"bold {theme.ui_ok}")
         else:
@@ -330,7 +330,7 @@ def _sessions_table(sessions: list[SessionInfo], theme: Theme) -> Table:
         )
         table.add_row(
             sid,
-            escape(s.source),
+            escape(s.effective_source),
             escape(s.model) if s.model else "—",
             escape(tail_terminal_text(s.parent_session_id, 8)) if s.parent_session_id else "—",
             escape(s.billing_provider) if s.billing_provider else "—",
@@ -389,6 +389,7 @@ def _session_matches(
         [
             session.session_id,
             session.source,
+            session.created_source,
             session.model,
             session.parent_session_id,
             session.billing_provider,
@@ -429,6 +430,9 @@ def _match_session_field(
             return False
         expected_archived = value in _ACTIVE_TRUE_VALUES
         return session.archived is expected_archived
+    if field_name == "source":
+        candidates = {session.source.lower(), session.created_source.lower()} - {""}
+        return value in candidates if candidates else value == ""
     field_map = {
         "id": session.session_id,
         "source": session.source,
@@ -781,7 +785,9 @@ def _compression_warnings(sessions: list[SessionInfo], theme: Theme, *, now: flo
             break
     recovery_shown = 0
     for session in sessions:
-        if not session.compression_recovery_active(now):
+        if not (
+            session.compression_recovery_active(now) or session.compression_overload_streak > 0
+        ):
             continue
         lines.append(f"  {tail_terminal_text(session.session_id, 8)}  ", style=theme.ui_label)
         lines.append("recovery — ", style=theme.ui_accent)
@@ -820,6 +826,8 @@ def _recovery_detail(session: SessionInfo, now: float) -> str:
         parts.append(f"fallback streak {session.compression_fallback_streak}")
     if session.compression_ineffective_count:
         parts.append(f"ineffective {session.compression_ineffective_count}")
+    if session.compression_overload_streak:
+        parts.append(f"overload streak {session.compression_overload_streak}")
     return ", ".join(parts)
 
 
@@ -839,6 +847,7 @@ def _runtime_table(sessions: list[SessionInfo], theme: Theme) -> Table | None:
         if session.api_call_count
         or session.cwd
         or session.archived
+        or session.auto_archived
         or session.rewind_count
         or session.handoff_state
         or session.handoff_platform
@@ -854,7 +863,9 @@ def _runtime_table(sessions: list[SessionInfo], theme: Theme) -> Table | None:
     table.add_column("Handoff", style=theme.banner_text)
     for session in runtime_sessions:
         flags = []
-        if session.archived:
+        if session.auto_archived:
+            flags.append("auto-archived")
+        elif session.archived:
             flags.append("archived")
         if session.rewind_count:
             flags.append(f"rewind:{session.rewind_count}")

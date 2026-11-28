@@ -37,6 +37,11 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     if duplicates:
         noun = "credential" if duplicates == 1 else "credentials"
         lines.append(f"\n  ⚠ {duplicates} platform {noun} in several profiles", style=theme.ui_warn)
+    if state.profiles.incomplete_delete_profiles:
+        lines.append(
+            f"\n  ⚠ {len(state.profiles.incomplete_delete_profiles)} incomplete profile deletion(s)",
+            style=theme.ui_warn,
+        )
     return Panel(
         lines,
         title=f"[{theme.panel_title_style}]\\[9] Profiles[/]",
@@ -51,6 +56,8 @@ def _render_detail(state: DashboardState, theme: Theme, profile_view_index: int)
     profiles = state.profiles.profiles
     if not profiles:
         empty_sections: list[RenderableType] = [Text("  No profiles found", style=theme.banner_dim)]
+        if state.profiles.incomplete_delete_profiles:
+            empty_sections.append(_incomplete_deletes_text(state, theme))
         if state.profiles.duplicate_platform_credentials:
             empty_sections.append(_duplicate_credentials_text(state, theme))
         return Panel(
@@ -83,9 +90,12 @@ def _render_detail(state: DashboardState, theme: Theme, profile_view_index: int)
 
     for index, profile in enumerate(profiles):
         marker = "▶" if index == viewed_index else ""
+        name_label = escape(profile.name)
+        if profile.display_name and profile.display_name != profile.name:
+            name_label += f" ({escape(profile.display_name)})"
         table.add_row(
             Text(marker, style=f"bold {theme.ui_accent}"),
-            escape(profile.name),
+            name_label,
             str(profile.session_count),
             str(profile.skill_count),
             fmt_bytes(profile.db_size_bytes),
@@ -96,7 +106,16 @@ def _render_detail(state: DashboardState, theme: Theme, profile_view_index: int)
     excerpt = Text()
     excerpt.append("\nViewed profile: ", style=theme.ui_label)
     excerpt.append(sanitize_terminal_text(viewed_profile.name), style=theme.ui_accent)
+    if viewed_profile.display_name and viewed_profile.display_name != viewed_profile.name:
+        excerpt.append(
+            f" ({sanitize_terminal_text(viewed_profile.display_name)})",
+            style=theme.banner_text,
+        )
     excerpt.append("\n")
+    if viewed_profile.description:
+        excerpt.append("Description: ", style=theme.ui_label)
+        excerpt.append(sanitize_terminal_text(viewed_profile.description), style=theme.banner_text)
+        excerpt.append("\n")
     if viewed_profile.soul_excerpt:
         excerpt.append("SOUL: ", style=theme.ui_label)
         excerpt.append(sanitize_terminal_text(viewed_profile.soul_excerpt), style=theme.banner_text)
@@ -105,6 +124,8 @@ def _render_detail(state: DashboardState, theme: Theme, profile_view_index: int)
         excerpt.append("—", style=theme.banner_dim)
 
     sections: list[RenderableType] = [header, table, excerpt]
+    if state.profiles.incomplete_delete_profiles or state.profiles.deleted_tombstone_count:
+        sections.append(_incomplete_deletes_text(state, theme))
     if state.profiles.duplicate_platform_credentials:
         sections.append(_duplicate_credentials_text(state, theme))
 
@@ -128,6 +149,24 @@ def _files_label(config_present: bool, env_present: bool) -> str:
     if not env_present:
         problems.append("no .env")
     return ", ".join(problems)
+
+
+def _incomplete_deletes_text(state: DashboardState, theme: Theme) -> Text:
+    text = Text()
+    if state.profiles.incomplete_delete_profiles:
+        text.append("\n⚠ Incomplete profile deletions\n", style=f"bold {theme.ui_warn}")
+        text.append(
+            "  "
+            + sanitize_terminal_text(", ".join(state.profiles.incomplete_delete_profiles))
+            + "\n",
+            style=theme.ui_warn,
+        )
+    if state.profiles.deleted_tombstone_count:
+        text.append(
+            f"  Deleted tombstones in profiles/.deleted/: {state.profiles.deleted_tombstone_count}\n",
+            style=theme.banner_dim,
+        )
+    return text
 
 
 def _duplicate_credentials_text(state: DashboardState, theme: Theme) -> Text:

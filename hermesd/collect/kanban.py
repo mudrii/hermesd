@@ -35,8 +35,9 @@ from hermesd.models import (
 from hermesd.paths import HermesPaths
 
 # Fallback for kanban.claim_ttl_seconds: a task claim older than this with no
-# heartbeat is treated as abandoned. Mirrors hermes-agent's own default.
-_DEFAULT_CLAIM_TTL_SECONDS = 300
+# heartbeat is treated as abandoned. Mirrors hermes-agent v0.23's 900s default
+# (hermes_cli/kanban_db.py:280).
+_DEFAULT_CLAIM_TTL_SECONDS = 900
 
 # Failure circuit breaker: the trip threshold order is per-task max_retries >
 # the dispatcher's kanban.failure_limit config > DEFAULT_FAILURE_LIMIT = 2
@@ -80,12 +81,16 @@ _TASK_SELECT_COLUMNS = (
     "claim_expires",
     "current_run_id",
     "model_override",
+    "provider_override",
+    "reasoning_effort",
     "branch_name",
     "skills",
     "completed_at",
     "workspace_path",
     "goal_mode",
     "current_step_key",
+    "block_kind",
+    "block_recurrences",
     "completion_contract",
     "max_retries",
     "worker_started_at",
@@ -183,6 +188,26 @@ def _read_kanban_state(
                 "task_links": _read_task_links(conn),
                 "recent_runs": [_kanban_run_from_row(row) for row in run_rows],
             }
+        )
+
+
+def _read_kanban_board_block_kinds(
+    db_path: Path,
+    *,
+    resolved: bool = False,
+    protected_home: Path | None = None,
+) -> dict[str, int]:
+    """Per-block_kind counts from a kanban.db (used for the root board summary)."""
+    with _connect_readonly_sqlite(
+        db_path, resolved=resolved, protected_home=protected_home
+    ) as conn:
+        conn.row_factory = sqlite3.Row
+        if not _table_exists(conn, "tasks") or not _column_exists(conn, "tasks", "block_kind"):
+            return {}
+        return _count_by(
+            conn,
+            "SELECT block_kind, COUNT(*) FROM tasks "
+            "WHERE COALESCE(block_kind, '') != '' GROUP BY block_kind",
         )
 
 
@@ -342,12 +367,16 @@ def _kanban_task_from_row(row: dict[str, Any], *, failure_limit: int = 0) -> Kan
         claim_expires=_coerce_int(row.get("claim_expires")),
         current_run_id=_coerce_int(row.get("current_run_id")),
         model_override=str(row.get("model_override") or ""),
+        provider_override=str(row.get("provider_override") or ""),
+        reasoning_effort=str(row.get("reasoning_effort") or ""),
         branch_name=str(row.get("branch_name") or ""),
         skills=str(row.get("skills") or ""),
         completed_at=_coerce_int(row.get("completed_at")),
         workspace_path=str(row.get("workspace_path") or ""),
         goal_mode=str(row.get("goal_mode") or ""),
         current_step_key=str(row.get("current_step_key") or ""),
+        block_kind=str(row.get("block_kind") or ""),
+        block_recurrences=_coerce_int(row.get("block_recurrences")),
         # The contract may be a PR URL, so it goes through the same URL
         # redactor as every other URL hermesd surfaces; a plain ``OWNER/REPO``
         # has no credential shape and passes through unchanged.

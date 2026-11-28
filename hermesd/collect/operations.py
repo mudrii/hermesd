@@ -1563,7 +1563,36 @@ def _read_disk_usage(
         return size, truncated
 
     sessions_bytes, sessions_truncated = walk(profile_home / "sessions")
-    checkpoints_bytes, checkpoints_truncated = walk(profile_home / "checkpoints")
+    checkpoints_dir = profile_home / "checkpoints"
+    checkpoints_bytes, checkpoints_truncated = walk(checkpoints_dir)
+    checkpoint_gc_pending = False
+    checkpoint_legacy_count = 0
+    checkpoint_legacy_bytes = 0
+    if _safe_child_path(checkpoints_dir, profile_home) and checkpoints_dir.is_dir():
+        gc_marker = checkpoints_dir / "store" / ".gc-pending"
+        checkpoint_gc_pending = (
+            _safe_child_path(gc_marker, checkpoints_dir)
+            and _exists_strict(gc_marker)
+            and gc_marker.is_file()
+        )
+        with contextlib.suppress(OSError):
+            for entry in sorted(islice(checkpoints_dir.iterdir(), _BOUNDED_SCAN_LIMIT)):
+                if (
+                    entry.name.startswith("legacy-")
+                    and not entry.is_symlink()
+                    and entry.is_dir()
+                    and _path_resolves_under(entry, checkpoints_dir)
+                ):
+                    checkpoint_legacy_count += 1
+                    legacy_walk = _cached_tree_bytes(
+                        entry,
+                        now=now,
+                        cache=tree_cache,
+                        min_interval=_DISK_WALK_MIN_INTERVAL_SECONDS,
+                        may_walk=True,
+                    )
+                    if legacy_walk is not None:
+                        checkpoint_legacy_bytes += legacy_walk[0]
     cache_dir = profile_home / "cache"
     scratch_bytes = 0
     scratch_truncated = False
@@ -1598,6 +1627,9 @@ def _read_disk_usage(
         checkpoints_enabled=enabled,
         checkpoints_cap_mb=cap_mb,
         checkpoints_over_cap=enabled and cap_mb > 0 and checkpoints_bytes >= cap_mb * _MIB,
+        checkpoint_gc_pending=checkpoint_gc_pending,
+        checkpoint_legacy_count=checkpoint_legacy_count,
+        checkpoint_legacy_bytes=checkpoint_legacy_bytes,
         scratch_bytes=scratch_bytes,
         scratch_truncated=scratch_truncated,
         cache_hogs=hogs,

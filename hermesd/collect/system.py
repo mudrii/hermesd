@@ -289,7 +289,50 @@ def _git_ref_signature(repo_dir: Path) -> tuple[int, ...]:
     )
 
 
-def _git_checkpoint_summary(repo_dir: Path) -> tuple[int, float | None, str]:
+def _git_v2_ref_signature(store_dir: Path, hash_id: str) -> tuple[int, ...]:
+    """Cheap fingerprint of one project ref inside a v2 shared checkpoint store."""
+    return (
+        _mtime_ns(store_dir / "refs" / "hermes" / hash_id),
+        _mtime_ns(store_dir / "packed-refs"),
+        _mtime_ns(store_dir / "projects" / f"{hash_id}.json"),
+    )
+
+
+def _is_safe_checkpoint_hash(name: str) -> bool:
+    """Validate a single-segment checkpoint project hash / ref suffix."""
+    return bool(name) and len(name) <= 64 and all(ch in "0123456789abcdefABCDEF_-" for ch in name)
+
+
+def _git_v2_project_refs(store_dir: Path) -> list[str]:
+    """Project hash ids present under refs/hermes/* or packed-refs in a v2 store."""
+    found: set[str] = set()
+    hermes_refs = store_dir / "refs" / "hermes"
+    if not hermes_refs.is_symlink() and hermes_refs.is_dir():
+        with contextlib.suppress(OSError):
+            for idx, entry in enumerate(hermes_refs.iterdir()):
+                if idx >= _GIT_REF_SCAN_LIMIT:
+                    break
+                if (
+                    not entry.is_symlink()
+                    and entry.is_file()
+                    and _is_safe_checkpoint_hash(entry.name)
+                ):
+                    found.add(entry.name)
+    packed = store_dir / "packed-refs"
+    if not packed.is_symlink() and packed.is_file():
+        for line in _read_text_capped(packed, store_dir).splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or stripped.startswith("^"):
+                continue
+            parts = stripped.split(None, 1)
+            if len(parts) == 2 and parts[1].startswith("refs/hermes/"):
+                suffix = parts[1].removeprefix("refs/hermes/")
+                if _is_safe_checkpoint_hash(suffix):
+                    found.add(suffix)
+    return sorted(found)[:_GIT_REF_SCAN_LIMIT]
+
+
+def _git_checkpoint_summary(repo_dir: Path, *, ref: str = "HEAD") -> tuple[int, float | None, str]:
     git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     git_env.update(
         GIT_CONFIG_NOSYSTEM="1",
@@ -324,7 +367,7 @@ def _git_checkpoint_summary(repo_dir: Path) -> tuple[int, float | None, str]:
             raise OSError(f"git {args[0]} failed while reading checkpoint metadata")
         return result.stdout.strip()
 
-    raw_count = read_metadata("rev-list", "--count", "--ignore-missing", "HEAD")
+    raw_count = read_metadata("rev-list", "--count", "--ignore-missing", ref)
     try:
         commit_count = int(raw_count)
     except ValueError as exc:
@@ -332,7 +375,7 @@ def _git_checkpoint_summary(repo_dir: Path) -> tuple[int, float | None, str]:
     if commit_count == 0:
         return 0, None, ""
 
-    raw = read_metadata("log", "-1", "--no-show-signature", "--format=%ct%x09%s", "HEAD")
+    raw = read_metadata("log", "-1", "--no-show-signature", "--format=%ct%x09%s", ref)
     if "\t" not in raw:
         return commit_count, None, raw
 

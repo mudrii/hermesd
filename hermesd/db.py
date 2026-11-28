@@ -339,6 +339,7 @@ class HermesDB:
         wanted_columns = [
             "id",
             "source",
+            "created_source",
             "model",
             "parent_session_id",
             "started_at",
@@ -362,6 +363,7 @@ class HermesDB:
             "cwd",
             "rewind_count",
             "archived",
+            "auto_archived",
             "handoff_state",
             "handoff_platform",
             "handoff_error",
@@ -385,6 +387,7 @@ class HermesDB:
             "compression_failure_error",
             "compression_fallback_streak",
             "compression_ineffective_count",
+            "compression_overload_streak",
             "compression_recovery_deadline",
             # Analytics columns (hermes_state_common.py:366,391); absent on
             # databases written before they landed.

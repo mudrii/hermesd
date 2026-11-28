@@ -9,7 +9,12 @@ from rich.table import Table
 from rich.text import Text
 
 from hermesd.models import BackgroundProcessInfo, DashboardState, ToolStats, WorkerIdentity
-from hermesd.panels.formatting import IdentityMemo, sanitize_terminal_text, section_heading
+from hermesd.panels.formatting import (
+    IdentityMemo,
+    fmt_bytes,
+    sanitize_terminal_text,
+    section_heading,
+)
 from hermesd.panels.formatting import escape_terminal_text as escape
 from hermesd.theme import Theme
 
@@ -31,7 +36,10 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
         lines.append(f"  ⚠ {orphaned} orphaned", style=theme.ui_warn)
     lines.append("\n")
     lines.append("  Checkpoints: ", style=theme.ui_label)
-    lines.append(f"{len(state.checkpoints)} repo\n", style=theme.banner_text)
+    lines.append(f"{len(state.checkpoints)} repo", style=theme.banner_text)
+    if state.disk.checkpoint_gc_pending or any(cp.gc_pending for cp in state.checkpoints):
+        lines.append("  ⚠ GC pending", style=theme.ui_warn)
+    lines.append("\n")
     unavailable = len(state.toolset_availability.unavailable_toolsets)
     if unavailable:
         plural = "" if unavailable == 1 else "s"
@@ -174,8 +182,25 @@ def _background_processes_section(state: DashboardState, theme: Theme) -> list[R
 
 def _checkpoints_section(state: DashboardState, theme: Theme) -> list[RenderableType]:
     header = section_heading(f"Checkpoints ({len(state.checkpoints)})", theme, leading_blank=False)
+    sections: list[RenderableType] = [header]
+    gc_pending = state.disk.checkpoint_gc_pending or any(cp.gc_pending for cp in state.checkpoints)
+    if gc_pending or state.disk.checkpoint_legacy_count:
+        notice = Text("  ")
+        if gc_pending:
+            notice.append("⚠ GC pending", style=theme.ui_warn)
+        if state.disk.checkpoint_legacy_count:
+            if gc_pending:
+                notice.append("  ·  ", style=theme.banner_dim)
+            notice.append(
+                f"{state.disk.checkpoint_legacy_count} legacy archive(s) "
+                f"({fmt_bytes(state.disk.checkpoint_legacy_bytes)})",
+                style=theme.banner_dim,
+            )
+        notice.append("\n")
+        sections.append(notice)
     if not state.checkpoints:
-        return [header, Text("  No filesystem checkpoints\n", style=theme.banner_dim)]
+        sections.append(Text("  No filesystem checkpoints\n", style=theme.banner_dim))
+        return sections
     checkpoint_table = Table(box=None, show_header=True, padding=(0, 1))
     checkpoint_table.add_column("Workdir", style=theme.ui_label, min_width=16)
     checkpoint_table.add_column("Commits", justify="right", style=theme.ui_accent, min_width=7)
@@ -188,7 +213,8 @@ def _checkpoints_section(state: DashboardState, theme: Theme) -> list[Renderable
             escape(checkpoint.last_reason) if checkpoint.last_reason else "—",
             _started_label(checkpoint.last_checkpoint_at or 0.0),
         )
-    return [header, checkpoint_table]
+    sections.append(checkpoint_table)
+    return sections
 
 
 def _pid_label(pid: int, alive: bool, identity: WorkerIdentity = WorkerIdentity.NONE) -> str:

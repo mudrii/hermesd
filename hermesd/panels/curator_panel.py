@@ -190,6 +190,8 @@ def _append_hygiene_compact(cur: CuratorRun, lines: Text, theme: Theme) -> None:
     lines.append(_state_counts_label(cur), style=theme.banner_text)
     if cur.pinned_count:
         lines.append(f" · {cur.pinned_count} pinned", style=theme.banner_text)
+    if cur.locked_count:
+        lines.append(f" · {cur.locked_count} locked", style=theme.banner_text)
 
 
 def _hygiene_table(cur: CuratorRun, theme: Theme) -> Table:
@@ -199,6 +201,7 @@ def _hygiene_table(cur: CuratorRun, theme: Theme) -> Table:
     table.add_row("Managed", str(cur.managed_skill_count))
     table.add_row("Patch reuse", _patch_reuse_label(cur))
     table.add_row("Pinned", str(cur.pinned_count))
+    table.add_row("Locked", str(cur.locked_count))
     table.add_row("Thresholds", _threshold_label(cur))
     if cur.skill_windows:
         table.add_row("Windows", _state_counts_label(cur))
@@ -249,6 +252,8 @@ def _window_table(cur: CuratorRun, theme: Theme) -> Table:
         raw_name = window.name
         if window.pinned:
             raw_name += " 📌"
+        if window.locked:
+            raw_name += " 🔒"
         if window.patch_pending_reuse:
             raw_name += " (unreused)"
         table.add_row(

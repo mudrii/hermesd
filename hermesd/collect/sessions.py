@@ -126,12 +126,23 @@ def _count_cost_statuses(rows: list[dict[str, Any]]) -> dict[str, int]:
     return counts
 
 
-def _summarize_breakdown(rows: list[dict[str, Any]], key_name: str) -> list[TokenBreakdown]:
+def _effective_session_source(row: Mapping[str, Any]) -> str:
+    """Originating surface when v0.23 normalized ``source`` to ``local``."""
+    return str(row.get("created_source") or row.get("source") or "unknown")
+
+
+def _summarize_breakdown(
+    rows: list[dict[str, Any]],
+    key_name: str,
+    *,
+    key_fn: Callable[[dict[str, Any]], str] | None = None,
+) -> list[TokenBreakdown]:
     grouped: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         # Breakdown labels are rendered and serialized; URL-shaped values such
         # as billing_base_url may carry userinfo or secret query params.
-        label = _redact_secret_url(str(row.get(key_name) or "unknown"))
+        raw_label = key_fn(row) if key_fn is not None else str(row.get(key_name) or "unknown")
+        label = _redact_secret_url(raw_label)
         grouped.setdefault(label, []).append(row)
 
     summaries = []
@@ -175,8 +186,12 @@ def _usage_analytics(rows: list[dict[str, Any]], *, now: float) -> UsageAnalytic
     day = [row for started_at, row in started if started_at >= now - _DAY_SECONDS]
     return UsageAnalytics(
         daily=_daily_usage(started, now),
-        by_source_24h=_summarize_breakdown(day, key_name="source"),
-        by_source_7d=_summarize_breakdown(week, key_name="source"),
+        by_source_24h=_summarize_breakdown(
+            day, key_name="source", key_fn=_effective_session_source
+        ),
+        by_source_7d=_summarize_breakdown(
+            week, key_name="source", key_fn=_effective_session_source
+        ),
         top_sessions_7d=_top_sessions(week),
         hourly_sessions_7d=_hourly_sessions(
             started_at for started_at, _ in started if started_at >= week_cutoff
@@ -229,7 +244,7 @@ def _top_sessions(rows: list[dict[str, Any]]) -> list[TopSession]:
             # Same chat-controlled free text as the session listing: redact at
             # this boundary too, before the Tokens panel or JSON snapshot sees it.
             title=_redact_secret_text(str(row.get("display_name") or row.get("title") or "")),
-            source=str(row.get("source") or ""),
+            source=str(row.get("created_source") or row.get("source") or ""),
             model=str(row.get("model") or ""),
             input_tokens=_coerce_int(row.get("input_tokens")),
             output_tokens=_coerce_int(row.get("output_tokens")),

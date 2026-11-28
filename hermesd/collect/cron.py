@@ -259,14 +259,36 @@ def _cron_suggestion_count(cron_dir: Path) -> int:
     return total
 
 
+def _count_pending_suggestions(items: list[object]) -> int:
+    """Count pending (or legacy status-less) suggestion records.
+
+    v0.23+ retains dismissed/accepted suggestion records permanently in
+    ``cron/suggestions.json`` so only entries without an explicit non-pending
+    status count as actionable suggestions.
+    """
+    count = 0
+    for item in items:
+        if isinstance(item, dict):
+            raw_status = item.get("status")
+            if raw_status is None:
+                count += 1
+            else:
+                status = str(raw_status).strip().lower()
+                if not status or status == "pending":
+                    count += 1
+        else:
+            count += 1
+    return count
+
+
 def _suggestion_count_from_data(data: object) -> int:
     if isinstance(data, list):
-        return len(data)
+        return _count_pending_suggestions(data)
     if isinstance(data, dict):
         for key in ("suggestions", "items", "jobs"):
             value = data.get(key)
             if isinstance(value, list):
-                return len(value)
+                return _count_pending_suggestions(value)
         return len(data)
     return 0
 
@@ -335,6 +357,7 @@ def _execution_from_row(
         status=str(row.get("status") or ""),
         started_age_seconds=_age_seconds(_iso_to_epoch(started_at), now),
         duration_seconds=_execution_duration(started_at, str(row.get("finished_at") or "")),
+        progress_age_seconds=_age_seconds(_iso_to_epoch(str(row.get("progress_at") or "")), now),
         error_excerpt=_cron_error_excerpt(str(row.get("error") or "")),
         delivery_outcome=str(row.get("delivery_outcome") or ""),
         scheduled_instant=str(row.get("scheduled_instant") or ""),
@@ -379,6 +402,8 @@ def _job_execution_stats(
         entry.completed_24h = int(row.get("completed_24h") or 0)
         entry.failed_24h = int(row.get("failed_24h") or 0)
         entry.running_24h = int(row.get("running_24h") or 0)
+        entry.cancelled_24h = int(row.get("cancelled_24h") or 0)
+        entry.missed_24h = int(row.get("missed_24h") or 0)
         entry.unknown_24h = int(row.get("unknown_24h") or 0)
     for row in delivery_rows:
         job_id = str(row.get("job_id") or "")
@@ -418,12 +443,20 @@ _EXECUTIONS_REQUIRED_COLUMNS = (
 # The status vocabulary hermes-agent writes (its own schema CHECK constraint).
 # Anything outside it — including a NULL or a value added by a newer agent — is
 # counted as unknown rather than dropped or guessed at.
-_EXECUTIONS_KNOWN_STATUSES = ("completed", "failed", "running", "claimed")
+_EXECUTIONS_KNOWN_STATUSES = ("completed", "failed", "running", "claimed", "cancelled", "missed")
 
-# Delivery, handoff and scheduled-occurrence columns were added to the executions
-# schema after the base ones. An older agent has none of them, so every read that
-# touches them is column-aware and degrades to "not recorded" rather than failing.
-_EXECUTIONS_OPTIONAL_COLUMNS = ("delivery_outcome", "handoff_pending", "scheduled_instant")
+# Delivery, handoff, scheduled-occurrence and progress columns were added to the
+# executions schema after the base ones. An older agent has none of them, so
+# every read that touches them is column-aware and degrades cleanly.
+_EXECUTIONS_OPTIONAL_COLUMNS = (
+    "delivery_outcome",
+    "handoff_pending",
+    "scheduled_instant",
+    "progress_at",
+)
+# Running/claimed rows without a progress_at (or claim) refresh past 2 hours
+# match upstream's abandoned-claim cutoff (cron/executions.py:52).
+_WEDGED_CLAIM_STALE_SECONDS = 7200.0
 # Bound on the distinct delivery outcomes retained per job; the count of rows is
 # never bounded, only the vocabulary, so an untrusted value cannot grow the map.
 _DELIVERY_OUTCOME_KIND_LIMIT = 8
@@ -431,9 +464,9 @@ _DELIVERY_OUTCOME_KIND_LIMIT = 8
 # Upstream's MAX_TERMINAL_EXECUTIONS: terminal history is pruned to this many
 # records, keeping the newest by finished_at. In-flight rows are never pruned.
 _MAX_TERMINAL_EXECUTIONS = 1000
-# The statuses upstream treats as terminal for that pruning. 'unknown' counts,
-# which is why it has to be a reported bucket rather than a discarded one.
-_EXECUTIONS_TERMINAL_STATUSES = ("completed", "failed", "unknown")
+# The statuses upstream treats as terminal for that pruning. 'unknown',
+# 'cancelled' and 'missed' all count as terminal in v0.23+.
+_EXECUTIONS_TERMINAL_STATUSES = ("completed", "failed", "unknown", "cancelled", "missed")
 
 
 def _executions_columns(conn: sqlite3.Connection) -> set[str]:
@@ -528,6 +561,8 @@ def _execution_window_rows(
         "SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_24h, "
         "SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_24h, "
         "SUM(CASE WHEN status IN ('running', 'claimed') THEN 1 ELSE 0 END) AS running_24h, "
+        "SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled_24h, "
+        "SUM(CASE WHEN status = 'missed' THEN 1 ELSE 0 END) AS missed_24h, "
         f"SUM(CASE WHEN status IS NULL OR status NOT IN ({known}) "
         "THEN 1 ELSE 0 END) AS unknown_24h "
         "FROM executions WHERE hermes_epoch(claimed_at) BETWEEN ? AND ? "
@@ -597,7 +632,28 @@ def _execution_retention_fields(
         "at_retention_cap": terminal >= _MAX_TERMINAL_EXECUTIONS,
         "oldest_claimed_age_seconds": _age_seconds(row.get("oldest_epoch"), now),
         "newest_claimed_age_seconds": _age_seconds(row.get("newest_epoch"), now),
+        "wedged_claim_count": _wedged_claim_count(conn, now=now, columns=columns),
     }
+
+
+def _wedged_claim_count(conn: sqlite3.Connection, *, now: float, columns: set[str]) -> int:
+    """Running/claimed executions whose latest progress/start/claim stamp is >2h old."""
+    if not _executions_schema_compatible(columns):
+        return 0
+    stamp_expr = (
+        "COALESCE(NULLIF(progress_at, ''), NULLIF(started_at, ''), claimed_at)"
+        if "progress_at" in columns
+        else "COALESCE(NULLIF(started_at, ''), claimed_at)"
+    )
+    rows = _execution_rows(
+        conn,
+        "SELECT COUNT(*) AS wedged FROM executions "
+        "WHERE status IN ('running', 'claimed') "
+        f"AND hermes_epoch({stamp_expr}) < ?",
+        (now - _WEDGED_CLAIM_STALE_SECONDS,),
+        columns=columns,
+    )
+    return int(rows[0].get("wedged") or 0) if rows else 0
 
 
 def _last_execution_rows(conn: sqlite3.Connection, *, columns: set[str]) -> list[dict[str, Any]]:
@@ -742,9 +798,31 @@ def _epoch_from_text(raw: str) -> float | None:
     return parsed if math.isfinite(parsed) else None
 
 
+def _heartbeat_epoch_and_pid(raw: str) -> tuple[float | None, int | None]:
+    """Parse ``cron/ticker_heartbeat`` in either ``<epoch>`` or v0.23 ``<epoch> <pid>`` shape."""
+    parts = raw.strip().split()
+    if not parts or len(parts) > 2:
+        return None, None
+    epoch = _epoch_from_text(parts[0])
+    if epoch is None:
+        return None, None
+    if len(parts) == 1:
+        return epoch, None
+    pid_text = parts[1]
+    if not (len(pid_text) <= 10 and pid_text.isascii() and pid_text.isdigit()):
+        return epoch, None
+    pid = int(pid_text)
+    return epoch, (pid if 0 < pid <= 2**31 - 1 else None)
+
+
 def _cron_ticker_epoch(path: Path, root: Path) -> float | None:
     """The single epoch float held in a ticker stamp file, or None if unusable."""
     return _epoch_from_text(_read_text_capped(path, root))
+
+
+def _cron_ticker_heartbeat(path: Path, root: Path) -> tuple[float | None, int | None]:
+    """Epoch and optional writer pid from ``cron/ticker_heartbeat``."""
+    return _heartbeat_epoch_and_pid(_read_text_capped(path, root))
 
 
 def _cron_marker_present(cron_dir: Path, name: str, root: Path) -> bool:
@@ -856,9 +934,25 @@ def _cron_ticker_ages(
     root: Path,
 ) -> tuple[float | None, float | None]:
     """Ages of the ticker heartbeat and last-success stamps, clamped at zero."""
+    hb_epoch, _ = _cron_ticker_heartbeat(cron_dir / "ticker_heartbeat", root)
     return (
-        _age_seconds(_cron_ticker_epoch(cron_dir / "ticker_heartbeat", root), now),
+        _age_seconds(hb_epoch, now),
         _age_seconds(_cron_ticker_epoch(cron_dir / "ticker_last_success", root), now),
+    )
+
+
+def _cron_ticker_status(
+    cron_dir: Path,
+    *,
+    now: float,
+    root: Path,
+) -> tuple[float | None, float | None, int | None]:
+    """Heartbeat age, last-success age, and optional heartbeat writer PID."""
+    hb_epoch, hb_pid = _cron_ticker_heartbeat(cron_dir / "ticker_heartbeat", root)
+    return (
+        _age_seconds(hb_epoch, now),
+        _age_seconds(_cron_ticker_epoch(cron_dir / "ticker_last_success", root), now),
+        hb_pid,
     )
 
 

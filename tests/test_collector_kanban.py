@@ -179,7 +179,7 @@ def test_collect_kanban_stale_claims_counted_with_only_heartbeat_column(hermes_h
     conn.execute(
         "INSERT INTO tasks (id, title, status, created_at, last_heartbeat_at) "
         "VALUES (?, ?, ?, ?, ?)",
-        ("stale-task", "Stale task", "running", 1, now - 600),
+        ("stale-task", "Stale task", "running", 1, now - 1200),
     )
     conn.execute(
         "INSERT INTO tasks (id, title, status, created_at, last_heartbeat_at) "

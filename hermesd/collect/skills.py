@@ -18,6 +18,7 @@ from hermesd.collect.common import (
     _as_dict,
     _as_list,
     _coerce_bool,
+    _coerce_int,
     _exists_strict,
     _path_resolves_under,
     _read_text_capped_strict,
@@ -173,10 +174,12 @@ def _mcp_schema_cache_summary(
 
 
 def _skills_prompt_summary(data: dict[str, Any], age_seconds: float | None) -> SkillsPromptSnapshot:
-    """Summarize ``.skills_prompt_snapshot.json``: prompted skill count and age."""
+    """Summarize ``.skills_prompt_snapshot.json``: prompted skill count, version, desc_limit, age."""
     return SkillsPromptSnapshot(
         prompted_skill_count=len(_as_list(data.get("skills"))),
         prompt_snapshot_age_seconds=age_seconds,
+        snapshot_version=_coerce_int(data.get("version")),
+        desc_limit=_coerce_int(data.get("desc_limit")),
     )
 
 
@@ -259,6 +262,15 @@ def _word_count(path: Path, root: Path | None = None) -> int:
     if not _exists_strict(path):
         return 0
     return len(_read_text_capped_strict(path, root).split())
+
+
+def _char_count(path: Path, root: Path | None = None) -> int:
+    """Character count of a confined regular memory document, 0 when absent/unsafe."""
+    if path.is_symlink() or (root is not None and not _path_resolves_under(path, root)):
+        return 0
+    if not _exists_strict(path):
+        return 0
+    return len(_read_text_capped_strict(path, root))
 
 
 def _read_soul_excerpt(path: Path, root: Path | None = None) -> str:

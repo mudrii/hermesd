@@ -326,9 +326,13 @@ def _bounded_name_list(count: int, names: list[str]) -> str:
 def _prompted_skills_text(state: DashboardState, theme: Theme) -> Text:
     prompt = state.skills_prompt
     text = Text()
+    meta = [f"snapshot {fmt_age_seconds(prompt.prompt_snapshot_age_seconds)} ago"]
+    if prompt.snapshot_version:
+        meta.append(f"v{prompt.snapshot_version}")
+    if prompt.desc_limit:
+        meta.append(f"desc_limit={prompt.desc_limit}")
     text.append(
-        f"\nPrompted skills: {prompt.prompted_skill_count} "
-        f"(snapshot {fmt_age_seconds(prompt.prompt_snapshot_age_seconds)} ago)",
+        f"\nPrompted skills: {prompt.prompted_skill_count} ({', '.join(meta)})",
         style=theme.banner_text,
     )
     return text
