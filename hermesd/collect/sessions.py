@@ -24,6 +24,8 @@ from hermesd.collect.common import (
 )
 from hermesd.collect.redaction import (
     _redact_bare_credentials,
+    _redact_command_string,
+    _redact_secret_args,
     _redact_secret_text,
     _redact_secret_url,
     _redact_text_fields,
@@ -413,11 +415,17 @@ def _background_process_from_ledger(
     entry: Mapping[str, Any],
     pid_exists: Callable[[int], bool],
 ) -> BackgroundProcessInfo:
-    pid = _coerce_int(entry.get("pid"))
+    raw_pid = entry.get("pid")
+    pid = 0 if isinstance(raw_pid, bool) else _coerce_int(raw_pid)
     purpose = str(entry.get("purpose") or "")
+    raw_argv = entry.get("argv")
+    if isinstance(raw_argv, list):
+        command = " ".join(_redact_secret_args(raw_argv))[:400]
+    else:
+        command = _redact_command_string(str(raw_argv or "")[:4096])[:400]
     return BackgroundProcessInfo(
         session_id=str(entry.get("session_id") or "") or purpose or f"pid:{pid}",
-        command=str(entry.get("argv") or ""),
+        command=command,
         pid=pid,
         # The ledger records the install root a process runs from; it is the
         # closest thing it carries to a working directory.
@@ -428,7 +436,7 @@ def _background_process_from_ledger(
         purpose=purpose,
         port=_coerce_int(entry.get("port")),
         profile=str(entry.get("profile") or ""),
-        alive=bool(pid) and pid_exists(pid),
+        alive=pid > 0 and pid_exists(pid),
     )
 
 
@@ -750,11 +758,12 @@ def _hygiene_fields(
 def _route_free_text(value: object) -> str:
     """Redact one remote-controlled ``entry_json`` string.
 
-    Bare credential shapes are scrubbed first (a chat display name carries no
-    ``key = value`` label), then the field-oriented pass runs so multi-word
-    values under a secret key still collapse.
+    Runs the full text redactor (URLs, Bearer tokens, key=value fields, and
+    bounded bare credentials) plus the unanchored bare-credential pass for
+    glued chat metadata prefixes.
     """
-    return _redact_text_fields(_redact_bare_credentials(str(value or "")))
+    raw = str(value or "")[:4096]
+    return _redact_text_fields(_redact_bare_credentials(_redact_secret_text(raw)))
 
 
 # Chat-controlled free text from ``entry_json``: redacted *and* clipped, because

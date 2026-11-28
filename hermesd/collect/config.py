@@ -23,6 +23,7 @@ from hermesd.collect.plugins import PLUGIN_KIND_STANDALONE, gate_plugin, plugin_
 from hermesd.collect.redaction import (
     _API_KEY_FIELD_NAMES,
     _OAUTH_FIELD_NAMES,
+    _redact_secret_text,
     _redact_secret_url,
 )
 from hermesd.models import (
@@ -259,7 +260,13 @@ def _doctor_config_findings(cfg: dict[str, Any]) -> dict[str, Any]:
             url = _endpoint_url(entry)
             if not url or url in twins:
                 continue
-            labels.append(str(entry.get("name") or "").strip() or _redact_secret_url(url))
+            raw_name = str(entry.get("name") or "").strip()
+            label = (
+                _redact_secret_text(raw_name[:4096])[:120]
+                if raw_name
+                else _redact_secret_text(_redact_secret_url(url)[:4096])[:120]
+            )
+            labels.append(label)
     return {
         "stale_root_keys": stale,
         "legacy_custom_provider_labels": labels[:_MAX_LISTED_NAMES],

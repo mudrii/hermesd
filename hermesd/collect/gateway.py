@@ -396,8 +396,8 @@ def _platform_status(
         ingress_url=_recorded_ingress_url(info, state=state, record_current=record_current),
         state=state,
         updated_at=str(info.get("updated_at") or ""),
-        error_code=str(info.get("error_code") or ""),
-        error_message=_redact_secret_text(str(info.get("error_message") or "")),
+        error_code=str(info.get("error_code") or "")[:120],
+        error_message=_redact_secret_text(str(info.get("error_message") or "")[:4096])[:500],
         needs_attention=_coerce_bool(info.get("needs_attention")),
         retrying_since=retrying_since,
         retrying_since_age_seconds=_age_seconds(_iso_to_epoch(retrying_since), now),
@@ -656,7 +656,7 @@ def _lifecycle_status(data: JsonMapping, pid_exists: Callable[[int], bool]) -> _
     return _LifecycleStatus(
         phase=phase,
         last_exit_code=_optional_int(data.get("exit_code")),
-        last_exit_reason=str(data.get("exit_reason") or ""),
+        last_exit_reason=_excerpt(data.get("exit_reason") or "", 200),
         unclean_previous_exit=phase == "running" and pid > 0 and not pid_exists(pid),
         prior_unclean_exit=data.get("prior_unclean_exit") is True,
         prior_suspected_oom=data.get("prior_suspected_oom") is True,
@@ -814,11 +814,11 @@ def _update_receipt_status(data: JsonMapping, now: float, code_sha: str) -> _Upd
     evidence = _skew_evidence(fleet, data, code_sha, unfinished)
     skips = _as_list(data.get("skips"))
     return _UpdateReceipt(
-        outcome=str(data.get("outcome") or ""),
+        outcome=_excerpt(data.get("outcome") or "", 120),
         finished_age_seconds=_age_seconds(_iso_to_epoch(data.get("finished_at")), now),
-        from_version=str(_as_dict(data.get("pre_update")).get("version") or ""),
-        to_version=str(_as_dict(data.get("post_update")).get("version") or ""),
-        failed_step=_first_failed_step(data.get("steps")),
+        from_version=str(_as_dict(data.get("pre_update")).get("version") or "")[:64],
+        to_version=str(_as_dict(data.get("post_update")).get("version") or "")[:64],
+        failed_step=_excerpt(_first_failed_step(data.get("steps")), 120),
         runtime_code_skew=evidence.skewed,
         runtime_code_skew_source=evidence.source,
         update_receipt_unfinished=unfinished,
@@ -1147,25 +1147,23 @@ def _read_exit_diag(path: Path, root: Path, now: float, tail_bytes: int) -> _Exi
     for line in text.splitlines():
         try:
             record = json.loads(line)
-        except ValueError:
-            continue  # includes a line the tail cut in half
+        except (ValueError, RecursionError):
+            continue  # includes a line the tail cut in half or nesting bomb
         if not isinstance(record, dict):
             continue
         tag = str(record.get("tag") or "")
         if not tag:
             continue
-        last_tag = tag[:_EXIT_DIAG_TAG_CHARS]
+        last_tag = tag
         stamp = _iso_to_epoch(record.get("ts"))
-        if stamp is not None:
-            last_age = _age_seconds(stamp, now)
-            if tag == _UNCLEAN_EXIT_TAG and 0 <= now - stamp <= _DAY_SECONDS:
-                unclean_24h += 1
+        last_age = _age_seconds(stamp, now)
+        if stamp is not None and tag == _UNCLEAN_EXIT_TAG and 0 <= now - stamp <= _DAY_SECONDS:
+            unclean_24h += 1
     return _ExitDiag(
         recorded=True,
-        # The ledger is a log file: upstream writes literal tags, but a foreign
-        # or tampered writer can put credential-shaped text in one, and every
-        # other log-derived string hermesd surfaces goes through the redactor.
-        last_tag=_redact_secret_text(last_tag[:_EXIT_DIAG_TAG_CHARS]),
+        # Redact before capping so a credential spanning the cap boundary cannot
+        # survive as a truncated prefix.
+        last_tag=_excerpt(last_tag, _EXIT_DIAG_TAG_CHARS),
         last_age_seconds=last_age,
         unclean_24h=unclean_24h,
         size_bytes=size,

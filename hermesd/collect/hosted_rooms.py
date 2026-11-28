@@ -39,6 +39,7 @@ from typing import Any
 from hermesd.collect.common import (
     _age_seconds,
     _coerce_int,
+    _excerpt,
     _optional_epoch,
     _printable_capped,
 )
@@ -140,7 +141,7 @@ def _room_fields(conn: sqlite3.Connection, *, now: float) -> dict[str, Any]:
 def _room_summary(row: dict[str, Any], *, now: float) -> HostedRoomSummary:
     return HostedRoomSummary(
         room_id=_printable_capped(row.get("room_id"), MAX_HOSTED_ROOM_TEXT_CHARS),
-        name=_printable_capped(row.get("name"), MAX_HOSTED_ROOM_TEXT_CHARS),
+        name=_excerpt(row.get("name") or "", MAX_HOSTED_ROOM_TEXT_CHARS),
         member_count=_member_count(row.get("members_json")),
         authority_epoch=_coerce_int(row.get("authority_epoch")),
         next_seq=_coerce_int(row.get("next_seq")),

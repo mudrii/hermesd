@@ -6,11 +6,26 @@ import contextlib
 import json
 import math
 import os
+import re
 import time
 from datetime import UTC, datetime
+from itertools import islice
 from pathlib import Path
 from stat import S_ISREG
 from typing import Any, BinaryIO
+
+# Strips ANSI/OSC/DCS/SOS/PM/APC escape sequences and C0/C1 control codes at
+# the collector boundary so untrusted excerpts never carry terminal controls.
+_CONTROL_ESCAPE_RE = re.compile(
+    r"\x1b[\]P_X^][^\x07\x1b\x9c\n]*(?:\x07|\x1b\\|\x9c)"
+    r"|\x1b[\]P_X^][^\x07\x1b\x9c\n]*"
+    r"|[\x9d\x90\x98\x9e\x9f][^\x07\x1b\x9c\n]*(?:\x07|\x1b\\|\x9c)?"
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x9b[0-?]*[ -/]*[@-~]"
+    r"|\x1b[ -/]+[@-~]"
+    r"|\x1b."
+    r"|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]"
+)
 
 # Upper bound on any plain-text file read whole (memory cards, manifests,
 # frontmatter, excerpts): ~/.hermes is untrusted input for a read-only viewer.
@@ -399,8 +414,14 @@ def _json_object_capped(
 _EXCERPT_SCAN_CHARS = 4096
 
 
+def _strip_controls(value: str) -> str:
+    if not value:
+        return value
+    return _CONTROL_ESCAPE_RE.sub("", value)
+
+
 def _excerpt(value: object, cap: int) -> str:
-    """One-line excerpt of untrusted text: whitespace collapsed, redacted, then capped.
+    """One-line excerpt of untrusted text: whitespace collapsed, redacted, control-stripped, then capped.
 
     Redaction runs before the cap: slicing first can cut the ``Bearer ``/``key=``
     marker off a credential and keep the token itself.
@@ -408,7 +429,8 @@ def _excerpt(value: object, cap: int) -> str:
     # Deferred so this leaf module keeps no import-time dependency on redaction.
     from hermesd.collect.redaction import _redact_secret_text
 
-    return _redact_secret_text(" ".join(str(value)[:_EXCERPT_SCAN_CHARS].split()))[:cap]
+    collapsed = " ".join(_strip_controls(str(value)[:_EXCERPT_SCAN_CHARS]).split())
+    return _redact_secret_text(collapsed)[:cap]
 
 
 def _optional_int(value: object) -> int | None:
@@ -424,4 +446,5 @@ def _printable_capped(value: object, cap: int) -> str:
     """
     if not isinstance(value, str):
         return ""
-    return "".join(char for char in value if char.isprintable())[:cap]
+    cleaned = _strip_controls(value)
+    return "".join(islice((char for char in cleaned if char.isprintable()), cap))

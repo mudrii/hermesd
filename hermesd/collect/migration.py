@@ -52,7 +52,9 @@ from hermesd.collect.common import (
     _as_list,
     _coerce_bool,
     _coerce_int,
+    _excerpt,
     _iso_to_epoch,
+    _printable_capped,
 )
 from hermesd.file_cache import JsonMapping
 from hermesd.models import GatewayState, MigrationProfileRecord, MigrationState
@@ -99,8 +101,8 @@ def _multiplex_flag_on(cfg: JsonMapping) -> bool:
 
 
 def _recorded_home(value: object) -> str:
-    """A recorded path, whitespace-collapsed and length-capped — never resolved."""
-    return " ".join(str(value or "").split())[:_RECORDED_HOME_CHARS]
+    """A recorded path, whitespace-collapsed, redacted, and length-capped — never resolved."""
+    return _excerpt(value or "", _RECORDED_HOME_CHARS)
 
 
 def _profile_record(
@@ -114,11 +116,12 @@ def _profile_record(
     """
     info = _as_dict(entry)
     service = _as_dict(info.get("service"))
-    profile = str(info.get("profile") or "") or fallback_name
+    raw_profile = str(info.get("profile") or "") or fallback_name
+    profile = _printable_capped(raw_profile, 120)
     return MigrationProfileRecord(
         profile=profile,
         home=_recorded_home(info.get("home")),
-        service_kind=str(service.get("kind") or ""),
+        service_kind=_printable_capped(str(service.get("kind") or ""), 64),
         # The manifest is machine-written with real booleans
         # (``_service_dict``, ``gateway_migrate.py:95-96``).
         service_system=_coerce_bool(service.get("system")),

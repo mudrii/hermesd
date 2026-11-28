@@ -21,6 +21,7 @@ from hermesd.collect.common import (
     _read_text_capped_strict,
 )
 from hermesd.collect.config import _MAX_LISTED_NAMES
+from hermesd.collect.redaction import _redact_secret_text
 from hermesd.models import (
     MCPCacheEntry,
     MCPCacheEntryState,
@@ -366,6 +367,8 @@ def _memory_card_count(path: Path, root: Path | None = None) -> int:
 
 
 def _skill_description(path: Path, root: Path | None = None) -> str:
-    """The `description` field of a SKILL.md frontmatter block, or ""."""
+    """The `description` field of a SKILL.md frontmatter block, redacted and capped, or ""."""
     description = _skill_frontmatter(path, root).get("description")
-    return description if isinstance(description, str) else ""
+    if not isinstance(description, str):
+        return ""
+    return _redact_secret_text(description[:4096])[:400]

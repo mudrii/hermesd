@@ -22,6 +22,7 @@ from hermesd.collect.common import (
     _coerce_bool,
     _coerce_float,
     _coerce_int,
+    _excerpt,
     _exists_strict,
     _file_size,
     _iso_to_epoch,
@@ -172,7 +173,7 @@ def _latest_cron_output_excerpt(
     for line in lines:
         stripped = line.strip()
         if stripped and "[SILENT]" not in stripped.upper():
-            return stripped[:_EXCERPT_MAX_CHARS], silent, latest.name, latest_mtime
+            return _excerpt(stripped, _EXCERPT_MAX_CHARS), silent, latest.name, latest_mtime
     return "", silent, latest.name, latest_mtime
 
 
@@ -986,7 +987,7 @@ def _cron_job_dispatch(job: dict[str, Any]) -> tuple[float | None, str]:
 
 def _cron_job_paused(job: dict[str, Any]) -> tuple[bool, str]:
     """Paused flag and reason; a `paused_at` stamp alone is enough to be paused."""
-    reason = str(job.get("paused_reason") or "").strip()
+    reason = _redact_secret_text(str(job.get("paused_reason") or "").strip()[:4096])[:200]
     raw_paused_at = job.get("paused_at")
     paused_at_set = raw_paused_at is not None and str(raw_paused_at).strip() != ""
     return paused_at_set or bool(reason), reason
@@ -1282,9 +1283,9 @@ def _read_bot_chat_receipt(path: Path) -> _BotChatReceipt | None:
         return None
     job = _as_dict(data.get("job"))
     return _BotChatReceipt(
-        receipt_id=str(data.get("id") or path.stem)[:_EXCERPT_MAX_CHARS],
-        status=str(data.get("status") or "")[:_EXCERPT_MAX_CHARS],
-        job_name=str(job.get("name") or job.get("id") or "")[:_EXCERPT_MAX_CHARS],
+        receipt_id=_excerpt(data.get("id") or path.stem, _EXCERPT_MAX_CHARS),
+        status=_excerpt(data.get("status") or "", _EXCERPT_MAX_CHARS),
+        job_name=_excerpt(job.get("name") or job.get("id") or "", _EXCERPT_MAX_CHARS),
         for_failure=_coerce_bool(data.get("for_failure")),
         error_excerpt=_cron_error_excerpt(str(data.get("error") or "")),
     )

@@ -105,9 +105,9 @@ def _local_stamp_epoch(stamp: str) -> float | None:
 
 
 def _error_signature(text: str) -> str:
-    """A stable, redacted signature: numbers and hex ids collapsed to ``N``."""
-    collapsed = _SIGNATURE_NUMBER.sub("N", " ".join(text.split()))
-    return _redact_secret_text(collapsed)[:_LOG_HEALTH_SIGNATURE_CHARS]
+    """A stable, redacted signature: secrets redacted first, then numbers/hex collapsed to ``N``."""
+    redacted = _redact_secret_text(" ".join(text[:4096].split()))
+    return _SIGNATURE_NUMBER.sub("N", redacted)[:_LOG_HEALTH_SIGNATURE_CHARS]
 
 
 @dataclass(frozen=True, slots=True)
@@ -299,7 +299,10 @@ def _parse_mcp_stderr(scanner: IncrementalLogScanner, line: str) -> None:
         match = _MCP_BANNER.match(line)
         if match:
             scanner.note_stamp(match.group(1))
-            scanner.record("mcp_server_starts", match.group(2))
+            scanner.record(
+                "mcp_server_starts",
+                _redact_secret_text(" ".join(match.group(2).split()))[:_LOG_HEALTH_SIGNATURE_CHARS],
+            )
         return
     if "_" in line and ".py: error:" in line and _MCP_SUPERVISOR_ERROR.match(line):
         scanner.record("mcp_supervisor_arg_errors")

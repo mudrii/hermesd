@@ -37,6 +37,7 @@ from hermesd.collect.common import (
     _coerce_int,
     _db_source_signature,
     _DbSourceSignature,
+    _excerpt,
     _exists_strict,
     _file_signature,
     _file_size,
@@ -253,6 +254,7 @@ from hermesd.collect.redaction import (
     _redact_secret_text,
     _redact_secret_url,
     _safe_exception_text,
+    clear_redaction_memo,
 )
 from hermesd.collect.sessions import (
     _background_process_from_ledger,
@@ -1998,7 +2000,7 @@ class Collector:
             config_sources=config_generation.sources,
             config_stale=self._config_stale(data, now),
             session_store_status=str(_as_dict(data.get("session_store")).get("status") or ""),
-            exit_reason=str(data.get("exit_reason") or ""),
+            exit_reason=_excerpt(data.get("exit_reason") or "", 200),
             pid=pid,
             running=running,
             state=recorded_state,
@@ -2419,63 +2421,66 @@ class Collector:
                 # NULL id must stay None so the row fails validation and the
                 # source falls back to last-good; only a missing column defaults.
                 session_id=r.get("id", ""),  # row-get-ok
-                source=r.get("source") or "",
-                model=r.get("model") or "",
-                parent_session_id=r.get("parent_session_id") or "",
-                billing_provider=r.get("billing_provider") or "",
-                billing_base_url=_redact_secret_url(r.get("billing_base_url") or ""),
-                billing_mode=r.get("billing_mode") or "",
-                end_reason=r.get("end_reason") or "",
+                source=str(r.get("source") or ""),
+                model=str(r.get("model") or ""),
+                parent_session_id=str(r.get("parent_session_id") or ""),
+                billing_provider=str(r.get("billing_provider") or ""),
+                billing_base_url=_redact_secret_url(str(r.get("billing_base_url") or "")[:4096]),
+                billing_mode=str(r.get("billing_mode") or ""),
+                end_reason=str(r.get("end_reason") or ""),
                 context_limit=_context_limit_for(
                     context_lengths,
                     str(r.get("model") or ""),
                     str(r.get("billing_base_url") or ""),
                 ),
-                cost_status=r.get("cost_status") or "",
-                pricing_version=r.get("pricing_version") or "",
-                message_count=r.get("message_count") or 0,
-                tool_call_count=r.get("tool_call_count") or 0,
-                input_tokens=r.get("input_tokens") or 0,
-                output_tokens=r.get("output_tokens") or 0,
-                cache_read_tokens=r.get("cache_read_tokens") or 0,
-                cache_write_tokens=r.get("cache_write_tokens") or 0,
-                reasoning_tokens=r.get("reasoning_tokens") or 0,
+                cost_status=str(r.get("cost_status") or ""),
+                pricing_version=str(r.get("pricing_version") or ""),
+                message_count=_coerce_int(r.get("message_count")),
+                tool_call_count=_coerce_int(r.get("tool_call_count")),
+                input_tokens=_coerce_int(r.get("input_tokens")),
+                output_tokens=_coerce_int(r.get("output_tokens")),
+                cache_read_tokens=_coerce_int(r.get("cache_read_tokens")),
+                cache_write_tokens=_coerce_int(r.get("cache_write_tokens")),
+                reasoning_tokens=_coerce_int(r.get("reasoning_tokens")),
                 estimated_cost_usd=_resolved_session_cost(r),
-                api_call_count=r.get("api_call_count") or 0,
-                cwd=r.get("cwd") or "",
+                api_call_count=_coerce_int(r.get("api_call_count")),
+                cwd=str(r.get("cwd") or ""),
                 # Strict, like every other flag read from a DB row: INTEGER
                 # affinity converts a numeric spelling, but a text 'false'
                 # survives as TEXT and bool() would call it archived.
                 archived=_coerce_bool(r.get("archived")),
-                rewind_count=r.get("rewind_count") or 0,
-                handoff_state=r.get("handoff_state") or "",
-                handoff_platform=r.get("handoff_platform") or "",
-                # Chat-controlled or exception-derived free text is redacted at
-                # this boundary, before any panel clips it — like cron
-                # last_error and gateway route display names.
-                handoff_error=_redact_secret_text(r.get("handoff_error") or ""),
+                rewind_count=_coerce_int(r.get("rewind_count")),
+                handoff_state=str(r.get("handoff_state") or ""),
+                handoff_platform=str(r.get("handoff_platform") or ""),
+                # Chat-controlled or exception-derived free text is bounded and
+                # redacted at this boundary, before any panel clips it.
+                handoff_error=_redact_secret_text(str(r.get("handoff_error") or "")[:4096])[:400],
                 # SQLite columns are untyped: a text value in an epoch column must
                 # coerce, not fail model validation and blank the whole source.
                 started_at=_coerce_float(r.get("started_at")),
                 ended_at=None if r.get("ended_at") is None else _coerce_float(r.get("ended_at")),
-                title=None if r.get("title") is None else _redact_secret_text(str(r.get("title"))),
+                title=(
+                    None
+                    if r.get("title") is None
+                    else _redact_secret_text(str(r.get("title"))[:4096])[:400]
+                ),
                 is_active=r.get("ended_at") is None and not _coerce_bool(r.get("archived")),
-                git_branch=r.get("git_branch") or "",
-                chat_type=r.get("chat_type") or "",
-                display_name=_redact_secret_text(r.get("display_name") or ""),
-                title_source=r.get("title_source") or "",
-                profile_name=r.get("profile_name") or "",
+                git_branch=str(r.get("git_branch") or ""),
+                chat_type=str(r.get("chat_type") or ""),
+                display_name=_redact_secret_text(str(r.get("display_name") or "")[:4096])[:200],
+                title_source=str(r.get("title_source") or ""),
+                profile_name=str(r.get("profile_name") or ""),
                 pinned=_coerce_bool(r.get("pinned")),
                 last_activity_at=_coerce_float(r.get("last_activity_at")),
                 last_activity_description=_redact_secret_text(
-                    r.get("last_activity_description") or ""
-                ),
+                    str(r.get("last_activity_description") or "")[:4096]
+                )[:400],
                 actual_cost_usd=_coerce_float(r.get("actual_cost_usd")),
-                cost_source=r.get("cost_source") or "",
-                transport_profile=r.get("transport_profile") or "",
+                cost_source=str(r.get("cost_source") or ""),
+                transport_profile=str(r.get("transport_profile") or ""),
                 compression_failure_error=_redact_secret_text(
-                    r.get("compression_failure_error") or ""
-                ),
+                    str(r.get("compression_failure_error") or "")[:4096]
+                )[:400],
                 # 0 and NULL both mean "no deadline" — see _optional_epoch.
                 compression_failure_cooldown_until=_optional_epoch(
                     r.get("compression_failure_cooldown_until")
@@ -2708,8 +2713,8 @@ class Collector:
             rows.append(
                 TerminalBreadcrumb(
                     terminal=_printable_capped(entry.name, _MAX_FILE_LABEL_CHARS),
-                    session_id=str(data.get("session_id") or ""),
-                    cwd=str(data.get("cwd") or ""),
+                    session_id=_excerpt(data.get("session_id") or "", 120),
+                    cwd=_excerpt(data.get("cwd") or "", 256),
                     age_seconds=age,
                 )
             )
@@ -2800,7 +2805,7 @@ class Collector:
         return [
             BackgroundProcessInfo(
                 session_id=str(entry.get("session_id") or ""),
-                command=str(entry.get("command") or ""),
+                command=_redact_command_string(str(entry.get("command") or "")[:4096])[:400],
                 pid=_coerce_int(entry.get("pid")),
                 pid_scope=str(entry.get("pid_scope") or ""),
                 cwd=str(entry.get("cwd") or ""),
@@ -3210,13 +3215,13 @@ class Collector:
                         silent_run=silent_run,
                         next_run_at=str(j.get("next_run_at") or ""),
                         last_status=str(last_status) if last_status is not None else None,
-                        last_error=_redact_secret_text(str(j.get("last_error") or "")),
+                        last_error=_redact_secret_text(str(j.get("last_error") or "")[:4096])[:400],
                         failure_streak=_coerce_int(j.get("failure_streak")),
                         paused=paused,
                         paused_reason=paused_reason,
                         last_delivery_error=_redact_secret_text(
-                            str(j.get("last_delivery_error") or "")
-                        ),
+                            str(j.get("last_delivery_error") or "")[:4096]
+                        )[:400],
                         dispatch_lateness_seconds=dispatch_lateness,
                         dispatch_kind=dispatch_kind,
                         repeat_times=repeat_times,
@@ -4284,8 +4289,8 @@ class Collector:
                 tool_calls_total=_coerce_int(counts.get("tool_calls_total")),
                 tool_call_counts=tool_call_counts,
                 state_transitions=state_transitions,
-                llm_summary=str(data.get("llm_summary") or ""),
-                llm_error=str(data.get("llm_error") or ""),
+                llm_summary=_redact_secret_text(str(data.get("llm_summary") or "")[:4096])[:1000],
+                llm_error=_excerpt(data.get("llm_error") or "", 400),
             ),
             scheduler_state,
             curator_cfg,
@@ -5052,7 +5057,8 @@ class Collector:
 
     def _summarize_checkpoint(self, repo_dir: Path) -> CheckpointInfo:
         workdir_file = repo_dir / "HERMES_WORKDIR"
-        workdir = _read_text_capped(workdir_file, repo_dir).strip()
+        raw_workdir = _read_text_capped(workdir_file, repo_dir).strip()
+        workdir = _printable_capped(_redact_secret_text(raw_workdir[:4096]), 256)
         commit_count, last_checkpoint_at, last_reason = self._checkpoint_summary(repo_dir)
         workdir_name = Path(workdir).name if workdir else ""
         return CheckpointInfo(
@@ -5060,7 +5066,7 @@ class Collector:
             workdir=workdir,
             workdir_name=workdir_name,
             commit_count=commit_count,
-            last_reason=last_reason,
+            last_reason=_excerpt(last_reason, 200),
             last_checkpoint_at=last_checkpoint_at,
         )
 
@@ -5425,24 +5431,31 @@ class Collector:
             return cached_stream[2]
         try:
             text = _read_tail_text(path, self._log_tail_bytes)
-            lines = [line[:_MAX_LOG_LINE_CHARS] for line in text.strip().splitlines()[-max_lines:]]
+            lines = text.strip().splitlines()[-max_lines:]
             result = []
-            for line in lines:
-                match = _LOG_LINE_PATTERN.match(line)
+            for raw_line in lines:
+                match = _LOG_LINE_PATTERN.match(raw_line)
                 if match:
                     ts = match.group(1).split()[-1]
-                    message = _redact_secret_text(match.group(4).strip())
+                    # Redact before capping so a credential crossing the line cap
+                    # cannot survive as a truncated prefix.
+                    message = _redact_secret_text(match.group(4).strip()[:4096])[
+                        :_MAX_LOG_LINE_CHARS
+                    ]
                     result.append(
                         LogLine(
                             timestamp=ts,
-                            component=match.group(2).strip(),
+                            component=match.group(2).strip()[:120],
                             level=match.group(3),
                             session_id=_extract_session_id(message),
                             message=message,
                         )
                     )
-                elif line.strip():
-                    result.append(LogLine(message=_redact_secret_text(line.strip())))
+                elif raw_line.strip():
+                    redacted_line = _redact_secret_text(raw_line.strip()[:4096])[
+                        :_MAX_LOG_LINE_CHARS
+                    ]
+                    result.append(LogLine(message=redacted_line))
             if result:
                 self._log_cache[key] = result
             stream = LogStream(
@@ -5544,4 +5557,5 @@ class Collector:
                     snapshot[2].cleanup()
             self._kanban_snapshots.clear()
             clear_snapshot_cache()
+            clear_redaction_memo()
             self._db.close()

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-import functools
+import collections
+import hashlib
 import json
 import re
 import shlex
-from typing import Any
+import threading
+from typing import Any, NamedTuple
 from urllib.parse import parse_qsl, unquote_plus, urlsplit, urlunsplit
 
 _OAUTH_FIELD_NAMES = {"id_token", "access_token", "refresh_token"}
@@ -104,9 +106,12 @@ _SECRET_OPTION_NAMES = {
     "secret",
     "t",
     "token",
+    "u",
+    "user",
     "x-api-key",
     "user-token",
 }
+_ATTACHED_SHORT_SECRET_FLAGS = frozenset({"h", "k", "p", "t", "u"})
 
 
 def _normalize_secret_option_name(option: str) -> str:
@@ -136,6 +141,33 @@ def _redact_secret_url_path(host: str, path: str) -> str:
     return path
 
 
+def _redact_url_value(value: str) -> str:
+    if "://" in value:
+        return _redact_secret_url(value)
+    if "%3a%2f%2f" in value.lower():
+        decoded = unquote_plus(value)
+        if "://" in decoded:
+            return _redact_secret_url(decoded)
+    return _redact_bare_credentials(value, token_start=True)
+
+
+def _redact_url_fragment(fragment: str) -> str:
+    if not fragment:
+        return ""
+    if "=" in fragment:
+        pairs = []
+        for pair in fragment.split("&"):
+            key, sep, item_value = pair.partition("=")
+            if sep and _is_secret_url_query_key(unquote_plus(key)):
+                pairs.append(f"{key}=[REDACTED]")
+            elif sep:
+                pairs.append(f"{key}={_redact_url_value(item_value)}")
+            else:
+                pairs.append(_redact_url_value(pair))
+        return "&".join(pairs)
+    return _redact_url_value(fragment)
+
+
 def _redact_secret_url(value: str) -> str:
     if not value:
         return ""
@@ -145,7 +177,10 @@ def _redact_secret_url(value: str) -> str:
         return _redact_malformed_url(value)
     if not parts.scheme or not parts.netloc:
         return value
-    parts = parts._replace(path=_redact_secret_url_path(parts.hostname or "", parts.path))
+    parts = parts._replace(
+        path=_redact_secret_url_path(parts.hostname or "", parts.path),
+        fragment=_redact_url_fragment(parts.fragment),
+    )
     netloc = parts.netloc
     if parts.username or parts.password:
         host = parts.hostname or ""
@@ -162,22 +197,25 @@ def _redact_secret_url(value: str) -> str:
     if not query_pairs:
         return urlunsplit(parts._replace(netloc=netloc))
     redacted_query = "&".join(
-        f"{key}={'[REDACTED]' if _is_secret_url_query_key(key) else item_value}"
+        f"{key}={'[REDACTED]' if _is_secret_url_query_key(key) else _redact_url_value(item_value)}"
         for key, item_value in query_pairs
     )
     return urlunsplit(parts._replace(netloc=netloc, query=redacted_query))
 
 
 def _redact_malformed_query_pair(pair: str) -> str:
-    key, sep, _value = pair.partition("=")
+    key, sep, item_value = pair.partition("=")
     if sep and _is_secret_url_query_key(unquote_plus(key)):
         return f"{key}=[REDACTED]"
-    return pair
+    if sep:
+        return f"{key}={_redact_url_value(item_value)}"
+    return _redact_url_value(pair)
 
 
 def _redact_malformed_url(value: str) -> str:
     # urlsplit failed (e.g. an unmatched IPv6 bracket); strip credentials with
-    # bounded string ops so userinfo and secret query params never pass through.
+    # bounded string ops so userinfo, secret paths, query params, and fragments
+    # never pass through.
     scheme_end = value.find("://")
     if scheme_end < 0:
         return "[REDACTED]"
@@ -187,16 +225,28 @@ def _redact_malformed_url(value: str) -> str:
         default=len(value),
     )
     authority = value[authority_start:path_start]
+    host_part = authority.rsplit("@", 1)[1] if "@" in authority else authority
+    host_hint = host_part.split(":", 1)[0].strip("[]").lower()
     if "@" in authority:
-        authority = f"[REDACTED]@{authority.rsplit('@', 1)[1]}"
+        authority = f"[REDACTED]@{host_part}"
     rest = value[path_start:]
+    frag_sep = rest.find("#")
+    if frag_sep >= 0:
+        fragment = _redact_url_fragment(rest[frag_sep + 1 :])
+        rest = rest[:frag_sep]
+    else:
+        fragment = ""
     query_start = rest.find("?")
     if query_start >= 0:
+        path_part = _redact_secret_url_path(host_hint, rest[:query_start])
         redacted_pairs = [
             _redact_malformed_query_pair(p) for p in rest[query_start + 1 :].split("&")
         ]
-        rest = f"{rest[: query_start + 1]}{'&'.join(redacted_pairs)}"
-    return f"{value[:authority_start]}{authority}{rest}"
+        rest = f"{path_part}?{'&'.join(redacted_pairs)}"
+    else:
+        rest = _redact_secret_url_path(host_hint, rest)
+    suffix = f"#{fragment}" if frag_sep >= 0 else ""
+    return f"{value[:authority_start]}{authority}{rest}{suffix}"
 
 
 def _redact_secret_args(args: object) -> list[str]:
@@ -216,22 +266,31 @@ def _redact_secret_args(args: object) -> list[str]:
             redacted.append(str(_redact_secret_structure(raw_arg)))
             continue
         arg = _redact_secret_url(str(raw_arg))
+        if (
+            arg.startswith("-")
+            and not arg.startswith("--")
+            and len(arg) > 2
+            and "=" not in arg
+            and arg[1].lower() in _ATTACHED_SHORT_SECRET_FLAGS
+            and not (arg[1].lower() == "p" and arg[2:].isdigit())
+        ):
+            redacted.append(f"{arg[:2]}[REDACTED]")
+            continue
         if "=" in arg:
             option, option_value = arg.split("=", 1)
             if _is_secret_option(option):
                 redacted.append(f"{option}=[REDACTED]")
                 continue
-            if "://" in option_value:
-                redacted.append(f"{option}={_redact_secret_url(option_value)}")
-                continue
             if "://" in option:
                 redacted.append(_redact_secret_url(arg))
                 continue
+            redacted.append(f"{option}={_redact_secret_text(option_value)}")
+            continue
         if arg.startswith("-") and _is_secret_option(arg):
             redacted.append(arg)
             redact_next = True
             continue
-        redacted.append(arg)
+        redacted.append(_redact_secret_text(arg))
     return redacted
 
 
@@ -285,14 +344,14 @@ _SECRET_TEXT_FIELD_RE = re.compile(
     re.IGNORECASE,
 )
 # Bare (unquoted) values consume to a top-level `,`, `}`, `]`, or end-of-line
-# so multi-word secrets cannot leak their tail. A `[REDACTED]` marker left by an
-# earlier pass (`Bearer [REDACTED]`) is consumed whole so its `]` does not end
-# the value early and survive as a stray bracket. A redacted URL that follows
-# the value stays visible: URLs are sanitized by the pre-pass in
-# _redact_secret_text before field redaction runs.
+# so multi-word secrets cannot leak their tail. Disjoint non-space token
+# branches plus a possessive horizontal-whitespace run (`[ \t]++`, Python 3.11+)
+# prevent quadratic ReDoS backtracking on long whitespace runs while still
+# keeping a following redacted URL visible.
 _SECRET_TEXT_VALUE_RE = re.compile(
     r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'"""
-    r"""|(?:\[REDACTED\]|(?!\s+(?i:[a-z][a-z0-9+.-]{0,31})://)[^,}\]\r\n])+"""
+    r"""|(?:\[REDACTED\]|\[(?!REDACTED\])|[^\s,}\[\]\r\n])+"""
+    r"""(?:[ \t]++(?!(?i:[a-z][a-z0-9+.-]{0,31})://)(?:\[REDACTED\]|\[(?!REDACTED\])|[^\s,}\[\]\r\n])+)*"""
 )
 
 
@@ -304,8 +363,10 @@ def _redact_text_fields(text: str) -> str:
             continue
         start = match.end()
         if text.startswith("[REDACTED]", start):
-            continue
-        if text[start : start + 1] in ("{", "["):
+            after = text[start + len("[REDACTED]") : start + len("[REDACTED]") + 1]
+            if not after or after.isspace() or after in "&,;}]#":
+                continue
+        if text[start : start + 1] in ("{", "[") and not text.startswith("[REDACTED]", start):
             try:
                 _, end = json.JSONDecoder().raw_decode(text, start)
             except (ValueError, RecursionError):
@@ -313,7 +374,7 @@ def _redact_text_fields(text: str) -> str:
                 end = len(text)
         else:
             value_match = _SECRET_TEXT_VALUE_RE.match(text, start)
-            if value_match is None:
+            if value_match is None or value_match.group(0) == "[REDACTED]":
                 continue
             end = value_match.end()
         quote = text[start : start + 1]
@@ -325,18 +386,14 @@ def _redact_text_fields(text: str) -> str:
     return "".join((*pieces, text[consumed:]))
 
 
-# Well-known credential prefixes (GitHub's ghp_/gho_/ghs_/ghu_, Slack's
-# xox[baprs]-) and the base64url header every JWT opens with. Free text decoded
-# from an untrusted source — a chat display name, a resume reason — can carry
-# such a value with no `key = value` shape for _redact_text_fields to key on,
-# so the value shape itself is matched.
+# Well-known credential prefixes (GitHub's ghp_/gho_/ghs_/ghu_/github_pat_,
+# Slack's xox[baprs]-/xapp-, Google AIza, AWS AKIA/ASIA, Groq gsk_, HuggingFace
+# hf_, GitLab glpat-, Telegram bot tokens, and JWT eyJ headers). Free text
+# decoded from an untrusted source can carry such a value with no `key = value`
+# shape, so the value shape itself is matched.
 #
-# Linearity: every alternative is a literal prefix plus one length-floored run
-# that ends its branch, so the run is consumed greedily and never backtracked —
-# a long line costs one linear pass. (A run followed by a required literal, as
-# in a dotted-JWT-only shape, would backtrack per `eyJ` occurrence instead.)
-# The `eyJ` branch therefore covers a JWT's dotted base64url runs in one class
-# rather than pinned segment by segment.
+# Linearity: every alternative is a literal/fixed prefix plus one length-floored
+# run that ends its branch, so the run is consumed greedily without backtracking.
 _BARE_CREDENTIAL_PATTERN = (
     r"sk-[A-Za-z0-9_-]{12,}"
     r"|pk-[A-Za-z0-9_-]{12,}"
@@ -344,6 +401,13 @@ _BARE_CREDENTIAL_PATTERN = (
     r"|gh[pous]_[A-Za-z0-9]{12,}"
     r"|github_pat_[A-Za-z0-9_]{12,}"
     r"|xox[baprs]-[A-Za-z0-9-]{12,}"
+    r"|xapp-[A-Za-z0-9-]{12,}"
+    r"|AIza[0-9A-Za-z_-]{35}"
+    r"|A(?:KIA|SIA)[0-9A-Z]{16}"
+    r"|gsk_[A-Za-z0-9]{20,}"
+    r"|hf_[A-Za-z0-9]{20,}"
+    r"|glpat-[A-Za-z0-9_-]{12,}"
+    r"|\d{6,16}:AA[A-Za-z0-9_-]{20,}"
     r"|eyJ[A-Za-z0-9_.-]{12,}"
 )
 _BARE_CREDENTIAL_RE = re.compile(_BARE_CREDENTIAL_PATTERN)
@@ -371,17 +435,16 @@ def _redact_secret_text_uncached(value: str) -> str:
         try:
             structured = json.loads(value)
             return json.dumps(_redact_secret_structure(structured), ensure_ascii=False)
-        except Exception:
-            # Sanitization must never raise (deeply nested structures exceed the
-            # recursion limit during redact/re-serialize even when parsing was
-            # guarded): fail closed to the line-oriented path below, which
-            # bounds its own structured reads.
+        except (json.JSONDecodeError, ValueError, TypeError, RecursionError):
+            # Sanitization must never raise on malformed or deeply nested JSON:
+            # fail closed to the line-oriented path below, which bounds its own
+            # structured reads.
             pass
-    # The scheme run is length-bounded: an unbounded [a-z0-9+.-]* backtracks at
-    # every start position over long letter runs (base64 blobs, minified JS),
-    # turning this per-log-line scan quadratic.
+    # The scheme and optional userinfo runs are length-bounded so long runs
+    # cannot turn per-log-line scans quadratic, while allowing commas inside
+    # RFC 3986 userinfo passwords before `@`.
     redacted = re.sub(
-        r"(?i)[a-z][a-z0-9+.-]{0,31}://[^,\s]+",
+        r"(?i)[a-z][a-z0-9+.-]{0,31}://(?:[^\s/@?#]{0,256}@)?[^,\s]+",
         lambda match: _redact_secret_url(match.group(0)),
         value,
     )
@@ -391,13 +454,65 @@ def _redact_secret_text_uncached(value: str) -> str:
 
 # Log tails, delegation goals and error excerpts are re-read unchanged on every
 # refresh, and the scan above is regex-heavy. Redaction is a pure function of
-# the text, so a bounded memo removes the repeat work; oversized text is not
-# retained (bounds memory to roughly _REDACTION_MEMO_SIZE * 2 * max chars).
+# the text, so a bounded memo keyed by cryptographic digest removes repeat work
+# without retaining raw unredacted secrets in process memory; oversized text is
+# skipped and Collector.close() clears the memo on shutdown.
 _REDACTION_MEMO_SIZE = 1024
 _REDACTION_MEMO_MAX_CHARS = 4096
-_redact_secret_text_memo = functools.lru_cache(maxsize=_REDACTION_MEMO_SIZE)(
-    _redact_secret_text_uncached
-)
+
+
+class _CacheInfo(NamedTuple):
+    hits: int
+    misses: int
+    maxsize: int
+    currsize: int
+
+
+class _DigestRedactionMemo:
+    """Thread-safe bounded LRU keyed by (len, blake2b-128) so raw secrets aren't cached."""
+
+    def __init__(self, maxsize: int) -> None:
+        self._maxsize = maxsize
+        self._lock = threading.Lock()
+        self._entries: collections.OrderedDict[tuple[int, bytes], str] = collections.OrderedDict()
+        self._hits = 0
+        self._misses = 0
+
+    def __call__(self, value: str) -> str:
+        digest = hashlib.blake2b(value.encode("utf-8", "surrogatepass"), digest_size=16).digest()
+        key = (len(value), digest)
+        with self._lock:
+            cached = self._entries.get(key)
+            if cached is not None:
+                self._entries.move_to_end(key)
+                self._hits += 1
+                return cached
+        redacted = _redact_secret_text_uncached(value)
+        with self._lock:
+            self._misses += 1
+            self._entries[key] = redacted
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._maxsize:
+                self._entries.popitem(last=False)
+        return redacted
+
+    def cache_info(self) -> _CacheInfo:
+        with self._lock:
+            return _CacheInfo(self._hits, self._misses, self._maxsize, len(self._entries))
+
+    def cache_clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._hits = 0
+            self._misses = 0
+
+
+_redact_secret_text_memo = _DigestRedactionMemo(_REDACTION_MEMO_SIZE)
+
+
+def clear_redaction_memo() -> None:
+    """Drop cached redaction entries on shutdown so memoized strings do not linger."""
+    _redact_secret_text_memo.cache_clear()
 
 
 def _redact_secret_text(value: str) -> str:
@@ -408,7 +523,8 @@ def _redact_secret_text(value: str) -> str:
 
 def _safe_exception_text(exc: Exception) -> str:
     try:
-        return f"{type(exc).__name__}: {_redact_secret_text(str(exc))[:200]}"
+        raw = str(exc)[:_REDACTION_MEMO_MAX_CHARS]
+        return f"{type(exc).__name__}: {_redact_secret_text(raw)[:200]}"
     except Exception:
         # Sanitization must never raise: it runs inside error handling at the
         # collection boundary, where a secondary exception would escape.

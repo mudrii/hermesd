@@ -24,7 +24,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from hermesd.collect.common import _as_list
-from hermesd.collect.redaction import _redact_secret_url
+from hermesd.collect.redaction import _redact_secret_text, _redact_secret_url
 from hermesd.models import _FULL_REVISION_PATTERN, MANIFEST_NAMES, PluginActivation
 
 # Relay lifecycle is owned by Hermes core; an out-of-tree copy would compete for
@@ -300,9 +300,9 @@ def parse_portable_manifest(data: object) -> tuple[PortableManifest | None, str]
     ):
         return None, "plugin.json extension namespace values must be objects"
     return PortableManifest(
-        name=name,
-        version=str(data.get("version") or ""),
-        description=str(data.get("description") or ""),
+        name=name[:120],
+        version=_redact_secret_text(str(data.get("version") or "")[:256])[:64],
+        description=_redact_secret_text(str(data.get("description") or "")[:4096])[:400],
     ), ""
 
 
@@ -395,7 +395,9 @@ def parse_catalog_cache(
                 # Kept as written: the repo is display text upstream too
                 # (plugin_catalog.py:144); matching normalizes both sides.
                 repo=_bounded(raw.get("repo"), _MAX_PROVENANCE_CHARS),
-                reason=_bounded(raw.get("reason"), _MAX_PROVENANCE_CHARS),
+                reason=_redact_secret_text(_bounded(raw.get("reason"), 4096))[
+                    :_MAX_PROVENANCE_CHARS
+                ],
                 date=_bounded(raw.get("date"), _MAX_PROVENANCE_CHARS),
             )
         )

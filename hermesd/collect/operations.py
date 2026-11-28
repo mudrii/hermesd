@@ -98,13 +98,15 @@ def _read_verification_events(conn: sqlite3.Connection) -> list[VerificationEven
             created_at=str(row.get("created_at") or ""),
             session_id=str(row.get("session_id") or ""),
             root=str(row.get("root") or ""),
-            command=str(row.get("command") or ""),
-            canonical_command=str(row.get("canonical_command") or ""),
+            command=_redact_command_string(str(row.get("command") or "")[:4096])[:400],
+            canonical_command=_redact_command_string(
+                str(row.get("canonical_command") or "")[:4096]
+            )[:400],
             kind=str(row.get("kind") or ""),
             scope=str(row.get("scope") or ""),
             status=str(row.get("status") or ""),
             exit_code=_coerce_int(row.get("exit_code")),
-            output_summary=str(row.get("output_summary") or ""),
+            output_summary=_redact_secret_text(str(row.get("output_summary") or "")[:4096])[:1000],
         )
         for row in rows
     ]
@@ -586,7 +588,7 @@ def _live_task_from_entry(
         index=index,
         goal=_excerpt(entry.get("goal") or "", _DELEGATION_TEXT_MAX_CHARS),
         status=str(entry.get("status") or ""),
-        exit_reason=str(entry.get("exit_reason") or ""),
+        exit_reason=_excerpt(entry.get("exit_reason") or "", _DELEGATION_TEXT_MAX_CHARS),
         log_name=log_name if tail else "",
         log_tail=tail,
     )
@@ -960,14 +962,14 @@ def _goal_summary_from_row(key: str, data: dict[str, Any]) -> GoalSummary:
     contract = _as_dict(data.get("contract"))
     return GoalSummary(
         session_id=key.removeprefix("goal:"),
-        goal=str(data.get("goal") or ""),
+        goal=_excerpt(data.get("goal") or "", 200),
         status=str(data.get("status") or ""),
         turns_used=_coerce_int(data.get("turns_used")),
         max_turns=_coerce_int(data.get("max_turns")),
         has_contract=any(value not in (None, "", [], {}) for value in contract.values()),
         waiting_on_pid=_coerce_int(data.get("waiting_on_pid")),
         waiting_on_session=str(data.get("waiting_on_session") or ""),
-        waiting_reason=str(data.get("waiting_reason") or ""),
+        waiting_reason=_excerpt(data.get("waiting_reason") or "", 200),
         subgoal_count=len(_as_list(data.get("subgoals"))),
     )
 
@@ -1102,13 +1104,13 @@ def _moa_latest_record_summary(path: Path, max_bytes: int) -> tuple[str, list[st
             with contextlib.suppress(json.JSONDecodeError, RecursionError):
                 data = json.loads(stripped)
                 if isinstance(data, dict):
-                    keys = sorted(str(key) for key in data)[:8]
+                    keys = [_excerpt(key, 48) for key in sorted(str(key) for key in data)[:8]]
                     labels = [
-                        str(data.get(field) or "")
+                        _excerpt(data.get(field) or "", 64)
                         for field in ("event", "type", "status", "phase", "preset")
                         if data.get(field)
                     ]
-                    return (" ".join(labels[:3]) or "json record", keys)
+                    return (" ".join(labels[:3])[:120] or "json record", keys)
     return "", []
 
 

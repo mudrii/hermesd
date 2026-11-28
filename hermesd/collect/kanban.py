@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from hermesd.collect.common import _coerce_int, _optional_int, _path_resolves_under
-from hermesd.collect.redaction import _redact_secret_url
+from hermesd.collect.redaction import _redact_secret_text, _redact_secret_url
 from hermesd.collect.sqlite_util import (
     _column_exists,
     _connect_readonly_sqlite,
@@ -269,14 +269,16 @@ def _kanban_task_from_row(row: dict[str, Any], *, failure_limit: int = 0) -> Kan
     breaker_limit = _breaker_limit(max_retries, failure_limit)
     return KanbanTaskSummary(
         task_id=str(row.get("id") or ""),
-        title=str(row.get("title") or ""),
+        title=_redact_secret_text(str(row.get("title") or "")[:4096])[:400],
         assignee=str(row.get("assignee") or ""),
         status=str(row.get("status") or ""),
         priority=_coerce_int(row.get("priority")),
         consecutive_failures=consecutive_failures,
         worker_pid=_coerce_int(row.get("worker_pid")),
         session_id=str(row.get("session_id") or ""),
-        last_failure_error=str(row.get("last_failure_error") or ""),
+        last_failure_error=_redact_secret_text(str(row.get("last_failure_error") or "")[:4096])[
+            :400
+        ],
         last_heartbeat_at=_coerce_int(row.get("last_heartbeat_at")),
         claim_expires=_coerce_int(row.get("claim_expires")),
         current_run_id=_coerce_int(row.get("current_run_id")),
@@ -316,8 +318,8 @@ def _kanban_run_from_row(row: dict[str, Any]) -> KanbanRunSummary:
         worker_started_at=_fingerprint_text(row.get("worker_started_at")),
         started_at=_coerce_int(row.get("started_at")),
         ended_at=_coerce_int(row.get("ended_at")),
-        error=str(row.get("error") or ""),
-        summary=str(row.get("summary") or ""),
+        error=_redact_secret_text(str(row.get("error") or "")[:4096])[:400],
+        summary=_redact_secret_text(str(row.get("summary") or "")[:4096])[:400],
     )
 
 
