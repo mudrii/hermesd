@@ -420,8 +420,10 @@ Explicit `--hermes-home` and nonempty `--profile` arguments take precedence over
 The interactive TUI expects a terminal: the input thread only starts when stdin is a TTY (`tty.setcbreak` mode), and the Rich `Live` display forces terminal output. Run non-interactively with `--snapshot` (overview), `--snapshot-panel N` (one panel), or `--snapshot-format json` (machine-readable full state) — these render one frame to stdout and exit, so they work from cron:
 
 ```cron
-*/5 * * * * hermesd --snapshot-format json --snapshot-file /tmp/hermesd-state.json
+*/5 * * * * mkdir -p "$HOME/.cache/hermesd" && hermesd --snapshot-format json --snapshot-file "$HOME/.cache/hermesd/state.json"
 ```
+
+Write snapshot files into a user-private directory (such as `$XDG_RUNTIME_DIR` or `~/.cache/hermesd/`) rather than shared `/tmp`; `--snapshot-file` also refuses symlink targets.
 
 **What does `AGENT OFFLINE` mean?**
 The header/footer show `AGENT OFFLINE` when Hermes Agent appears inactive: the gateway process is not running, no sessions are active, and the most recent activity is older than 5 minutes. Start the gateway or a session and the banner clears on the next refresh.
@@ -528,16 +530,20 @@ uv run python scripts/pip_audit_gate.py
 uv lock --check
 uv build
 uv run python scripts/check_wheel_pins.py
-python -m venv /tmp/hermesd-wheel-smoke
-/tmp/hermesd-wheel-smoke/bin/python -m pip install dist/hermesd-*.whl
-/tmp/hermesd-wheel-smoke/bin/hermesd --version
-/tmp/hermesd-wheel-smoke/bin/python -I -m hermesd --version
-/tmp/hermesd-wheel-smoke/bin/python scripts/installed_smoke.py
-python -m venv /tmp/hermesd-sdist-smoke
-/tmp/hermesd-sdist-smoke/bin/python -m pip install dist/hermesd-*.tar.gz
-/tmp/hermesd-sdist-smoke/bin/hermesd --version
-/tmp/hermesd-sdist-smoke/bin/python -I -m hermesd --version
-/tmp/hermesd-sdist-smoke/bin/python scripts/installed_smoke.py
+WHEEL_SMOKE=$(mktemp -d)
+python -m venv "$WHEEL_SMOKE"
+"$WHEEL_SMOKE/bin/python" -m pip install dist/hermesd-*.whl
+"$WHEEL_SMOKE/bin/hermesd" --version
+"$WHEEL_SMOKE/bin/python" -I -m hermesd --version
+"$WHEEL_SMOKE/bin/python" scripts/installed_smoke.py
+rm -rf "$WHEEL_SMOKE"
+SDIST_SMOKE=$(mktemp -d)
+python -m venv "$SDIST_SMOKE"
+"$SDIST_SMOKE/bin/python" -m pip install dist/hermesd-*.tar.gz
+"$SDIST_SMOKE/bin/hermesd" --version
+"$SDIST_SMOKE/bin/python" -I -m hermesd --version
+"$SDIST_SMOKE/bin/python" scripts/installed_smoke.py
+rm -rf "$SDIST_SMOKE"
 uv run twine check dist/*
 
 # Run the dashboard

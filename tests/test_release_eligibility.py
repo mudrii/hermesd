@@ -269,3 +269,46 @@ def test_github_api_requires_https_and_retries_transient_errors(
     assert api.get("/x") == {"ok": True}
     assert attempts == 3
     assert sleeps == [1.0, 2.0]
+
+
+def test_release_eligibility_fails_closed_when_runs_or_jobs_exceed_page_size() -> None:
+    responses = _responses()
+    runs = responses["runs"]
+    assert isinstance(runs, dict)
+    runs["total_count"] = 101
+    with pytest.raises(EligibilityError, match="incomplete"):
+        verify_release_eligibility(_api(responses), REPOSITORY, RELEASE_SHA)
+
+    responses2 = _responses()
+    jobs = responses2["jobs"]
+    assert isinstance(jobs, dict)
+    jobs["total_count"] = 101
+    with pytest.raises(EligibilityError, match="incomplete"):
+        verify_release_eligibility(_api(responses2), REPOSITORY, RELEASE_SHA)
+
+
+def test_release_eligibility_main_handles_missing_env_and_success(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scripts import release_eligibility
+
+    for var in ("GITHUB_REPOSITORY", "GITHUB_SHA", "GITHUB_TOKEN", "GH_TOKEN"):
+        monkeypatch.delenv(var, raising=False)
+    with pytest.raises(EligibilityError, match="GITHUB_TOKEN is required"):
+        release_eligibility.main()
+
+    monkeypatch.setenv("GITHUB_REPOSITORY", REPOSITORY)
+    monkeypatch.setenv("GITHUB_SHA", RELEASE_SHA)
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.setattr(
+        release_eligibility,
+        "verify_release_eligibility",
+        lambda *_a, **_kw: release_eligibility.EligibilityEvidence(
+            main_sha=MAIN_SHA,
+            workflow_run_id=42,
+            workflow_run_attempt=2,
+        ),
+    )
+    assert release_eligibility.main() == 0
+    assert "trusted CI run 42, attempt 2" in capsys.readouterr().out

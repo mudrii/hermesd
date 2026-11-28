@@ -37,16 +37,21 @@ This project uses **TDD/ATDD** — write the failing test first, then the smalle
    uv run python scripts/pip_audit_gate.py
    uv lock --check
    uv build
-   python -m venv /tmp/hermesd-wheel-smoke
-   /tmp/hermesd-wheel-smoke/bin/python -m pip install dist/hermesd-*.whl
-   /tmp/hermesd-wheel-smoke/bin/hermesd --version
-   /tmp/hermesd-wheel-smoke/bin/python -I -m hermesd --version
-   /tmp/hermesd-wheel-smoke/bin/python scripts/installed_smoke.py
-   python -m venv /tmp/hermesd-sdist-smoke
-   /tmp/hermesd-sdist-smoke/bin/python -m pip install dist/hermesd-*.tar.gz
-   /tmp/hermesd-sdist-smoke/bin/hermesd --version
-   /tmp/hermesd-sdist-smoke/bin/python -I -m hermesd --version
-   /tmp/hermesd-sdist-smoke/bin/python scripts/installed_smoke.py
+   uv run python scripts/check_wheel_pins.py
+   WHEEL_SMOKE=$(mktemp -d)
+   python -m venv "$WHEEL_SMOKE"
+   "$WHEEL_SMOKE/bin/python" -m pip install dist/hermesd-*.whl
+   "$WHEEL_SMOKE/bin/hermesd" --version
+   "$WHEEL_SMOKE/bin/python" -I -m hermesd --version
+   "$WHEEL_SMOKE/bin/python" scripts/installed_smoke.py
+   rm -rf "$WHEEL_SMOKE"
+   SDIST_SMOKE=$(mktemp -d)
+   python -m venv "$SDIST_SMOKE"
+   "$SDIST_SMOKE/bin/python" -m pip install dist/hermesd-*.tar.gz
+   "$SDIST_SMOKE/bin/hermesd" --version
+   "$SDIST_SMOKE/bin/python" -I -m hermesd --version
+   "$SDIST_SMOKE/bin/python" scripts/installed_smoke.py
+   rm -rf "$SDIST_SMOKE"
    uv run twine check dist/*
    ```
 
@@ -110,23 +115,24 @@ uv run pytest tests/ -x --tb=short
 
 Test categories:
 - `test_models.py` — Pydantic model construction
-- `test_db_extended.py` / `test_db_null_tolerance.py` — SQLite reader, WAL snapshotting, caching, NULL coalescing (including a static guard against `.get(col, default)` on rows)
+- `test_db_extended.py` / `test_db_null_tolerance.py` / `test_db_recovery.py` / `test_sqlite_snapshot_cache.py` / `test_sqlite_util_wal_probe.py` — SQLite reader, WAL snapshotting, caching, recovery artifacts, and NULL coalescing (including a static guard against `.get(col, default)` on rows)
 - `test_file_cache.py` — (mtime, size, inode)-keyed JSON/YAML cache
-- `test_collector.py` — `Collector` construction, `collect()` orchestration, health/fallback, available tools
-- `test_collector_<source>.py` — per-domain collector readers: `sessions`, `cron`, `cron_ledgers`, `kanban`, `skills`, `gateway`, `gateway_sync`, `operations`, `config`, `config_integrations`, `integrations`, `credential_cooldowns`, `curator_activity`, `usage_analytics`, `logs`, `migration`, `hosted_rooms`, `api_runs`, `common`, plus `profiles` (profile-scoped collection) and `profile_health`
+- `test_collector.py` / `test_collector_orchestration.py` / `test_collect_memoization.py` — `Collector` construction, `collect()` orchestration, health/fallback, memoization, available tools
+- `test_collector_<source>.py` — per-domain collector readers: `sessions`, `cron`, `cron_ledgers`, `kanban`, `skills`, `gateway`, `gateway_sync`, `operations`, `config`, `config_integrations`, `integrations`, `credential_cooldowns`, `curator_activity`, `usage_analytics`, `logs`, `migration`, `hosted_rooms`, `api_runs`, `common`, `excerpts`, plus `profiles` (profile-scoped collection) and `profile_health`
+- `test_active_surface_liveness.py` / `test_session_capacity.py` / `test_system.py` — active-surface liveness, session capacity, and host/git/process probing
 - `test_estop.py` / `test_disk_usage.py` / `test_log_health.py` / `test_pending_actions.py` / `test_process_identity.py` / `test_state_snapshots.py` / `test_ops_health_edges.py` — ESTOP sentinel, disk and retention, incremental log health, staged writes pending review, worker/helper process identity, state snapshot grouping and manifests, and their edge cases
 - `test_desktop_plugins.py` / `test_plugin_*.py` (`activation`, `catalog_cache`, `manifest_formats`, `provenance`) — desktop and agent plugin inventory
-- `test_paths.py` — `HermesPaths` resolution and profile scoping
+- `test_paths.py` / `test_confinement_security.py` / `test_fifo_source_safety.py` / `test_redaction.py` — `HermesPaths` resolution, symlink/path confinement, FIFO safety, and secret redaction
 - `test_theme.py` — skin loading and theme inheritance
 - `test_formatting.py` — shared panel formatting helpers
 - `test_main.py` — CLI argument parsing, snapshot modes, signal exit codes
-- `test_app.py` / `test_app_extended.py` / `test_app_input.py` — TUI key handling, input thread, layout, lifecycle
-- `test_panels.py` / `test_panels_extended.py` — cross-panel rendering (compact + detail)
+- `test_app.py` / `test_app_extended.py` / `test_app_input.py` / `test_detail_render_cache.py` — TUI key handling, input thread, layout, detail viewport cache, lifecycle
+- `test_panels.py` / `test_panels_extended.py` / `test_phase4_resilience.py` / `test_phase5_panels_tui.py` — cross-panel rendering (compact + detail) and audit regression suites
 - `test_<panel>_panel.py` — one file per panel (`gateway`, `sessions`, `tokens`, `tools`, `config`, `cron`, `skills`, `logs`, `profiles`, `memory`, `kanban`, `operations`, `curator`), plus `test_gateway_panel_sync.py` for the gateway degraded, migration, memory, dead-target and restart-backlog views
 - `test_markup_safety.py` / `test_unicode_rendering.py` — Rich markup escaping, secret-redaction safety and CJK/wide-character rendering across every panel
-- `test_*_resilience.py` (`collector`, `db`, `gateway`, `curator`) — every test injects an error and asserts the next read returns last-good data
-- `test_package_metadata.py` — packaging, workflow, long-description, and wheel-smoke contracts
-- `test_import_hygiene.py` / `test_readonly_invariant.py` — standalone-package and read-only safety contracts
+- `test_*_resilience.py` (`collector`, `db`, `gateway`, `curator`, `domain_collector`) — every test injects an error and asserts the next read returns last-good data
+- `test_package_metadata.py` / `test_ci_scripts.py` / `test_ci_audit_followups.py` / `test_release_eligibility.py` — packaging, workflow, CI helper scripts, release eligibility, long-description, and wheel-smoke contracts
+- `test_import_hygiene.py` / `test_readonly_invariant.py` — standalone-package and read-only safety contracts (including live open-WAL writers and profiled homes)
 - `test_tui_integration.py` — real-pty end-to-end TUI test
 - `test_contract.py` — fixture-backed contract checks (default suite) plus a live `~/.hermes` check that runs only with `HERMESD_CONTRACT_TEST=1`.
 

@@ -7,8 +7,22 @@ and this project uses date-based versions in `YYYY.M.D` form.
 
 ## [Unreleased]
 
+### Security
+
+- **ReDoS & Secret Redaction:** Eliminated quadratic backtracking in `_SECRET_TEXT_VALUE_RE` and bounded untrusted redaction inputs (`AUD-001`). Closed redaction bypasses on URL fragments, nested query URLs, malformed URL paths, comma-bearing userinfo, shell `-c` / attached flags / `-u user:pass` arguments, route free-text, MCP stderr signatures, pre-truncation slices, and additional bare token prefixes (`xapp-`, `AIza`, `AKIA`/`ASIA`, `gsk_`, `hf_`, `glpat-`, Telegram bot tokens), and redacted/capped previously unredacted collector free-text/command fields (`AUD-003`, `AUD-004`, `AUD-046`).
+- **Markup & Terminal Sanitization:** Eliminated split-field Rich markup crashes and OSC 8 hyperlink injection across Gateway, Operations, and Kanban panels (`AUD-002`); sanitized untrusted strings before slicing via `truncate_terminal_text`/`tail_terminal_text` (`AUD-008`); hardened ANSI/C1/CR sanitization in panels, `_excerpt`, and app header/footer (`AUD-023`).
+- **Confinement, Traversal, FIFO & SQL Safety:** Rejected symlinked profile homes and confined every profile-scoped reader and `HermesDB` to `profile_home`; confined `skills/`, `plugins/`, `sessions/`, log streams, and loop-tick sockets; validated single-segment `board_slug`/`job_id` before stat (`AUD-005`, `AUD-006`). Blocked FIFO hangs on SQLite DB opens and `_read_journal_mode` (`AUD-007`). Rejected symlink targets in `--snapshot-file` (`AUD-011`). Escaped column identifiers and allowlisted `_read_schema_version` (`AUD-016`).
+- **CI/CD & Dependencies:** Upgraded locked dev dependencies (`certifi`, `filelock`, `msgpack>=1.2.3`, `urllib3`) to clear all 15 `pip-audit` advisories (`AUD-013`). Prevented `ci.yml` concurrency from cancelling `main` push runs (`AUD-014`). Added `persist-credentials: false` across workflows, isolated release smoke copies + SHA-256 verification in `python-publish.yml`, multi-Python/locked `security.yml` audits, and hardened `scripts/{check_wheel_pins,pip_audit_gate,release_eligibility,installed_smoke}.py`, `Dockerfile`, and `flake.nix` (`AUD-034`, `AUD-035`, `AUD-036`, `AUD-051`, `AUD-052`).
+
+### Fixed
+
+- **Resilience & Numeric Bounds:** Guarded against `OverflowError` on huge JSON/YAML integers (`AUD-009`), permanent `_signature_cached` poisoning on transient `PermissionError` (`AUD-010`), uncaught `RecursionError`/`ValueError`/SQLite typing crashes (`AUD-018`), `NaN`/`±inf` panel crashes and collector corruption (`AUD-019`), boolean-to-PID-1 / breaker-bypass coercions (`AUD-020`), and disarmed loop-tick probing (`AUD-021`).
+- **Collectors, SQLite & Subprocesses:** Fixed WAL signature TOCTOU, `0444` retry permission error, per-instance snapshot caches, thread-safe root resolution, and cache-preservation/staleness gaps (`AUD-022`, `AUD-025`). Fixed SQL `NULL`/`MIN(0)`/capped-count/multi-child bugs (`AUD-026`), log-health scanner exit/pruning/bounds (`AUD-027`), busy-home recovery/plugin kill-list/skills/scan-cap defects (`AUD-028`, `AUD-047`, `AUD-048`), Python 3.14 `_exists_strict` regressions (`AUD-039`, `AUD-040`), timestamp edge cases (`AUD-043`), `ps` `LC_ALL=C` locale parsing and Docker `git safe.directory` (`AUD-030`).
+- **Panels & TUI Runtime:** Fixed wrapped log-line clipping and `G` scrolling in Logs detail (`AUD-012`), malformed/oversized CSI input wedges, sticky `_input_error`, signal handler restoration, and `LC_ALL=C` UTF-8 snapshot encoding (`AUD-024`). Unified binary byte formatting (`fmt_bytes`) and rollover handling (`AUD-031`), aligned Tokens/Sessions cost display with per-row `cost_is_estimated` (`AUD-032`), and resolved compact/detail mismatches and unrendered fields (`AUD-033`, `AUD-049`). Memoized hot collector/panel paths and bounded caches (`AUD-017`, `AUD-029`).
+
 ### Documentation
 
+- Updated `SECURITY.md`, `.codex/rules/source-ownership.md`, `AGENTS.md`, `CONTRIBUTING.md`, `.github/pull_request_template.md`, `README.md`, and `docs/ci-release-policy.md` (`AUD-015`, `AUD-037`, `AUD-050`, `AUD-053`).
 - Correct the README's current-release references, macOS process detection, log-read budgets, Escape/filter behavior, and local wheel-pin validation command. Expand the 2026.9.26 release notes with per-panel changes, CLI limits, upgrade instructions, verification links, and JSON migration paths/examples under `state`.
 
 ## [2026.9.26] - 2026-09-26

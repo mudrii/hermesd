@@ -21,16 +21,21 @@ uv run python -m compileall hermesd # compile check
 uv run python scripts/pip_audit_gate.py  # dependency audit (classified gate)
 uv lock --check                     # lockfile freshness
 uv build                            # package build
-python -m venv /tmp/hermesd-wheel-smoke
-/tmp/hermesd-wheel-smoke/bin/python -m pip install dist/hermesd-*.whl
-/tmp/hermesd-wheel-smoke/bin/hermesd --version
-/tmp/hermesd-wheel-smoke/bin/python -I -m hermesd --version
-/tmp/hermesd-wheel-smoke/bin/python scripts/installed_smoke.py
-python -m venv /tmp/hermesd-sdist-smoke
-/tmp/hermesd-sdist-smoke/bin/python -m pip install dist/hermesd-*.tar.gz
-/tmp/hermesd-sdist-smoke/bin/hermesd --version
-/tmp/hermesd-sdist-smoke/bin/python -I -m hermesd --version
-/tmp/hermesd-sdist-smoke/bin/python scripts/installed_smoke.py
+uv run python scripts/check_wheel_pins.py  # exact-pin wheel check
+WHEEL_SMOKE=$(mktemp -d)
+python -m venv "$WHEEL_SMOKE"
+"$WHEEL_SMOKE/bin/python" -m pip install dist/hermesd-*.whl
+"$WHEEL_SMOKE/bin/hermesd" --version
+"$WHEEL_SMOKE/bin/python" -I -m hermesd --version
+"$WHEEL_SMOKE/bin/python" scripts/installed_smoke.py
+rm -rf "$WHEEL_SMOKE"
+SDIST_SMOKE=$(mktemp -d)
+python -m venv "$SDIST_SMOKE"
+"$SDIST_SMOKE/bin/python" -m pip install dist/hermesd-*.tar.gz
+"$SDIST_SMOKE/bin/hermesd" --version
+"$SDIST_SMOKE/bin/python" -I -m hermesd --version
+"$SDIST_SMOKE/bin/python" scripts/installed_smoke.py
+rm -rf "$SDIST_SMOKE"
 uv run twine check dist/*           # package metadata
 hermesd                              # run the dashboard
 hermesd --hermes-home /path          # custom hermes home

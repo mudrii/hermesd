@@ -23,10 +23,13 @@ from tests.conftest import create_state_db_tables, insert_model_usage
 # A line carrying this marker is exempt from the row-get guard.
 _ALLOW_MARKER = "# row-get-ok"
 _ROW_PARAM_NAMES = frozenset({"conn", "row", "rows"})
+_ROW_RECEIVER_NAMES = frozenset({"row", "r", "rows"})
 
 
-def _reads_sqlite_rows(node: ast.FunctionDef) -> bool:
+def _reads_sqlite_rows(node: ast.FunctionDef, *, module_name: str = "") -> bool:
     """True when a function looks like a SQLite row reader."""
+    if module_name == "db.py" and node.name.startswith(("read_", "search_", "run_", "_")):
+        return True
     if node.name.startswith("_read_"):
         return True
     arguments = node.args
@@ -37,13 +40,21 @@ def _reads_sqlite_rows(node: ast.FunctionDef) -> bool:
     return bool(names & _ROW_PARAM_NAMES)
 
 
+def _is_collector_row_consumer(node: ast.FunctionDef) -> bool:
+    return node.name.startswith(("_collect_", "_with_"))
+
+
 def find_row_get_default_violations(path: Path) -> list[str]:
     """Report ``<row>.get("col", default)`` calls inside SQLite row readers."""
     source = path.read_text(encoding="utf-8")
     source_lines = source.splitlines()
     violations: list[str] = []
     for function in ast.walk(ast.parse(source, filename=str(path))):
-        if not isinstance(function, ast.FunctionDef) or not _reads_sqlite_rows(function):
+        if not isinstance(function, ast.FunctionDef):
+            continue
+        direct_reader = _reads_sqlite_rows(function, module_name=path.name)
+        collector_consumer = not direct_reader and _is_collector_row_consumer(function)
+        if not direct_reader and not collector_consumer:
             continue
         for call in ast.walk(function):
             if (
@@ -53,6 +64,10 @@ def find_row_get_default_violations(path: Path) -> list[str]:
                 or len(call.args) != 2
                 or not isinstance(call.args[0], ast.Constant)
                 or not isinstance(call.args[0].value, str)
+            ):
+                continue
+            if collector_consumer and not (
+                isinstance(call.func.value, ast.Name) and call.func.value.id in _ROW_RECEIVER_NAMES
             ):
                 continue
             if _ALLOW_MARKER in source_lines[call.lineno - 1]:
@@ -97,6 +112,23 @@ def test_row_get_guard_detects_a_violation(tmp_path: Path) -> None:
     assert len(violations) == 1
     assert "offender.py:2" in violations[0]
     assert "_read_rows" in violations[0]
+
+    # Public HermesDB methods and _collect_* row consumers are guarded too.
+    db_mod = tmp_path / "db.py"
+    db_mod.write_text(
+        'class FakeDB:\n    def read_custom(self):\n        return [r.get("col", 0) for r in []]\n'
+    )
+    assert len(find_row_get_default_violations(db_mod)) == 1
+
+    collector_mod = tmp_path / "collector_offender.py"
+    collector_mod.write_text(
+        "def _collect_things(self, items):\n"
+        '    cfg = payload.get("ok", 0)\n'
+        '    return [row.get("col", 0) for row in items]\n'
+    )
+    coll_violations = find_row_get_default_violations(collector_mod)
+    assert len(coll_violations) == 1
+    assert "_collect_things" in coll_violations[0]
 
 
 def _create_modern_state_db(db_path: Path) -> None:
