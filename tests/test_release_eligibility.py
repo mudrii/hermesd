@@ -52,6 +52,7 @@ def _responses() -> dict[str, object]:
                 {
                     "name": "CI gate",
                     "run_id": 42,
+                    "run_attempt": 2,
                     "head_sha": RELEASE_SHA,
                     "status": "completed",
                     "conclusion": "success",
@@ -185,6 +186,7 @@ def test_release_refuses_a_run_without_exact_trusted_ci_provenance(
         ("status", "in_progress", "still in_progress"),
         ("conclusion", "cancelled", "concluded cancelled"),
         ("run_id", 999, "trusted workflow attempt"),
+        ("run_attempt", 1, "trusted workflow attempt"),
         ("head_sha", "c" * 40, "trusted workflow attempt"),
         ("workflow_name", "Other", "trusted workflow attempt"),
     ],
@@ -229,3 +231,41 @@ def test_release_refuses_stale_job_data_from_an_earlier_attempt() -> None:
         verify_release_eligibility(_api(responses, requests), REPOSITORY, RELEASE_SHA)
 
     assert requests[-1].endswith("/actions/runs/42/attempts/3/jobs")
+
+
+def test_github_api_requires_https_and_retries_transient_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import urllib.error
+
+    from scripts.release_eligibility import GitHubApi
+
+    with pytest.raises(EligibilityError, match="must use https"):
+        GitHubApi("http://api.github.com", "tok")
+
+    attempts = 0
+    sleeps: list[float] = []
+
+    class _Resp(io.BytesIO):
+        def __enter__(self) -> _Resp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self.close()
+
+    def fake_urlopen(request: object, timeout: int = 30) -> _Resp:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise urllib.error.HTTPError("https://api.github.com/x", 503, "Unavailable", {}, None)  # type: ignore[arg-type]
+        if attempts == 2:
+            raise urllib.error.URLError("temporary dns blip")
+        return _Resp(b'{"ok": true}')
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    api = GitHubApi("https://api.github.com", "tok", sleep=sleeps.append)
+
+    assert api.get("/x") == {"ok": True}
+    assert attempts == 3
+    assert sleeps == [1.0, 2.0]

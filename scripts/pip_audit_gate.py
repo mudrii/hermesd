@@ -15,8 +15,9 @@ Usage: pip_audit_gate.py [pip-audit arguments...]
 
 from __future__ import annotations
 
+import importlib.util
 import json
-import shutil
+import re
 import subprocess
 import sys
 import tempfile
@@ -27,12 +28,34 @@ MAX_ATTEMPTS = 2
 # audited from source rather than resolved from PyPI. Every third-party skip is
 # incomplete security evidence and must fail the gate.
 ALLOWED_SKIPPED_DEPENDENCIES = frozenset({"hermesd"})
+_RESERVED_FLAGS = frozenset({"--format", "-f", "--output", "-o"})
+
+
+def _normalize_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _has_reserved_flag(args: list[str]) -> str | None:
+    for arg in args:
+        flag = arg.split("=", 1)[0]
+        if flag in _RESERVED_FLAGS:
+            return flag
+    return None
 
 
 def run_pip_audit(args: list[str], report_path: Path) -> int:
-    """Run pip-audit once and write its JSON report to ``report_path``."""
+    """Run pip-audit once in this interpreter's environment and write JSON report."""
     completed = subprocess.run(
-        ["pip-audit", "--format", "json", "--output", str(report_path), *args],
+        [
+            sys.executable,
+            "-m",
+            "pip_audit",
+            *args,
+            "--format",
+            "json",
+            "--output",
+            str(report_path),
+        ],
         check=False,
     )
     return completed.returncode
@@ -83,11 +106,18 @@ def summarize_report(report_path: Path) -> tuple[int, list[tuple[str, str]]]:
 
 
 def main(args: list[str] | None = None) -> int:
-    if shutil.which("pip-audit") is None:
+    if importlib.util.find_spec("pip_audit") is None:
         print("::error::pip-audit is not installed in the active environment", file=sys.stderr)
         return 2
 
     audit_args = sys.argv[1:] if args is None else args
+    reserved = _has_reserved_flag(audit_args)
+    if reserved is not None:
+        print(
+            f"::error::pip_audit_gate.py manages {reserved} internally and does not allow overriding it",
+            file=sys.stderr,
+        )
+        return 2
     with tempfile.TemporaryDirectory(prefix="pip-audit-") as output_dir:
         report_path = Path(output_dir) / "audit.json"
         for attempt in range(1, MAX_ATTEMPTS + 1):
@@ -110,7 +140,7 @@ def main(args: list[str] | None = None) -> int:
                     unexpected_skips = [
                         name
                         for name, _reason in skipped
-                        if name not in ALLOWED_SKIPPED_DEPENDENCIES
+                        if _normalize_name(name) not in ALLOWED_SKIPPED_DEPENDENCIES
                     ]
                     if code == 0 and not findings and not unexpected_skips:
                         if skipped:

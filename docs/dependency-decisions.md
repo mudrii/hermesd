@@ -56,3 +56,20 @@ defect.
 **Policy applied:** upgrades land only after the complete supported Python
 matrix and type gate pass on hermesd itself; alignment with hermes-agent is
 a hint, never a substitute for evidence.
+
+## 2026-11: security refresh of dev-toolchain transitives
+
+**Decision: upgrade.** Refreshed four development-only packages in `uv.lock`
+and raised the `msgpack` dev floor in `pyproject.toml` (`>=1.2.3`) to resolve
+15 `pip-audit` advisory findings (14 distinct CVEs across `certifi`,
+`filelock`, `msgpack`, and `urllib3`):
+
+- `certifi`: `2026.2.25` → `2026.11.20` (fixes `PYSEC-2026-4320` / `GHSA-6q48-6c7w-9gw2`)
+- `filelock`: `3.28.0` → `4.3.2` (fixes `CVE-2026-112907` et al.)
+- `msgpack`: `1.2.1` → `1.2.4` (fixes `CVE-2026-114613`)
+- `urllib3`: `2.7.0` → `2.8.0` (fixes `PYSEC-2026-4175`, `PYSEC-2026-4176`, `PYSEC-2026-4177`)
+
+**Scope note:** none of the four packages appear in hermesd's published runtime
+dependency closure (`pydantic==2.13.4`, `pyyaml==6.0.3`, `rich==14.3.3`), which
+had zero advisories. `uv run python scripts/pip_audit_gate.py` now reports
+`no known vulnerabilities`.

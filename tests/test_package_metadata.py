@@ -73,6 +73,13 @@ def _assert_all_actions_are_sha_pinned(workflow: dict) -> None:
                 )
 
 
+def _assert_all_checkouts_disable_credential_persistence(workflow: dict) -> None:
+    for job in workflow["jobs"].values():
+        for step in job["steps"]:
+            if step.get("uses", "").startswith(f"{CHECKOUT_ACTION}@"):
+                assert step.get("with", {}).get("persist-credentials") is False
+
+
 def test_flake_version_matches_project_version() -> None:
     flake_text = Path("flake.nix").read_text()
 
@@ -170,6 +177,8 @@ def test_scheduled_security_workflow_blocks_and_reports() -> None:
     assert security["on"]["schedule"] == [{"cron": "23 6 * * 1"}]
     assert "workflow_dispatch" in security["on"]
     assert security["permissions"] == {"contents": "read"}
+    _assert_all_actions_are_sha_pinned(security)
+    _assert_all_checkouts_disable_credential_persistence(security)
 
     installed_commands = "\n".join(_job_run_commands(security, "installed-audit"))
     scan_commands = "\n".join(_job_run_commands(security, "lockfile-scan"))
@@ -185,7 +194,7 @@ def test_scheduled_security_workflow_blocks_and_reports() -> None:
     assert "uv run python scripts/pip_audit_gate.py" in installed_commands
 
     # Direct lockfile scan complements the installed audit.
-    assert "uv export" in scan_commands
+    assert "uv export --locked" in scan_commands
     assert "--no-deps --disable-pip" in scan_commands
 
     # Aggregate gate: any non-success outcome fails the security check.
@@ -324,7 +333,7 @@ def test_ci_and_publish_workflows_match_documented_release_gate() -> None:
     assert ci["permissions"] == {"contents": "read"}
     assert ci["concurrency"] == {
         "group": "ci-${{ github.ref }}",
-        "cancel-in-progress": True,
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
     }
     assert publish["on"] == {"release": {"types": ["published"]}}
     assert publish["permissions"] == {"contents": "read"}
@@ -363,6 +372,8 @@ def test_ci_and_publish_workflows_match_documented_release_gate() -> None:
     }
     _assert_all_actions_are_sha_pinned(ci)
     _assert_all_actions_are_sha_pinned(publish)
+    _assert_all_checkouts_disable_credential_persistence(ci)
+    _assert_all_checkouts_disable_credential_persistence(publish)
     for job_name in ("test", "package", "macos"):
         _action_step(ci, job_name, CHECKOUT_ACTION)
     for job_name in ("release-eligibility", "test", "release-build"):
@@ -433,11 +444,20 @@ def test_ci_and_publish_workflows_match_documented_release_gate() -> None:
     assert '"$RUNNER_TEMP/wheel-smoke/bin/hermesd" --version' in release_commands
     assert '"$RUNNER_TEMP/wheel-smoke/bin/python" -I -m hermesd --version' in release_commands
     assert 'uv run python -m venv "$RUNNER_TEMP/sdist-smoke"' in release_commands
-    assert '"$RUNNER_TEMP/sdist-smoke/bin/python" -m pip install dist/*.tar.gz' in release_commands
+    assert (
+        '"$RUNNER_TEMP/sdist-smoke/bin/python" -m pip install "$RUNNER_TEMP/smoke-dists/"*.tar.gz'
+        in release_commands
+    )
     assert '"$RUNNER_TEMP/sdist-smoke/bin/hermesd" --version' in release_commands
     assert '"$RUNNER_TEMP/sdist-smoke/bin/python" -I -m hermesd --version' in release_commands
     assert release_commands.count("scripts/installed_smoke.py") == 2
     assert "uv run twine check dist/*" in release_commands
+    assert "EXPECTED_WHEEL_SHA256" in release_commands
+    assert "EXPECTED_SDIST_SHA256" in release_commands
+    assert publish["jobs"]["release-build"]["outputs"] == {
+        "wheel-sha256": "${{ steps.record-digests.outputs.wheel_sha256 }}",
+        "sdist-sha256": "${{ steps.record-digests.outputs.sdist_sha256 }}",
+    }
     upload_step = _action_step(publish, "release-build", UPLOAD_ARTIFACT_ACTION)
     assert upload_step["with"] == {
         "name": "release-dists",
@@ -451,11 +471,16 @@ def test_ci_and_publish_workflows_match_documented_release_gate() -> None:
         for step in publish_steps
         if step.get("name") == "Verify downloaded release distributions"
     )
-    assert downloaded_step["env"] == {"RELEASE_TAG": "${{ github.event.release.tag_name }}"}
+    assert downloaded_step["env"] == {
+        "RELEASE_TAG": "${{ github.event.release.tag_name }}",
+        "EXPECTED_WHEEL_SHA256": "${{ needs.release-build.outputs.wheel-sha256 }}",
+        "EXPECTED_SDIST_SHA256": "${{ needs.release-build.outputs.sdist-sha256 }}",
+    }
     publish_commands = "\n".join(_job_run_commands(publish, "pypi-publish"))
     assert "RELEASE_TAG" in publish_commands
     assert 'expected_sdist="dist/hermesd-${version}.tar.gz"' in publish_commands
     assert 'expected_wheel="dist/hermesd-${version}-py3-none-any.whl"' in publish_commands
+    assert "sha256sum -c -" in publish_commands
     _action_step(publish, "pypi-publish", DOWNLOAD_ARTIFACT_ACTION)
     _action_step(publish, "pypi-publish", PYPI_PUBLISH_ACTION)
     assert publish["jobs"]["pypi-publish"]["permissions"]["id-token"] == "write"

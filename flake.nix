@@ -122,6 +122,8 @@
               python.pkgs.pyyaml
               python.pkgs.pydantic
               python.pkgs.pytest
+              python.pkgs.packaging
+              pkgs.git
               pkgs.uv
             ];
           };
@@ -146,10 +148,16 @@
             ''
               output="$(hermesd --version)"
               echo "installed executable: $output"
-              echo "$output" | grep -F "hermesd $expectedVersion" > /dev/null || {
+              echo "$output" | grep -Fx "hermesd $expectedVersion" > /dev/null || {
                 echo "installed hermesd does not report version $expectedVersion" >&2
                 exit 1
               }
+              home="$TMPDIR/.hermes-smoke"
+              mkdir -p "$home"/{logs,sessions,skills,memories,cron}
+              hermesd --hermes-home "$home" --snapshot --no-color > overview.txt
+              test -s overview.txt
+              hermesd --hermes-home "$home" --snapshot-format json > state.json
+              grep -F '"panel_num": null' state.json > /dev/null
               touch "$out"
             '';
 

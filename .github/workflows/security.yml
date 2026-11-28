@@ -28,6 +28,8 @@ jobs:
         python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/locked-env
         with:
           python-version: ${{ matrix.python-version }}
@@ -40,14 +42,16 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/locked-env
         with:
           python-version: "3.11"
       - name: Export locked requirements
-        # Scan the lockfile directly, without installing it: complements the
-        # installed-environment audit and covers every marker-resolved pin,
-        # including the dev toolchain.
-        run: uv export --format requirements-txt --no-hashes --no-emit-project --all-extras --output-file "$RUNNER_TEMP/locked-requirements.txt"
+        # Scan the runner's marker-evaluated lock export without installing it:
+        # complements the installed-environment audit across runtime and dev
+        # pins resolved for Linux/Python 3.11.
+        run: uv export --locked --format requirements-txt --no-hashes --no-emit-project --all-extras --output-file "$RUNNER_TEMP/locked-requirements.txt"
       - name: Scan locked requirements (pip-audit)
         run: uv run python scripts/pip_audit_gate.py --requirement "$RUNNER_TEMP/locked-requirements.txt" --no-deps --disable-pip
 

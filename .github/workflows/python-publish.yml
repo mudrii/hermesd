@@ -27,6 +27,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
       - name: Verify protected-main ancestry and trusted CI provenance
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -43,6 +44,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: ./.github/actions/locked-env
         with:
           python-version: ${{ matrix.python-version }}
@@ -75,10 +77,14 @@ jobs:
     if: ${{ !github.event.release.prerelease }}
     timeout-minutes: 15
     needs: [test, release-eligibility]
+    outputs:
+      wheel-sha256: ${{ steps.record-digests.outputs.wheel_sha256 }}
+      sdist-sha256: ${{ steps.record-digests.outputs.sdist_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
       # Release builds keep uv caching disabled (audit CI-16): publication
       # inputs must not acquire a cache trust dependency.
       - uses: ./.github/actions/locked-env
@@ -129,22 +135,62 @@ jobs:
               actual_list = ", ".join(sorted(str(path) for path in actual))
               raise SystemExit(f"unexpected release distributions: {actual_list}; expected {expected_list}")
           PY
-      - name: Smoke test built wheel
-        # Smoke venvs live outside the checkout so local and CI runs never
-        # leave accidental repository artifacts behind (audit CI-21).
+      - name: Record release distribution digests
+        id: record-digests
         run: |
+          uv run python - <<'PY'
+          import hashlib
+          import os
+          import tomllib
+          from pathlib import Path
+
+          version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+          wheel = Path(f"dist/hermesd-{version}-py3-none-any.whl")
+          sdist = Path(f"dist/hermesd-{version}.tar.gz")
+          wheel_sha = hashlib.sha256(wheel.read_bytes()).hexdigest()
+          sdist_sha = hashlib.sha256(sdist.read_bytes()).hexdigest()
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as handle:
+              handle.write(f"wheel_sha256={wheel_sha}\n")
+              handle.write(f"sdist_sha256={sdist_sha}\n")
+          PY
+      - name: Smoke test built wheel
+        # Smoke venvs and copied artifacts live outside the checkout so local
+        # and CI runs never leave accidental repository artifacts behind and
+        # third-party smoke installs cannot modify dist/* (audit CI-21 / AUD-034).
+        run: |
+          mkdir -p "$RUNNER_TEMP/smoke-dists"
+          cp dist/*.whl dist/*.tar.gz "$RUNNER_TEMP/smoke-dists/"
           uv run python -m venv "$RUNNER_TEMP/wheel-smoke"
-          "$RUNNER_TEMP/wheel-smoke/bin/python" -m pip install dist/*.whl
+          "$RUNNER_TEMP/wheel-smoke/bin/python" -m pip install "$RUNNER_TEMP/smoke-dists/"*.whl
           "$RUNNER_TEMP/wheel-smoke/bin/hermesd" --version
           "$RUNNER_TEMP/wheel-smoke/bin/python" -I -m hermesd --version
           "$RUNNER_TEMP/wheel-smoke/bin/python" scripts/installed_smoke.py
           uv run python -m venv "$RUNNER_TEMP/sdist-smoke"
-          "$RUNNER_TEMP/sdist-smoke/bin/python" -m pip install dist/*.tar.gz
+          "$RUNNER_TEMP/sdist-smoke/bin/python" -m pip install "$RUNNER_TEMP/smoke-dists/"*.tar.gz
           "$RUNNER_TEMP/sdist-smoke/bin/hermesd" --version
           "$RUNNER_TEMP/sdist-smoke/bin/python" -I -m hermesd --version
           "$RUNNER_TEMP/sdist-smoke/bin/python" scripts/installed_smoke.py
       - name: Check package metadata
         run: uv run twine check dist/*
+      - name: Re-verify release distribution digests before upload
+        env:
+          EXPECTED_WHEEL_SHA256: ${{ steps.record-digests.outputs.wheel_sha256 }}
+          EXPECTED_SDIST_SHA256: ${{ steps.record-digests.outputs.sdist_sha256 }}
+        run: |
+          uv run python - <<'PY'
+          import hashlib
+          import os
+          import tomllib
+          from pathlib import Path
+
+          version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+          wheel = Path(f"dist/hermesd-{version}-py3-none-any.whl")
+          sdist = Path(f"dist/hermesd-{version}.tar.gz")
+          if hashlib.sha256(wheel.read_bytes()).hexdigest() != os.environ["EXPECTED_WHEEL_SHA256"]:
+              raise SystemExit("wheel digest changed after build")
+          if hashlib.sha256(sdist.read_bytes()).hexdigest() != os.environ["EXPECTED_SDIST_SHA256"]:
+              raise SystemExit("sdist digest changed after build")
+          PY
       - name: Upload distributions
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
@@ -173,6 +219,8 @@ jobs:
       - name: Verify downloaded release distributions
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
+          EXPECTED_WHEEL_SHA256: ${{ needs.release-build.outputs.wheel-sha256 }}
+          EXPECTED_SDIST_SHA256: ${{ needs.release-build.outputs.sdist-sha256 }}
         run: |
           version="${RELEASE_TAG#v}"
           expected_sdist="dist/hermesd-${version}.tar.gz"
@@ -180,5 +228,8 @@ jobs:
           test -f "${expected_sdist}"
           test -f "${expected_wheel}"
           test "$(find dist -type f ! -name '.*' | wc -l | tr -d ' ')" = "2"
+          printf '%s  %s\n%s  %s\n' \
+            "${EXPECTED_WHEEL_SHA256}" "${expected_wheel}" \
+            "${EXPECTED_SDIST_SHA256}" "${expected_sdist}" | sha256sum -c -
       - name: Publish release distributions to PyPI
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2

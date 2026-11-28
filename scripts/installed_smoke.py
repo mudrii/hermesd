@@ -18,13 +18,21 @@ verifies behavior that ``--version`` cannot:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from importlib import metadata
 from pathlib import Path
+
+_QUOTED_LITERAL_RE = re.compile(r'"[^"]*"|\'[^\']*\'')
+_EXTRA_TOKEN_RE = re.compile(r"\bextra\b")
+_EXACT_PIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\s*==\s*[A-Za-z0-9._+-]+$")
 
 REQUIRED_DIST_FILES = (
     "hermesd/__main__.py",
@@ -79,6 +87,49 @@ def build_home(root: Path, *, populated: bool) -> Path:
         encoding="utf-8",
     )
     return home
+
+
+def _seed_wal_state_db(home: Path) -> sqlite3.Connection:
+    """Create a WAL-mode state.db and keep a connection open so -wal stays present."""
+    conn = sqlite3.connect(str(home / "state.db"))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(
+        "CREATE TABLE sessions ("
+        "id TEXT PRIMARY KEY, source TEXT, model TEXT, started_at REAL, "
+        "message_count INTEGER, tool_call_count INTEGER, input_tokens INTEGER, "
+        "output_tokens INTEGER)"
+    )
+    conn.execute(
+        "INSERT INTO sessions VALUES ('smoke-s1', 'cli', 'smoke-model', 1700000000.0, 2, 1, 100, 50)"
+    )
+    conn.commit()
+    return conn
+
+
+@contextlib.contextmanager
+def _populated_wal_db(home: Path, *, populated: bool) -> Iterator[None]:
+    if not populated:
+        yield
+        return
+    conn = _seed_wal_state_db(home)
+    try:
+        yield
+    finally:
+        conn.close()
+
+
+def _is_extra_requirement(requirement: str) -> bool:
+    if ";" not in requirement:
+        return False
+    marker = requirement.split(";", 1)[1]
+    unquoted = _QUOTED_LITERAL_RE.sub('""', marker)
+    return _EXTRA_TOKEN_RE.search(unquoted) is not None
+
+
+def _is_exact_pin(requirement: str) -> bool:
+    if ";" in requirement:
+        return False
+    return _EXACT_PIN_RE.fullmatch(requirement.strip()) is not None
 
 
 def snapshot_state(home: Path) -> dict[Path, str]:
@@ -176,13 +227,11 @@ def check_distribution() -> str:
     runtime_requirements = [
         requirement
         for requirement in (metadata.requires("hermesd") or [])
-        if "extra ==" not in requirement
+        if not _is_extra_requirement(requirement)
     ]
     _check(runtime_requirements, "distribution metadata lists no runtime requirements")
     unpinned = [
-        requirement
-        for requirement in runtime_requirements
-        if "==" not in requirement.split(";", 1)[0]
+        requirement for requirement in runtime_requirements if not _is_exact_pin(requirement)
     ]
     _check(not unpinned, f"runtime requirements are not exact pins: {unpinned}")
     return dist_version
@@ -207,11 +256,9 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="hermesd-smoke-home-") as directory:
         root = Path(directory)
         check_missing_home(root / "missing")
-        check_snapshots(
-            build_home(root / "populated", populated=True),
-            "populated home",
-            populated=True,
-        )
+        populated_home = build_home(root / "populated", populated=True)
+        with _populated_wal_db(populated_home, populated=True):
+            check_snapshots(populated_home, "populated home", populated=True)
         check_snapshots(build_home(root / "empty", populated=False), "empty home", populated=False)
 
     print(f"installed smoke OK: hermesd {version} (text/JSON snapshots, panels, read-only)")
