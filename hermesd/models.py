@@ -311,6 +311,28 @@ class GatewayState(BaseModel):
     prior_oom_kill_scope: str = ""
     prior_exit_reason: str = ""
     prior_host_memory_pressure: str = ""
+    # 6-tier previous exit classification (oom_kill_cgroup, oom_kill_host,
+    # suspected_oom, watchdog_memory_starved, watchdog_exit, unclean_unknown, or "").
+    previous_exit_class: str = ""
+    # Live gateway_state.json parked profiles (redacted), drain active work, and API metrics.
+    parked_profiles: dict[str, str] = Field(default_factory=dict)
+    active_work_count: int = 0
+    active_work_kinds: dict[str, int] = Field(default_factory=dict)
+    api_requests_total: int = 0
+    api_errors_total: int = 0
+    api_p95_ms: float | None = None
+    # In-flight update marker (.hermes-update-in-progress), crashed-updater paused
+    # gateways (.hermes-update-paused-gateways.*.json), and installs/*/bootstrap/*.json.
+    update_in_progress: bool = False
+    update_in_progress_pid: int = 0
+    update_in_progress_live: bool = False
+    update_in_progress_age_seconds: float | None = None
+    paused_gateways_record_count: int = 0
+    paused_gateways_orphaned_count: int = 0
+    bootstrap_pending_count: int = 0
+    bootstrap_failed_count: int = 0
+    # Latest state_db_integrity verdict from logs/gateway-exit-diag.log.
+    exit_diag_state_db_integrity: str = ""
     # Respawn-storm ledger (gateway-starts.log). The file records one epoch per
     # start; an absent file is NOT evidence of zero restarts, because
     # HERMES_GATEWAY_MAX_STARTS<=0 disables the writer. ``window`` counts starts
@@ -537,6 +559,11 @@ class MigrationState(BaseModel):
     auto_multiplex_migration_disabled: bool = False
     default_gateway_live: bool = False
     served_recorded: bool = False
+    # PROFILE backend_migration.json (storage backend migration status, redacted URLs).
+    backend_migration_state: str = ""
+    backend_migration_old_address: str = ""
+    backend_migration_new_address: str = ""
+    backend_migration_message: str = ""
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -2008,6 +2035,9 @@ class DesktopPluginInfo(BaseModel):
     """One app-level Desktop plugin folder with a regular ``plugin.js`` entry."""
 
     name: str
+    package_version: str = ""
+    origin_source: str = ""
+    paired_agent_plugin: str = ""
 
 
 class SkillsMemory(BaseModel):
@@ -2022,8 +2052,19 @@ class SkillsMemory(BaseModel):
     # therefore a capped list, and this says when the cap cut it short — a
     # truncated scan must never read as a complete inventory.
     plugin_scan_truncated: bool = False
+    plugin_auto_apply: bool = False
+    plugin_auto_update_check_hours: float | None = None
+    plugin_isolation: str = ""
+    plugin_update_check_age_seconds: float | None = None
+    plugin_update_available_names: list[str] = Field(default_factory=list)
+    plugin_update_lock_count: int = 0
+    default_plugins_settled: bool = False
+    default_plugins_lock_present: bool = False
+    default_plugins_rerun_requested: bool = False
+    default_plugins_owed: list[str] = Field(default_factory=list)
     desktop_plugins: list[DesktopPluginInfo] = Field(default_factory=list)
     desktop_plugin_scan_truncated: bool = False
+    desktop_installed_app_count: int = 0
     mcp_servers: list[MCPServerInfo] = Field(default_factory=list)
     boot_md_present: bool = False
     boot_md_mtime: float | None = None
@@ -2896,6 +2937,15 @@ class HostedRoomState(BaseModel):
     live_peer_reservation_count: int = 0
     expired_peer_reservation_count: int = 0
     revoked_peer_reservation_count: int = 0
+    # Deep Hosted Rooms v0.23 telemetry (content-free aggregates).
+    driver_task_status_counts: dict[str, int] = Field(default_factory=dict)
+    driver_active_lease_count: int = 0
+    owed_revoke_count: int = 0
+    owed_revoke_held_count: int = 0
+    attachment_count: int = 0
+    attachment_blob_bytes: int = 0
+    replica_count: int = 0
+    replica_lag_events: int = 0
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -3158,6 +3208,8 @@ class DiskUsageState(BaseModel):
     spillover_cache_bytes: int = 0
     spillover_cache_files: int = 0
     spillover_cache_truncated: bool = False
+    plugin_data_bytes: int = 0
+    plugin_data_truncated: bool = False
     # cache/* dirs outside the pruned scratch/terminal at or above 1 GiB
     # (``hermes_cli/doctor_state.py:168-190``).
     cache_hogs: list[CacheDirUsage] = Field(default_factory=list)
@@ -3211,6 +3263,44 @@ class StateSnapshotSummary(BaseModel):
     oversized_skipped: list[str] = Field(default_factory=list)
 
 
+class GatewayConnectionSummary(BaseModel):
+    """Public metadata for one saved gateway connection (zero tokens/header values)."""
+
+    id: str = ""
+    label: str = ""
+    kind: str = ""
+    auth_mode: str = ""
+    url: str = ""
+    token_set: bool = False
+    header_names: list[str] = Field(default_factory=list)
+
+
+class FleetRelayState(BaseModel):
+    """Multi-host gateway fleet connections, cross-host Bot Relay & live Bot Chat delivery."""
+
+    connections_present: bool = False
+    launch_mode: str = ""
+    connection_count: int = 0
+    remote_connection_count: int = 0
+    quarantined_connection_count: int = 0
+    corrupt_connections_backup_count: int = 0
+    connections: list[GatewayConnectionSummary] = Field(default_factory=list)
+    relay_present: bool = False
+    roster_total: int = 0
+    roster_online: int = 0
+    roster_age_seconds: float | None = None
+    outbox_count: int = 0
+    oldest_outbox_age_seconds: float | None = None
+    claimed_count: int = 0
+    oldest_claimed_age_seconds: float | None = None
+    replies_count: int = 0
+    live_delivery_present: bool = False
+    live_delivery_status_counts: dict[str, int] = Field(default_factory=dict)
+    live_delivery_pending_count: int = 0
+    live_delivery_oldest_pending_age_seconds: float | None = None
+    live_delivery_failed_count: int = 0
+
+
 class OperationsState(BaseModel):
     dashboard_process_count: int = 0
     desktop_build_stamp: str = ""
@@ -3220,6 +3310,7 @@ class OperationsState(BaseModel):
     conversation_count: int = 0
     response_count: int = 0
     response_idem_count: int = 0
+    response_unsettled_key_count: int = 0
     response_store_size_bytes: int = 0
     verification_db_present: bool = False
     verification_event_count: int = 0
@@ -3307,6 +3398,13 @@ class OperationsState(BaseModel):
     # (``hermes_cli/process_identity.py:160-171``).
     spawn_ledger_corrupt_present: bool = False
     spawn_ledger_corrupt_age_seconds: float | None = None
+    # Process exit markers (PROFILE telemetry/shared_metrics/process_markers/).
+    process_marker_running: int = 0
+    process_marker_killed: int = 0
+    process_marker_crash: int = 0
+    process_marker_watchdog: int = 0
+    # Fleet connections, cross-host Bot Relay & live Bot Chat delivery.
+    fleet_relay: FleetRelayState = Field(default_factory=FleetRelayState)
 
     @computed_field  # type: ignore[prop-decorator]
     @property

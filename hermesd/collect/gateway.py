@@ -702,6 +702,33 @@ class _LifecycleStatus:
     prior_oom_kill_scope: str = ""
     prior_exit_reason: str = ""
     prior_host_memory_pressure: str = ""
+    previous_exit_class: str = ""
+
+
+def _classify_previous_exit(
+    *,
+    unclean_previous_exit: bool,
+    prior_unclean_exit: bool,
+    prior_suspected_oom: bool,
+    prior_oom_kill_seen: bool,
+    prior_oom_kill_scope: str,
+    prior_exit_reason: str,
+    prior_host_memory_pressure: str,
+) -> str:
+    """6-tier previous exit classification matching upstream lifecycle telemetry."""
+    if prior_oom_kill_seen and prior_oom_kill_scope == "cgroup":
+        return "oom_kill_cgroup"
+    if prior_oom_kill_seen and prior_oom_kill_scope == "host":
+        return "oom_kill_host"
+    if prior_suspected_oom:
+        return "suspected_oom"
+    if prior_exit_reason and prior_host_memory_pressure in {"elevated", "critical"}:
+        return "watchdog_memory_starved"
+    if prior_exit_reason:
+        return "watchdog_exit"
+    if prior_unclean_exit or unclean_previous_exit:
+        return "unclean_unknown"
+    return ""
 
 
 def _lifecycle_status(data: JsonMapping, pid_exists: Callable[[int], bool]) -> _LifecycleStatus:
@@ -716,17 +743,33 @@ def _lifecycle_status(data: JsonMapping, pid_exists: Callable[[int], bool]) -> _
         return _LifecycleStatus()
     phase = str(data.get("phase") or "")
     pid = _coerce_pid(data.get("pid"))
+    unclean_prev = phase == "running" and pid > 0 and not pid_exists(pid)
+    prior_unclean = data.get("prior_unclean_exit") is True
+    prior_suspected = data.get("prior_suspected_oom") is True
+    prior_oom_seen = data.get("prior_oom_kill_seen") is True
+    prior_oom_scope = _excerpt(data.get("prior_oom_kill_scope") or "", 64)
+    prior_reason = _excerpt(data.get("prior_exit_reason") or "", 120)
+    prior_pressure = _excerpt(data.get("prior_host_memory_pressure") or "", 64)
     return _LifecycleStatus(
         phase=phase,
         last_exit_code=_optional_int(data.get("exit_code")),
         last_exit_reason=_excerpt(data.get("exit_reason") or "", 200),
-        unclean_previous_exit=phase == "running" and pid > 0 and not pid_exists(pid),
-        prior_unclean_exit=data.get("prior_unclean_exit") is True,
-        prior_suspected_oom=data.get("prior_suspected_oom") is True,
-        prior_oom_kill_seen=data.get("prior_oom_kill_seen") is True,
-        prior_oom_kill_scope=_excerpt(data.get("prior_oom_kill_scope") or "", 64),
-        prior_exit_reason=_excerpt(data.get("prior_exit_reason") or "", 120),
-        prior_host_memory_pressure=_excerpt(data.get("prior_host_memory_pressure") or "", 64),
+        unclean_previous_exit=unclean_prev,
+        prior_unclean_exit=prior_unclean,
+        prior_suspected_oom=prior_suspected,
+        prior_oom_kill_seen=prior_oom_seen,
+        prior_oom_kill_scope=prior_oom_scope,
+        prior_exit_reason=prior_reason,
+        prior_host_memory_pressure=prior_pressure,
+        previous_exit_class=_classify_previous_exit(
+            unclean_previous_exit=unclean_prev,
+            prior_unclean_exit=prior_unclean,
+            prior_suspected_oom=prior_suspected,
+            prior_oom_kill_seen=prior_oom_seen,
+            prior_oom_kill_scope=prior_oom_scope,
+            prior_exit_reason=prior_reason,
+            prior_host_memory_pressure=prior_pressure,
+        ),
     )
 
 
@@ -1246,6 +1289,7 @@ class _ExitDiag:
     unclean_24h: int = 0
     size_bytes: int = 0
     oversized: bool = False
+    state_db_integrity: str = ""
 
 
 def _read_exit_diag(path: Path, root: Path, now: float, tail_bytes: int) -> _ExitDiag:
@@ -1257,6 +1301,7 @@ def _read_exit_diag(path: Path, root: Path, now: float, tail_bytes: int) -> _Exi
     last_tag = ""
     last_age: float | None = None
     unclean_24h = 0
+    state_db_integrity = ""
     for line in text.splitlines():
         try:
             record = json.loads(line)
@@ -1272,6 +1317,9 @@ def _read_exit_diag(path: Path, root: Path, now: float, tail_bytes: int) -> _Exi
         last_age = _age_seconds(stamp, now)
         if stamp is not None and tag in _UNCLEAN_EXIT_TAGS and 0 <= now - stamp <= _DAY_SECONDS:
             unclean_24h += 1
+        raw_integrity = record.get("state_db_integrity")
+        if isinstance(raw_integrity, str) and raw_integrity.strip():
+            state_db_integrity = _redact_secret_text(raw_integrity.strip()[:512])[:120]
     return _ExitDiag(
         recorded=True,
         # Redact before capping so a credential spanning the cap boundary cannot
@@ -1281,6 +1329,7 @@ def _read_exit_diag(path: Path, root: Path, now: float, tail_bytes: int) -> _Exi
         unclean_24h=unclean_24h,
         size_bytes=size,
         oversized=size > _EXIT_DIAG_SIZE_WARN_BYTES,
+        state_db_integrity=state_db_integrity,
     )
 
 

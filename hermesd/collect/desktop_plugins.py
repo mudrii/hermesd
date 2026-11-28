@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
 import stat
 from itertools import islice
 from pathlib import Path
 
-from hermesd.collect.common import _exists_strict, _path_resolves_under, _printable_capped
+from hermesd.collect.common import (
+    _excerpt,
+    _exists_strict,
+    _path_resolves_under,
+    _printable_capped,
+    _read_text_capped,
+    _safe_capped_file,
+)
 from hermesd.models import DesktopPluginInfo
 
 # One lstat for each retained directory and its entry file on every refresh.
@@ -34,14 +43,24 @@ def _confined_regular_file(path: Path, root: Path) -> bool:
     return _path_resolves_under(path, root)
 
 
+def _read_sidecar_json(path: Path, root: Path) -> dict[str, object]:
+    if not _exists_strict(path) or not _safe_capped_file(path, root):
+        return {}
+    with contextlib.suppress(json.JSONDecodeError, RecursionError, ValueError):
+        data = json.loads(_read_text_capped(path, root))
+        if isinstance(data, dict):
+            return data
+    return {}
+
+
 def read_desktop_plugins(root: Path, hermes_home: Path) -> tuple[list[DesktopPluginInfo], bool]:
     """Return root ``<name>/plugin.js`` entries without reading JavaScript.
 
     The app-level root and marker are defined by
     ``apps/desktop/electron/desktop-plugins-root.ts:1-38``. Desktop extensions
-    belong to the local app, not the selected agent profile. Only directory and
-    regular-file metadata is inspected; load and enablement state is not stored
-    safely on disk and cannot be inferred here.
+    belong to the local app, not the selected agent profile. ``plugin.js`` is
+    never opened; only optional ``.hermes-package.json`` and
+    ``.hermes-origin.json`` metadata sidecars are parsed for version/origin/pairing.
     """
     if root.is_symlink() or not _path_resolves_under(root, hermes_home):
         raise RuntimeError("desktop plugin root is unsafe")
@@ -58,5 +77,16 @@ def read_desktop_plugins(root: Path, hermes_home: Path) -> tuple[list[DesktopPlu
             continue
         if not _confined_regular_file(child / "plugin.js", root):
             continue
-        plugins.append(DesktopPluginInfo(name=_printable_capped(child.name, 120)))
+        pkg = _read_sidecar_json(child / ".hermes-package.json", root)
+        origin = _read_sidecar_json(child / ".hermes-origin.json", root)
+        plugins.append(
+            DesktopPluginInfo(
+                name=_printable_capped(child.name, 120),
+                package_version=_excerpt(pkg.get("version") or "", 64),
+                origin_source=_printable_capped(origin.get("source"), 64),
+                paired_agent_plugin=_printable_capped(
+                    pkg.get("agent_plugin") or pkg.get("plugin_name"), 120
+                ),
+            )
+        )
     return plugins, truncated

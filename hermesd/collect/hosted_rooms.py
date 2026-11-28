@@ -113,6 +113,14 @@ class _HostedRoomsRaw:
     revoked_peer_reservation_count: int = 0
     non_revoked_peer_total: int = 0
     non_revoked_peer_expiries: tuple[float, ...] = ()
+    driver_task_status_counts: Mapping[str, int] = field(default_factory=dict)
+    driver_lease_expiries: tuple[float, ...] = ()
+    owed_revoke_count: int = 0
+    owed_revoke_held_count: int = 0
+    attachment_count: int = 0
+    attachment_blob_bytes: int = 0
+    replica_count: int = 0
+    replica_lag_events: int = 0
 
 
 def _has_hosted_room_data(conn: sqlite3.Connection) -> bool:
@@ -234,6 +242,7 @@ def _read_hosted_rooms_raw(conn: sqlite3.Connection) -> _HostedRoomsRaw | None:
         revoked_peer_reservation_count=revoked_peers,
         non_revoked_peer_total=non_revoked_total,
         non_revoked_peer_expiries=tuple(peer_expiries),
+        **_deep_hosted_room_raw_fields(conn),
     )
 
 
@@ -243,6 +252,7 @@ def _hosted_rooms_from_raw(
     """Materialize a ``HostedRoomState`` from cached ``state.db`` rows at ``now``."""
     live_peers = sum(1 for exp in raw.non_revoked_peer_expiries if exp > now)
     expired_peers = max(0, raw.non_revoked_peer_total - live_peers)
+    active_leases = sum(1 for exp in raw.driver_lease_expiries if exp > now)
     return HostedRoomState(
         db_present=True,
         db_size_bytes=db_size_bytes,
@@ -263,6 +273,14 @@ def _hosted_rooms_from_raw(
         live_peer_reservation_count=live_peers,
         expired_peer_reservation_count=expired_peers,
         revoked_peer_reservation_count=raw.revoked_peer_reservation_count,
+        driver_task_status_counts=dict(raw.driver_task_status_counts),
+        driver_active_lease_count=active_leases,
+        owed_revoke_count=raw.owed_revoke_count,
+        owed_revoke_held_count=raw.owed_revoke_held_count,
+        attachment_count=raw.attachment_count,
+        attachment_blob_bytes=raw.attachment_blob_bytes,
+        replica_count=raw.replica_count,
+        replica_lag_events=raw.replica_lag_events,
     )
 
 
@@ -284,7 +302,85 @@ def _read_hosted_rooms(
         **_event_fields(conn, now=now, excluded_ids=excluded_ids),
         **_side_table_fields(conn, now=now),
         **_peer_reservation_fields(conn, now=now),
+        **_deep_hosted_room_fields(conn, now=now),
     )
+
+
+_DRIVER_TASK_STATUSES = (
+    "queued",
+    "running",
+    "settled",
+    "failed",
+    "cancelled",
+    "indeterminate",
+    "deferred",
+    "stopping",
+)
+
+
+def _deep_hosted_room_raw_fields(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Content-free aggregates over v0.23 deep Hosted Rooms tables.
+
+    Strictly never selects ``payload_json``, ``result_json``, ``grant``,
+    ``target_url``, ``name``, or ``catalog_name``.
+    """
+    driver_tasks: dict[str, int] = {}
+    if _table_exists(conn, "hosted_room_driver_tasks"):
+        ph = ", ".join("?" * len(_DRIVER_TASK_STATUSES))
+        driver_tasks = _count_by(
+            conn,
+            f"SELECT status, COUNT(*) FROM hosted_room_driver_tasks WHERE status IN ({ph}) GROUP BY status",
+            _DRIVER_TASK_STATUSES,
+        )
+    lease_expiries: list[float] = []
+    if _table_exists(conn, "hosted_room_driver_leases"):
+        for row in _query_rows(
+            conn,
+            "SELECT expires_at FROM hosted_room_driver_leases "
+            "WHERE released_at IS NULL AND typeof(expires_at) IN ('integer', 'real') LIMIT 1000",
+        ):
+            exp = _optional_epoch(row.get("expires_at"))
+            if exp is not None:
+                lease_expiries.append(exp)
+    owed_revoke_count = _table_count_or_zero(conn, "hosted_room_owed_revokes")
+    owed_revoke_held_count = 0
+    if owed_revoke_count > 0 and "held" in _table_columns(conn, "hosted_room_owed_revokes"):
+        owed_revoke_held_count = _count_rows(
+            conn, "SELECT COUNT(*) FROM hosted_room_owed_revokes WHERE COALESCE(held, 0) != 0"
+        )
+    attachment_count = _table_count_or_zero(conn, "hosted_room_attachments")
+    attachment_blob_bytes = 0
+    if _table_exists(conn, "hosted_room_attachment_blobs"):
+        attachment_blob_bytes = _count_rows(
+            conn, "SELECT COALESCE(SUM(size), 0) FROM hosted_room_attachment_blobs"
+        )
+    replica_count = _table_count_or_zero(conn, "hosted_room_replicas")
+    replica_lag_events = 0
+    if replica_count > 0:
+        cols = _table_columns(conn, "hosted_room_replicas")
+        if {"last_seq", "latest_seq"}.issubset(cols):
+            replica_lag_events = _count_rows(
+                conn,
+                "SELECT COALESCE(SUM(CASE WHEN latest_seq > last_seq "
+                "THEN latest_seq - last_seq ELSE 0 END), 0) FROM hosted_room_replicas",
+            )
+    return {
+        "driver_task_status_counts": driver_tasks,
+        "driver_lease_expiries": tuple(lease_expiries),
+        "owed_revoke_count": owed_revoke_count,
+        "owed_revoke_held_count": owed_revoke_held_count,
+        "attachment_count": attachment_count,
+        "attachment_blob_bytes": attachment_blob_bytes,
+        "replica_count": replica_count,
+        "replica_lag_events": replica_lag_events,
+    }
+
+
+def _deep_hosted_room_fields(conn: sqlite3.Connection, *, now: float) -> dict[str, Any]:
+    raw = _deep_hosted_room_raw_fields(conn)
+    expiries = raw.pop("driver_lease_expiries")
+    raw["driver_active_lease_count"] = sum(1 for exp in expiries if exp > now)
+    return raw
 
 
 def _handoff_exclusion(conn: sqlite3.Connection) -> tuple[str, frozenset[str]]:
@@ -458,6 +554,9 @@ def _merge_hosted_rooms(
     merged_kinds: dict[str, int] = dict(primary.event_kind_counts)
     for kind, count in standalone.event_kind_counts.items():
         merged_kinds[kind] = merged_kinds.get(kind, 0) + count
+    merged_driver: dict[str, int] = dict(primary.driver_task_status_counts)
+    for status, count in standalone.driver_task_status_counts.items():
+        merged_driver[status] = merged_driver.get(status, 0) + count
     total_active = primary.active_room_count + standalone.active_room_count
     total_disbanded = primary.disbanded_room_count + standalone.disbanded_room_count
     return HostedRoomState(
@@ -496,6 +595,16 @@ def _merge_hosted_rooms(
         revoked_peer_reservation_count=(
             primary.revoked_peer_reservation_count + standalone.revoked_peer_reservation_count
         ),
+        driver_task_status_counts=merged_driver,
+        driver_active_lease_count=(
+            primary.driver_active_lease_count + standalone.driver_active_lease_count
+        ),
+        owed_revoke_count=primary.owed_revoke_count + standalone.owed_revoke_count,
+        owed_revoke_held_count=primary.owed_revoke_held_count + standalone.owed_revoke_held_count,
+        attachment_count=primary.attachment_count + standalone.attachment_count,
+        attachment_blob_bytes=primary.attachment_blob_bytes + standalone.attachment_blob_bytes,
+        replica_count=primary.replica_count + standalone.replica_count,
+        replica_lag_events=primary.replica_lag_events + standalone.replica_lag_events,
     )
 
 

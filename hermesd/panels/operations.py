@@ -365,6 +365,56 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
     if ops.api_runs.db_present:
         sections.extend(_api_run_sections(ops.api_runs, theme))
 
+    if (
+        ops.process_marker_running
+        or ops.process_marker_killed
+        or ops.process_marker_crash
+        or ops.process_marker_watchdog
+    ):
+        sections.append(_heading("Process Exit Markers", theme))
+        mtable = Table(box=None, show_header=False, padding=(0, 2))
+        mtable.add_column("Key", style=theme.ui_label)
+        mtable.add_column("Value", style=theme.banner_text)
+        mtable.add_row(
+            "Markers",
+            f"{ops.process_marker_running} running · {ops.process_marker_killed} killed · "
+            f"{ops.process_marker_crash} crash · {ops.process_marker_watchdog} watchdog",
+        )
+        sections.append(mtable)
+
+    fleet = ops.fleet_relay
+    if fleet.connections_present or fleet.relay_present or fleet.live_delivery_present:
+        sections.append(_heading("Fleet & Bot Relay", theme))
+        ftable = Table(box=None, show_header=False, padding=(0, 2))
+        ftable.add_column("Key", style=theme.ui_label)
+        ftable.add_column("Value", style=theme.banner_text)
+        if fleet.connections_present:
+            ftable.add_row(
+                "Connections",
+                f"{fleet.connection_count} saved ({fleet.remote_connection_count} remote · "
+                f"{fleet.quarantined_connection_count} quarantined · "
+                f"{fleet.corrupt_connections_backup_count} corrupt backups)",
+            )
+            for conn in fleet.connections[:8]:
+                ftable.add_row(
+                    f"  {escape(conn.label or conn.id)}",
+                    escape(f"{conn.kind} {conn.auth_mode} {conn.url}".strip()),
+                )
+        if fleet.relay_present:
+            ftable.add_row(
+                "Bot Relay",
+                f"roster {fleet.roster_online}/{fleet.roster_total} online · "
+                f"outbox {fleet.outbox_count} · claimed {fleet.claimed_count} · "
+                f"replies {fleet.replies_count}",
+            )
+        if fleet.live_delivery_present:
+            ftable.add_row(
+                "Bot Live Delivery",
+                f"{fleet.live_delivery_pending_count} pending · "
+                f"{fleet.live_delivery_failed_count} failed",
+            )
+        sections.append(ftable)
+
     if no_artifacts:
         sections.append(Text("\n  No operations artifacts found\n", style=theme.banner_dim))
 
@@ -415,6 +465,13 @@ def _has_no_artifacts(ops: OperationsState, state: DashboardState | None = None)
         and not ops.db_recovery.artifacts_present
         and not ops.hosted_rooms.db_present
         and not ops.api_runs.db_present
+        and not ops.process_marker_running
+        and not ops.process_marker_killed
+        and not ops.process_marker_crash
+        and not ops.process_marker_watchdog
+        and not ops.fleet_relay.connections_present
+        and not ops.fleet_relay.relay_present
+        and not ops.fleet_relay.live_delivery_present
         and (state is None or (not state.logs.health and not _disk_has_readout(state.disk)))
     )
 
@@ -1049,6 +1106,7 @@ def _disk_has_readout(disk: DiskUsageState) -> bool:
         or disk.scratch_bytes
         or disk.pruned_cache_files
         or disk.spillover_cache_files
+        or disk.plugin_data_bytes
         or disk.cache_hogs
         or disk.state_db_wal_bytes
         or disk.databases
@@ -1096,6 +1154,11 @@ def _disk_table(ops: OperationsState, disk: DiskUsageState, theme: Theme) -> Tab
             "Spillover Cache",
             f"{_approx_size(disk.spillover_cache_bytes, disk.spillover_cache_truncated)} "
             f"({disk.spillover_cache_files} file(s))",
+        )
+    if disk.plugin_data_bytes:
+        table.add_row(
+            "Plugin Data",
+            _approx_size(disk.plugin_data_bytes, disk.plugin_data_truncated),
         )
     for hog in disk.cache_hogs:
         table.add_row(

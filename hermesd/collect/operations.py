@@ -1614,6 +1614,7 @@ def _read_disk_usage(
         return size, truncated
 
     sessions_bytes, sessions_truncated = walk(profile_home / "sessions")
+    plugin_data_bytes, plugin_data_truncated = walk(profile_home / "plugin-data")
     checkpoints_dir = profile_home / "checkpoints"
     checkpoints_bytes, checkpoints_truncated = walk(checkpoints_dir)
     checkpoint_gc_pending = False
@@ -1695,6 +1696,8 @@ def _read_disk_usage(
         spillover_cache_bytes=spill_bytes,
         spillover_cache_files=spill_files,
         spillover_cache_truncated=spill_truncated,
+        plugin_data_bytes=plugin_data_bytes,
+        plugin_data_truncated=plugin_data_truncated,
         cache_hogs=hogs,
         state_db_wal_bytes=wal_bytes,
         state_db_wal_verdict=_wal_verdict(wal_bytes),

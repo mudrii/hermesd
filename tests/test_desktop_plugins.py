@@ -228,7 +228,14 @@ def test_json_snapshot_accepts_the_separate_desktop_inventory(hermes_home: Path)
     finally:
         app.close()
 
-    assert payload["state"]["skills_memory"]["desktop_plugins"] == [{"name": "weather"}]
+    assert payload["state"]["skills_memory"]["desktop_plugins"] == [
+        {
+            "name": "weather",
+            "package_version": "",
+            "origin_source": "",
+            "paired_agent_plugin": "",
+        }
+    ]
     assert payload["state"]["skills_memory"]["desktop_plugin_scan_truncated"] is False
 
 

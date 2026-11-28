@@ -139,9 +139,16 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
         sections.append(section_heading("Hooks", theme))
         sections.append(_hooks_table(sm, theme))
 
-    if sm.plugins or sm.plugin_scan_truncated:
+    if (
+        sm.plugins
+        or sm.plugin_scan_truncated
+        or sm.default_plugins_owed
+        or sm.plugin_update_available_names
+    ):
         sections.append(section_heading("Plugins", theme))
-        sections.append(_plugins_table(sm, theme))
+        if sm.plugins or sm.plugin_scan_truncated:
+            sections.append(_plugins_table(sm, theme))
+        sections.append(_plugins_lifecycle_line(sm, theme))
         sections.append(_plugins_note(sm, theme))
 
     if sm.desktop_plugins or sm.desktop_plugin_scan_truncated:
@@ -455,14 +462,43 @@ def _catalog_state_label(plugin: PluginInfo) -> str:
     return "—"
 
 
+def _plugins_lifecycle_line(sm: SkillsMemory, theme: Theme) -> Text:
+    """Compact summary of plugin auto-update settings, pending updates, and default-plugins preflight."""
+    parts: list[str] = []
+    if sm.plugin_auto_apply:
+        parts.append("auto-apply: on")
+    if sm.plugin_isolation:
+        parts.append(f"isolation: {sanitize_terminal_text(sm.plugin_isolation)}")
+    if sm.plugin_update_available_names:
+        names = ", ".join(sanitize_terminal_text(n) for n in sm.plugin_update_available_names[:6])
+        parts.append(f"updates available: {names}")
+    if sm.plugin_update_lock_count:
+        parts.append(f"{sm.plugin_update_lock_count} update lock(s)")
+    if sm.default_plugins_owed:
+        owed = ", ".join(sanitize_terminal_text(n) for n in sm.default_plugins_owed[:6])
+        parts.append(f"default plugins owed: {owed}")
+    elif sm.default_plugins_settled:
+        parts.append("default plugins: settled")
+    if not parts:
+        return Text("")
+    return Text("  " + " · ".join(parts) + "\n", style=theme.banner_dim)
+
+
 def _desktop_plugins_table(sm: SkillsMemory, theme: Theme) -> Table:
     plugins_table = Table(box=None, show_header=True, padding=(0, 1))
     plugins_table.add_column("Folder", style=theme.ui_accent, min_width=16)
     plugins_table.add_column("Entry", style=theme.banner_text)
     for plugin in sm.desktop_plugins:
+        bits = ["plugin.js present"]
+        if plugin.package_version:
+            bits.append(f"v{plugin.package_version}")
+        if plugin.origin_source:
+            bits.append(plugin.origin_source)
+        if plugin.paired_agent_plugin:
+            bits.append(f"paired:{plugin.paired_agent_plugin}")
         plugins_table.add_row(
             escape(plugin.name),
-            "plugin.js present",
+            escape(" · ".join(bits)),
         )
     return plugins_table
 

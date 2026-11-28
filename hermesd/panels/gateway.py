@@ -341,6 +341,53 @@ def _status_header(state: DashboardState, theme: Theme) -> Text:
         )
     if gw.active_agents:
         header.append(f"\n  {gw.active_agents} active agents", style=theme.ui_accent)
+    if gw.active_work_count:
+        kinds = ", ".join(f"{k}:{v}" for k, v in sorted(gw.active_work_kinds.items()))
+        header.append(f"  active work: {gw.active_work_count}", style=theme.ui_warn)
+        if kinds:
+            header.append(f" ({sanitize_terminal_text(kinds)})", style=theme.banner_dim)
+    if gw.api_requests_total or gw.api_errors_total or gw.api_p95_ms is not None:
+        p95 = f"  p95 {gw.api_p95_ms:.1f}ms" if gw.api_p95_ms is not None else ""
+        header.append(
+            f"\n  API Server: {gw.api_requests_total} req · {gw.api_errors_total} err{p95}",
+            style=theme.banner_text,
+        )
+    if gw.previous_exit_class:
+        header.append(
+            f"\n  Previous Exit Class: {sanitize_terminal_text(gw.previous_exit_class)}",
+            style=theme.ui_warn,
+        )
+    if gw.parked_profiles:
+        parked_str = ", ".join(
+            f"{sanitize_terminal_text(k)} ({sanitize_terminal_text(v)})"
+            if v
+            else sanitize_terminal_text(k)
+            for k, v in sorted(gw.parked_profiles.items())[:8]
+        )
+        header.append(f"\n  Parked Profiles: {parked_str}", style=theme.ui_warn)
+    if gw.update_in_progress:
+        live_tag = "live" if gw.update_in_progress_live else "stale"
+        header.append(
+            f"\n  Update in progress: pid {gw.update_in_progress_pid} ({live_tag})",
+            style=theme.ui_warn,
+        )
+    if gw.paused_gateways_record_count:
+        header.append(
+            f"\n  Paused gateways records: {gw.paused_gateways_record_count} "
+            f"({gw.paused_gateways_orphaned_count} orphaned)",
+            style=theme.ui_warn if gw.paused_gateways_orphaned_count else theme.banner_dim,
+        )
+    if gw.bootstrap_pending_count or gw.bootstrap_failed_count:
+        header.append(
+            f"\n  Install bootstrap: {gw.bootstrap_pending_count} pending · "
+            f"{gw.bootstrap_failed_count} failed",
+            style=theme.ui_warn if gw.bootstrap_failed_count else theme.banner_dim,
+        )
+    if gw.exit_diag_state_db_integrity:
+        header.append(
+            f"\n  State DB integrity (post-unclean): {sanitize_terminal_text(gw.exit_diag_state_db_integrity)}",
+            style=theme.ui_ok if gw.exit_diag_state_db_integrity == "ok" else theme.ui_error,
+        )
     if gw.busy:
         header.append("  busy", style=theme.ui_warn)
     if gw.drainable:

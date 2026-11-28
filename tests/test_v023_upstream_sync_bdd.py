@@ -1674,3 +1674,519 @@ def test_bdd_p1_2_prompt_cache_lifecycle_routes_warming_and_pruned_spillover(
     )
     assert "Pruned" in ops_detail
     assert "Spillover" in ops_detail
+
+
+# ---------------------------------------------------------------------------
+# Phase 1B (P1-3 + P1-4 + P1-5) BDD Tests
+# ---------------------------------------------------------------------------
+
+
+def test_bdd_p1_3_gateway_oom_class_metrics_inflight_updates_and_backend_migration(
+    hermes_home: Path,
+) -> None:
+    """Given gateway lifecycle/state/update-in-progress/paused-gateways/bootstrap/process_markers
+    and profile backend_migration.json + logs/backend-migration.log (plus secret env.bak files
+    that MUST NEVER be read),
+    When Collector collects state,
+    Then previous_exit_class, parked_profiles, active_work, api_server metrics, update lock,
+    paused-gateways orphans, process_markers crash/killed counts, and redacted backend_migration
+    state are all surfaced without leaking secrets.
+    """
+    from hermesd.panels import gateway, operations
+
+    now = 1_800_000_000.0
+    (hermes_home / "state").mkdir(parents=True, exist_ok=True)
+    (hermes_home / "state" / "gateway.lifecycle.json").write_text(
+        json.dumps(
+            {
+                "phase": "running",
+                "pid": 5100,
+                "prior_unclean_exit": True,
+                "prior_oom_kill_seen": True,
+                "prior_oom_kill_scope": "cgroup",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (hermes_home / "gateway_state.json").write_text(
+        json.dumps(
+            {
+                "gateway_state": "draining",
+                "pid": 5100,
+                "active_agents": 2,
+                "parked_profiles": {
+                    "staging": "failed connecting https://u:PARK_SECRET@db.example/prod"
+                },
+                "active_work": [
+                    {"kind": "turn", "session_id": "s1", "prompt": "WORK_SECRET_PROMPT"},
+                    {"kind": "cron", "job_id": "j1"},
+                ],
+                "platforms": {
+                    "api_server": {
+                        "state": "connected",
+                        "metrics": {"requests": 420, "errors": 7, "p95_ms": 182.5},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    # In-flight update marker v2 (live pid 5200)
+    (hermes_home / ".hermes-update-in-progress").write_text(
+        f"5200\n{int(now - 90)}\nct:1799999900.123\n", encoding="utf-8"
+    )
+    # Crashed updater paused-gateways record (dead pid 9999)
+    (hermes_home / ".hermes-update-paused-gateways.abcdef123456.json").write_text(
+        json.dumps({"owner": {"pid": 9999, "ct": "ct:1799990000.000"}, "gateways": ["default"]}),
+        encoding="utf-8",
+    )
+    # Install bootstrap state
+    boot_dir = hermes_home / "installs" / "a1b2c3d4e5f60001" / "bootstrap"
+    boot_dir.mkdir(parents=True)
+    (boot_dir / "default.json").write_text(json.dumps({"status": "pending"}), encoding="utf-8")
+    (boot_dir / "work.json").write_text(json.dumps({"status": "failed"}), encoding="utf-8")
+
+    # Process exit markers (crash + killed running marker with dead PID)
+    markers_dir = hermes_home / "telemetry" / "shared_metrics" / "process_markers"
+    markers_dir.mkdir(parents=True)
+    (markers_dir / "gateway-5100.json").write_text(
+        json.dumps({"state": "running", "pid": 5100}), encoding="utf-8"
+    )
+    (markers_dir / "gateway-8888.json").write_text(
+        json.dumps({"state": "running", "pid": 8888}), encoding="utf-8"
+    )
+    (markers_dir / "cli-7777.json").write_text(
+        json.dumps({"state": "crash", "pid": 7777, "crash_class": "memory_error"}),
+        encoding="utf-8",
+    )
+    (markers_dir / "gateway-6666.json").write_text(
+        json.dumps({"state": "watchdog", "pid": 6666}), encoding="utf-8"
+    )
+
+    # Storage backend migration + secret files that MUST NOT be read
+    (hermes_home / "backend_migration.json").write_text(
+        json.dumps(
+            {
+                "state": "running",
+                "old_address": "sqlite:///local/state.db",
+                "new_address": "postgresql://admin:PG_MIGRATE_SECRET@db.internal:5432/hermes",
+                "message": "Copying tables Bearer MIGRATE_TOKEN_SECRET",
+            }
+        ),
+        encoding="utf-8",
+    )
+    bm_dir = hermes_home / "backend_migration"
+    bm_dir.mkdir(parents=True)
+    (bm_dir / "env.bak").write_text("API_KEY=ENV_BAK_SECRET\n", encoding="utf-8")
+    (bm_dir / "launcher-env.json").write_text('{"SECRET":"LAUNCHER_ENV_SECRET"}', encoding="utf-8")
+    (hermes_home / "logs").mkdir(parents=True, exist_ok=True)
+    (hermes_home / "logs" / "backend-migration.log").write_text(
+        "2026-11-28 12:00:00 INFO migration started\n", encoding="utf-8"
+    )
+    (hermes_home / "logs" / "gateway-exit-diag.log").write_text(
+        json.dumps(
+            {
+                "ts": "2026-11-28T11:55:00+00:00",
+                "tag": "gateway.state_db_integrity",
+                "state_db_integrity": "ok",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    c = Collector(hermes_home, clock=lambda: now, pid_exists=lambda p: p in {5100, 5200})
+    try:
+        state = c.collect()
+    finally:
+        c.close()
+
+    dumped = json.dumps(state.model_dump(mode="json"))
+    for canary in (
+        "PARK_SECRET",
+        "WORK_SECRET_PROMPT",
+        "PG_MIGRATE_SECRET",
+        "MIGRATE_TOKEN_SECRET",
+        "ENV_BAK_SECRET",
+        "LAUNCHER_ENV_SECRET",
+    ):
+        assert canary not in dumped
+
+    gw = state.gateway
+    assert gw.previous_exit_class == "oom_kill_cgroup"
+    assert "staging" in gw.parked_profiles
+    assert gw.active_work_count == 2
+    assert gw.active_work_kinds == {"cron": 1, "turn": 1}
+    assert gw.api_requests_total == 420
+    assert gw.api_errors_total == 7
+    assert gw.api_p95_ms == pytest.approx(182.5)
+    assert gw.update_in_progress is True
+    assert gw.update_in_progress_pid == 5200
+    assert gw.update_in_progress_live is True
+    assert gw.paused_gateways_record_count == 1
+    assert gw.paused_gateways_orphaned_count == 1
+    assert gw.bootstrap_pending_count == 1
+    assert gw.bootstrap_failed_count == 1
+    assert gw.exit_diag_state_db_integrity == "ok"
+
+    ops = state.operations
+    assert ops.process_marker_running == 1
+    assert ops.process_marker_killed == 1
+    assert ops.process_marker_crash == 1
+    assert ops.process_marker_watchdog == 1
+
+    assert state.migration.backend_migration_state == "running"
+    assert "db.internal" in state.migration.backend_migration_new_address
+    assert "backend.migration" in {s.name for s in state.logs.streams}
+
+    gw_detail = render_to_str(
+        gateway.render_gateway(state, Theme(), detail=True), width=160, no_color=True
+    )
+    assert "oom_kill_cgroup" in gw_detail
+    assert "420" in gw_detail
+    ops_detail = render_to_str(
+        operations.render_operations(state, Theme(), detail=True), width=160, no_color=True
+    )
+    assert "crash" in ops_detail.lower() or "marker" in ops_detail.lower()
+
+
+def test_bdd_p1_4_fleet_connections_bot_relay_live_delivery_deep_rooms_and_response_keys(
+    hermes_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Given gateway-connections.json (with tokens/headers/quarantined entry), bot_relay/,
+    runtime/bot_live_delivery/, deep Hosted Rooms tables, and response_store.db response_keys,
+    When Collector collects state,
+    Then public fleet metadata, relay counts/ages, live delivery statuses, deep room metrics,
+    and unsettled response_keys count are reported with ZERO secret/body leakage.
+    """
+    from hermesd.panels import operations
+
+    now = 1_800_000_000.0
+    (hermes_home / "gateway-connections.json").write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "launchMode": "remote",
+                "connections": [
+                    {
+                        "id": "conn-1",
+                        "label": "Prod Box",
+                        "kind": "remote",
+                        "authMode": "token",
+                        "url": "https://u:CONN_URL_SECRET@prod.example:8644",
+                        "token": {"encoding": "plain", "value": "CONN_TOKEN_SECRET"},
+                        "headers": {
+                            "X-Custom": {"encoding": "plain", "value": "HEADER_VALUE_SECRET"}
+                        },
+                    }
+                ],
+                "quarantined": [
+                    {"reason": "invalid_url", "entry": {"label": "Bad", "token": "QUAR_SECRET"}}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (hermes_home / "gateway-connections.json.corrupt-1700000000000").write_text(
+        "{bad", encoding="utf-8"
+    )
+    (hermes_home / "gateway-connection-tokens.json").write_text(
+        '{"tokens": {"conn-1": {"access_token": "OAUTH_TOKEN_SECRET"}}}', encoding="utf-8"
+    )
+
+    relay = hermes_home / "bot_relay"
+    for sub in ("outbox", "claimed", "replies"):
+        (relay / sub).mkdir(parents=True)
+    (relay / "roster.json").write_text(
+        json.dumps(
+            {
+                "updated_at": int(now - 60),
+                "agents": [
+                    {"profile": "a", "handle": "a", "connection_id": "c1", "online": True},
+                    {"profile": "b", "handle": "b", "connection_id": "c1", "online": False},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (relay / "outbox" / "env1.json").write_text(
+        '{"message": "RELAY_BODY_SECRET"}', encoding="utf-8"
+    )
+    (relay / "claimed" / "env2.json").write_text('{"message": "CLAIMED_SECRET"}', encoding="utf-8")
+    (relay / "replies" / "env3.json").write_text('{"reply": "REPLY_SECRET"}', encoding="utf-8")
+
+    live_dir = hermes_home / "runtime" / "bot_live_delivery"
+    live_dir.mkdir(parents=True)
+    (live_dir / "d1.json").write_text(
+        json.dumps({"status": "pending", "created_at": now - 120, "message": "LIVE_MSG_SECRET"}),
+        encoding="utf-8",
+    )
+    (live_dir / "d2.json").write_text(
+        json.dumps({"status": "failed", "created_at": now - 300, "reply": "LIVE_REPLY_SECRET"}),
+        encoding="utf-8",
+    )
+
+    # Deep Hosted Rooms tables in shared-state.db
+    sconn = sqlite3.connect(str(hermes_home / "shared-state.db"))
+    sconn.executescript(
+        """
+        CREATE TABLE hosted_rooms (
+            room_id TEXT PRIMARY KEY, name TEXT, members_json TEXT,
+            authority_epoch INTEGER, next_seq INTEGER, event_bytes INTEGER,
+            revision INTEGER, created_at REAL, updated_at REAL, disbanded_at REAL
+        );
+        CREATE TABLE hosted_room_driver_tasks (
+            room_id TEXT, task_id TEXT, payload_json TEXT, status TEXT, result_json TEXT,
+            PRIMARY KEY (room_id, task_id)
+        );
+        CREATE TABLE hosted_room_driver_leases (
+            room_id TEXT PRIMARY KEY, expires_at REAL, released_at REAL
+        );
+        CREATE TABLE hosted_room_owed_revokes (
+            room_id TEXT, member_id TEXT, target_url TEXT, grant TEXT, held INTEGER DEFAULT 0
+        );
+        CREATE TABLE hosted_room_attachment_blobs (
+            blob_id TEXT PRIMARY KEY, size INTEGER
+        );
+        CREATE TABLE hosted_room_attachments (
+            attachment_id TEXT PRIMARY KEY, name TEXT, catalog_name TEXT, size INTEGER, blob_id TEXT
+        );
+        CREATE TABLE hosted_room_replicas (
+            room_id TEXT PRIMARY KEY, last_seq INTEGER, latest_seq INTEGER
+        );
+        """
+    )
+    sconn.execute(
+        "INSERT INTO hosted_rooms VALUES ('r1', 'Team', '[\"a\"]', 1, 5, 100, 1, ?, ?, NULL)",
+        (now - 600, now - 60),
+    )
+    sconn.execute(
+        "INSERT INTO hosted_room_driver_tasks VALUES "
+        "('r1', 't1', '{\"p\":\"DRIVER_PAYLOAD_SECRET\"}', 'running', '{\"r\":\"DRIVER_RES_SECRET\"}'),"
+        "('r1', 't2', '{}', 'indeterminate', '{}')"
+    )
+    sconn.execute("INSERT INTO hosted_room_driver_leases VALUES ('r1', ?, NULL)", (now + 300,))
+    sconn.execute(
+        "INSERT INTO hosted_room_owed_revokes VALUES ('r1', 'm1', 'https://x:REVOKE_URL_SECRET@h', 'GRANT_SECRET', 1)"
+    )
+    sconn.execute("INSERT INTO hosted_room_attachment_blobs VALUES ('b1', 4096)")
+    sconn.execute(
+        "INSERT INTO hosted_room_attachments VALUES ('att1', 'ATT_NAME_SECRET', 'ATT_CAT_SECRET', 4096, 'b1')"
+    )
+    sconn.execute("INSERT INTO hosted_room_replicas VALUES ('r1', 10, 14)")
+    sconn.commit()
+    sconn.close()
+
+    # response_store.db unsettled response_keys
+    rconn = sqlite3.connect(str(hermes_home / "response_store.db"))
+    rconn.executescript(
+        """
+        CREATE TABLE conversations (id TEXT PRIMARY KEY, name TEXT);
+        CREATE TABLE responses (id TEXT PRIMARY KEY, data TEXT);
+        CREATE TABLE response_keys (request_key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, created_at INTEGER NOT NULL);
+        """
+    )
+    rconn.execute("INSERT INTO responses VALUES ('resp_1', 'RESP_BODY_SECRET')")
+    rconn.execute(
+        "INSERT INTO response_keys VALUES ('REQ_KEY_SECRET', 'FPRINT_SECRET', ?)", (int(now),)
+    )
+    rconn.commit()
+    rconn.close()
+
+    traced_sql: list[str] = []
+    real_connect = sqlite3.connect
+
+    def tracing_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        c_obj = real_connect(*args, **kwargs)
+        c_obj.set_trace_callback(traced_sql.append)
+        return c_obj
+
+    monkeypatch.setattr(sqlite3, "connect", tracing_connect)
+
+    c = Collector(hermes_home, clock=lambda: now)
+    try:
+        state = c.collect()
+    finally:
+        c.close()
+
+    for sql in traced_sql:
+        low = sql.lower()
+        if "hosted_room_" in low and "sqlite_master" not in low:
+            select_part = low.split(" from ", 1)[0]
+            for col in ("grant", "target_url", "payload_json", "result_json", "catalog_name"):
+                assert col not in select_part, f"forbidden hosted_room col {col}: {sql}"
+        if "response_keys" in low and "sqlite_master" not in low:
+            assert "request_key" not in low and "fingerprint" not in low, sql
+
+    dumped = json.dumps(state.model_dump(mode="json"))
+    for canary in (
+        "CONN_URL_SECRET",
+        "CONN_TOKEN_SECRET",
+        "HEADER_VALUE_SECRET",
+        "QUAR_SECRET",
+        "OAUTH_TOKEN_SECRET",
+        "RELAY_BODY_SECRET",
+        "CLAIMED_SECRET",
+        "REPLY_SECRET",
+        "LIVE_MSG_SECRET",
+        "LIVE_REPLY_SECRET",
+        "DRIVER_PAYLOAD_SECRET",
+        "DRIVER_RES_SECRET",
+        "REVOKE_URL_SECRET",
+        "GRANT_SECRET",
+        "ATT_NAME_SECRET",
+        "ATT_CAT_SECRET",
+        "RESP_BODY_SECRET",
+        "REQ_KEY_SECRET",
+        "FPRINT_SECRET",
+    ):
+        assert canary not in dumped
+
+    fleet = state.operations.fleet_relay
+    assert fleet.connections_present is True
+    assert fleet.connection_count == 1
+    assert fleet.remote_connection_count == 1
+    assert fleet.quarantined_connection_count == 1
+    assert fleet.corrupt_connections_backup_count == 1
+    assert fleet.connections[0].token_set is True
+    assert fleet.connections[0].header_names == ["X-Custom"]
+    assert fleet.relay_present is True
+    assert fleet.roster_total == 2
+    assert fleet.roster_online == 1
+    assert fleet.outbox_count == 1
+    assert fleet.claimed_count == 1
+    assert fleet.replies_count == 1
+    assert fleet.live_delivery_present is True
+    assert fleet.live_delivery_pending_count == 1
+    assert fleet.live_delivery_failed_count == 1
+
+    hr = state.operations.hosted_rooms
+    assert hr.driver_task_status_counts == {"indeterminate": 1, "running": 1}
+    assert hr.driver_active_lease_count == 1
+    assert hr.owed_revoke_count == 1
+    assert hr.owed_revoke_held_count == 1
+    assert hr.attachment_count == 1
+    assert hr.attachment_blob_bytes == 4096
+    assert hr.replica_count == 1
+    assert hr.replica_lag_events == 4
+
+    assert state.operations.response_unsettled_key_count == 1
+
+    ops_detail = render_to_str(
+        operations.render_operations(state, Theme(), detail=True), width=160, no_color=True
+    )
+    assert "Prod Box" in ops_detail
+    assert "Bot Relay" in ops_detail or "relay" in ops_detail.lower()
+
+
+def test_bdd_p1_5_plugin_auto_update_default_plugins_and_desktop_plugin_halves(
+    hermes_home: Path,
+) -> None:
+    """Given plugins auto-update config, plugin-update-checks/{last-run,results.json},
+    cache/plugin-update-locks/, cache/default-plugins.{settled,lock,rerun,result-*.json},
+    logs/default-plugins.log, desktop-plugins/<name>/.hermes-{package,origin}.json,
+    desktop-installed-apps.json, and plugin-data/<name>/ files,
+    When Collector collects state,
+    Then SkillsMemory, DiskUsageState, and LogState report plugin auto-update status,
+    default-plugins preflight status, paired desktop plugin metadata, and plugin-data bytes.
+    """
+    from hermesd.panels import overview
+
+    now = 1_800_000_000.0
+    (hermes_home / "config.yaml").write_text(
+        yaml.dump(
+            {
+                "plugins": {
+                    "enabled": ["my-plug"],
+                    "auto_apply": True,
+                    "auto_update_check_hours": 12,
+                    "isolation": "venv",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (hermes_home / "plugins" / "my-plug").mkdir(parents=True)
+    (hermes_home / "plugins" / "my-plug" / "plugin.yaml").write_text(
+        "name: my-plug\nversion: 1.0.0\n", encoding="utf-8"
+    )
+
+    # plugin-update-checks + lock
+    puc = hermes_home / "plugin-update-checks"
+    puc.mkdir(parents=True)
+    (puc / "last-run").write_text(str(int(now - 600)), encoding="utf-8")
+    (puc / "results.json").write_text(
+        json.dumps([{"name": "my-plug", "update_available": True, "latest": "1.2.0"}]),
+        encoding="utf-8",
+    )
+    locks_dir = hermes_home / "cache" / "plugin-update-locks"
+    locks_dir.mkdir(parents=True)
+    (locks_dir / "my-plug.lock").write_text("1234", encoding="utf-8")
+
+    # default-plugins preflight
+    cache_dir = hermes_home / "cache"
+    (cache_dir / "default-plugins.settled").write_text("ok", encoding="utf-8")
+    (cache_dir / "default-plugins.rerun").write_text("1", encoding="utf-8")
+    (cache_dir / "default-plugins.result-r1.json").write_text(
+        json.dumps({"run_id": "r1", "installed": ["a"], "owed": ["honcho"]}),
+        encoding="utf-8",
+    )
+    (hermes_home / "logs").mkdir(parents=True, exist_ok=True)
+    (hermes_home / "logs" / "default-plugins.log").write_text(
+        "2026-11-28 12:00:00 INFO default plugins check\n", encoding="utf-8"
+    )
+
+    # desktop-plugins halves + desktop-installed-apps.json
+    dp = hermes_home / "desktop-plugins" / "my-plug"
+    dp.mkdir(parents=True)
+    (dp / "plugin.js").write_text("console.log('JS_SECRET_NEVER_READ');", encoding="utf-8")
+    (dp / ".hermes-package.json").write_text(
+        json.dumps({"version": "2.1.0", "agent_plugin": "my-plug"}), encoding="utf-8"
+    )
+    (dp / ".hermes-origin.json").write_text(
+        json.dumps({"source": "catalog", "repo": "https://user:DP_SECRET@github.com/org/repo"}),
+        encoding="utf-8",
+    )
+    (hermes_home / "desktop-installed-apps.json").write_text(
+        json.dumps({"apps": [{"id": "app1"}, {"id": "app2"}]}), encoding="utf-8"
+    )
+
+    # plugin-data disk accounting
+    pdata = hermes_home / "plugin-data" / "my-plug"
+    pdata.mkdir(parents=True)
+    (pdata / "cache.bin").write_bytes(b"x" * 2048)
+
+    c = Collector(hermes_home, clock=lambda: now)
+    try:
+        state = c.collect()
+    finally:
+        c.close()
+
+    dumped = json.dumps(state.model_dump(mode="json"))
+    assert "JS_SECRET_NEVER_READ" not in dumped
+    assert "DP_SECRET" not in dumped
+
+    sm = state.skills_memory
+    assert sm.plugin_auto_apply is True
+    assert sm.plugin_auto_update_check_hours == 12.0
+    assert sm.plugin_isolation == "venv"
+    assert sm.plugin_update_available_names == ["my-plug"]
+    assert sm.plugin_update_lock_count == 1
+    assert sm.default_plugins_settled is True
+    assert sm.default_plugins_rerun_requested is True
+    assert sm.default_plugins_owed == ["honcho"]
+    assert sm.desktop_installed_app_count == 2
+    assert len(sm.desktop_plugins) == 1
+    assert sm.desktop_plugins[0].package_version == "2.1.0"
+    assert sm.desktop_plugins[0].origin_source == "catalog"
+    assert sm.desktop_plugins[0].paired_agent_plugin == "my-plug"
+
+    assert state.disk.plugin_data_bytes >= 2048
+    assert "default.plugins" in {s.name for s in state.logs.streams}
+
+    ov_detail = render_to_str(
+        overview.render_overview(state, Theme(), detail=True), width=160, no_color=True
+    )
+    assert "auto-apply" in ov_detail.lower() or "my-plug" in ov_detail
+    assert "honcho" in ov_detail

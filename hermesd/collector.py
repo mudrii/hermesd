@@ -130,6 +130,15 @@ from hermesd.collect.curator import (
     _suppressed_count,
 )
 from hermesd.collect.desktop_plugins import read_desktop_plugins
+from hermesd.collect.fleet import (
+    _read_backend_migration,
+    _read_default_plugins_preflight,
+    _read_desktop_installed_app_count,
+    _read_fleet_relay,
+    _read_plugin_update_checks,
+    _read_process_markers,
+    _read_update_runtime_markers,
+)
 from hermesd.collect.gateway import (
     _LOOP_TICK_SILENCE_STRIKES,
     _claims_serving,
@@ -513,7 +522,35 @@ _PLUGIN_DIR_ENTRY_LIMIT = 200
 _PLUGIN_LIMIT = 200
 # The desktop inventory enriches SkillsMemory through an independent health
 # source so a transient root listing failure cannot blank agent integrations.
-_DESKTOP_PLUGIN_FIELDS = ("desktop_plugins", "desktop_plugin_scan_truncated")
+_DESKTOP_PLUGIN_FIELDS = (
+    "desktop_plugins",
+    "desktop_plugin_scan_truncated",
+    "desktop_installed_app_count",
+)
+_PLUGIN_UPDATE_FIELDS = (
+    "plugin_update_check_age_seconds",
+    "plugin_update_available_names",
+    "plugin_update_lock_count",
+)
+_DEFAULT_PLUGIN_FIELDS = (
+    "default_plugins_settled",
+    "default_plugins_lock_present",
+    "default_plugins_rerun_requested",
+    "default_plugins_owed",
+)
+_BACKEND_MIGRATION_FIELDS = (
+    "backend_migration_state",
+    "backend_migration_old_address",
+    "backend_migration_new_address",
+    "backend_migration_message",
+)
+_PROCESS_MARKER_FIELDS = (
+    "process_marker_running",
+    "process_marker_killed",
+    "process_marker_crash",
+    "process_marker_watchdog",
+)
+_FLEET_RELAY_FIELDS = ("fleet_relay",)
 # skills/.hub — the fields the `skills_hub` source owns on SkillsMemory.
 _SKILLS_HUB_FIELDS = ("hub_lock_present", "hub_installed_count", "hub_quarantine_count")
 # skills/.hub/quarantine/ listing bound: one entry per quarantined skill.
@@ -625,6 +662,7 @@ _LIFECYCLE_FIELDS = (
     "prior_oom_kill_scope",
     "prior_exit_reason",
     "prior_host_memory_pressure",
+    "previous_exit_class",
 )
 # gateway-starts.log: the respawn-storm ledger's fields.
 _RESTART_STORM_FIELDS = (
@@ -650,6 +688,7 @@ _EXIT_DIAG_FIELDS = (
     "exit_diag_unclean_24h",
     "exit_diag_size_bytes",
     "exit_diag_oversized",
+    "exit_diag_state_db_integrity",
     "forensic_files",
 )
 _UPDATE_RECEIPT_FIELDS = (
@@ -1404,6 +1443,15 @@ class Collector:
                 MigrationState,
             ),
             _SourceSpec(
+                "migration",
+                "backend_migration",
+                lambda: self._with_backend_migration(results["migration"]),
+                lambda: results["migration"],
+                fallback=lambda: self._last_source_fields(
+                    "backend_migration", results["migration"], _BACKEND_MIGRATION_FIELDS
+                ),
+            ),
+            _SourceSpec(
                 "tokens_today",
                 "tokens_today",
                 derived("tokens_today", self._collect_tokens_today),
@@ -1643,6 +1691,24 @@ class Collector:
                     "process_receipts", results["operations"], _PROCESS_RECEIPT_FIELDS
                 ),
             ),
+            _SourceSpec(
+                "operations",
+                "process_markers",
+                lambda: self._with_process_markers(results["operations"]),
+                lambda: results["operations"],
+                fallback=lambda: self._last_source_fields(
+                    "process_markers", results["operations"], _PROCESS_MARKER_FIELDS
+                ),
+            ),
+            _SourceSpec(
+                "operations",
+                "fleet_relay",
+                lambda: self._with_fleet_relay(results["operations"]),
+                lambda: results["operations"],
+                fallback=lambda: self._last_source_fields(
+                    "fleet_relay", results["operations"], _FLEET_RELAY_FIELDS
+                ),
+            ),
             # Eighth writer of `operations`: the live delegation manifests are a
             # ROOT-scoped cache directory (the same open divergence as the
             # delegation_live_log_count read inside `operations`), and a torn
@@ -1684,6 +1750,24 @@ class Collector:
                 lambda: results["skills_memory"],
                 fallback=lambda: self._last_source_fields(
                     "skills_hub", results["skills_memory"], _SKILLS_HUB_FIELDS
+                ),
+            ),
+            _SourceSpec(
+                "skills_memory",
+                "plugin_updates",
+                lambda: self._with_plugin_updates(results["skills_memory"]),
+                lambda: results["skills_memory"],
+                fallback=lambda: self._last_source_fields(
+                    "plugin_updates", results["skills_memory"], _PLUGIN_UPDATE_FIELDS
+                ),
+            ),
+            _SourceSpec(
+                "skills_memory",
+                "default_plugins",
+                lambda: self._with_default_plugins(results["skills_memory"]),
+                lambda: results["skills_memory"],
+                fallback=lambda: self._last_source_fields(
+                    "default_plugins", results["skills_memory"], _DEFAULT_PLUGIN_FIELDS
                 ),
             ),
             # Four stores enrich `integrations`, each failing (and falling back)
@@ -2279,6 +2363,34 @@ class Collector:
             drain_request, present=drain_present, now=now
         )
         config_generation = _config_generation(data)
+        raw_parked = _as_dict(data.get("parked_profiles"))
+        parked_profiles = {
+            _printable_capped(k, 64): _redact_secret_text(_redact_secret_url(str(v or "")[:1024]))[
+                :200
+            ]
+            for k, v in list(raw_parked.items())[:32]
+            if str(k).strip()
+        }
+        raw_active_work = _as_list(data.get("active_work"))
+        active_work_kinds: dict[str, int] = {}
+        for item in raw_active_work[:200]:
+            kind = _printable_capped(_as_dict(item).get("kind") or "work", 32) or "work"
+            active_work_kinds[kind] = active_work_kinds.get(kind, 0) + 1
+        api_metrics = _as_dict(
+            _as_dict(_as_dict(data.get("platforms")).get("api_server")).get("metrics")
+        )
+        raw_p95 = api_metrics.get("p95_ms")
+        api_p95_ms = (
+            float(raw_p95)
+            if isinstance(raw_p95, int | float) and not isinstance(raw_p95, bool)
+            else None
+        )
+        update_markers = _read_update_runtime_markers(
+            self._paths.shared_path(),
+            now=now,
+            pid_exists=self._pid_exists,
+            read_json=self._read_json_cached,
+        )
         return GatewayState(
             code_sha=str(data.get("code_sha") or ""),
             code_version=str(data.get("code_version") or ""),
@@ -2325,6 +2437,13 @@ class Collector:
             ),
             scale_to_zero_idle_timeout_minutes=_coerce_int(scale_cfg.get("idle_timeout_minutes")),
             scale_to_zero_relay_only=_scale_to_zero_relay_only(scale_cfg, platforms),
+            parked_profiles=parked_profiles,
+            active_work_count=len(raw_active_work),
+            active_work_kinds=active_work_kinds,
+            api_requests_total=max(0, _coerce_int(api_metrics.get("requests"))),
+            api_errors_total=max(0, _coerce_int(api_metrics.get("errors"))),
+            api_p95_ms=api_p95_ms,
+            **update_markers,
         )
 
     def _config_stale(
@@ -2485,6 +2604,7 @@ class Collector:
                 "exit_diag_unclean_24h": diag.unclean_24h,
                 "exit_diag_size_bytes": diag.size_bytes,
                 "exit_diag_oversized": diag.oversized,
+                "exit_diag_state_db_integrity": diag.state_db_integrity,
                 "forensic_files": _read_forensic_companions(
                     self._paths.shared_path("logs"), self._paths.root_home, now
                 ),
@@ -2520,6 +2640,7 @@ class Collector:
                 "prior_oom_kill_scope": status.prior_oom_kill_scope,
                 "prior_exit_reason": status.prior_exit_reason,
                 "prior_host_memory_pressure": status.prior_host_memory_pressure,
+                "previous_exit_class": status.previous_exit_class,
             }
         )
 
@@ -2720,6 +2841,13 @@ class Collector:
             now=self._clock(),
             cfg=self._read_yaml_reporting_stale(),
             gateway=gateway,
+        )
+
+    def _with_backend_migration(self, current: MigrationState) -> MigrationState:
+        """Read PROFILE ``backend_migration.json`` (never reads secret ``backend_migration/`` files)."""
+        path = self._paths.profile_path("backend_migration.json")
+        return current.model_copy(
+            update=_read_backend_migration(path, self._paths.profile_home, self._read_json_cached)
         )
 
     def _find_gateway_launchd_pid(self) -> int | None:
@@ -4378,6 +4506,7 @@ class Collector:
                     "conversation_count": _table_count_or_zero(conn, "conversations"),
                     "response_count": response_count,
                     "response_idem_count": response_idem_count,
+                    "response_unsettled_key_count": _table_count_or_zero(conn, "response_keys"),
                     "response_store_size_bytes": _file_size(db_path),
                 }
             )
@@ -4840,6 +4969,34 @@ class Collector:
             }
         )
 
+    def _with_process_markers(self, operations: OperationsState) -> OperationsState:
+        """Read PROFILE ``telemetry/shared_metrics/process_markers/`` exit markers."""
+        markers_dir = self._paths.profile_path("telemetry", "shared_metrics", "process_markers")
+        return operations.model_copy(
+            update=_read_process_markers(
+                markers_dir,
+                self._paths.profile_home,
+                pid_exists=self._pid_exists,
+                read_json=self._read_json_cached,
+            )
+        )
+
+    def _with_fleet_relay(self, operations: OperationsState) -> OperationsState:
+        """Read ROOT ``gateway-connections.json`` + ``bot_relay/`` and PROFILE
+        ``runtime/bot_live_delivery/``."""
+        root_home = self._paths.shared_path()
+        profile_home = self._paths.profile_path()
+        return operations.model_copy(
+            update={
+                "fleet_relay": _read_fleet_relay(
+                    root_home=root_home,
+                    profile_home=profile_home,
+                    now=self._clock(),
+                    read_json=self._read_json_cached,
+                )
+            }
+        )
+
     def _collect_curator(self) -> CuratorRun:
         # Read the scheduler state and curator config once for the whole pass;
         # both the no-run fallback and the populated run apply the same overlay.
@@ -5095,6 +5252,13 @@ class Collector:
         boot_safe = _safe_child_path(boot_md, self._paths.root_home)
         providers = self._collect_providers(auth_data)
         plugins, plugin_scan_truncated = self._collect_plugins(cfg)
+        plugins_cfg = _as_dict(cfg.get("plugins"))
+        raw_check_hours = plugins_cfg.get("auto_update_check_hours")
+        check_hours = (
+            float(raw_check_hours)
+            if isinstance(raw_check_hours, int | float) and not isinstance(raw_check_hours, bool)
+            else None
+        )
         return SkillsMemory(
             skill_count=len(skills),
             skill_categories=len(categories),
@@ -5104,6 +5268,9 @@ class Collector:
             hooks=self._collect_hooks(),
             plugins=plugins,
             plugin_scan_truncated=plugin_scan_truncated,
+            plugin_auto_apply=plugins_cfg.get("auto_apply") is True,
+            plugin_auto_update_check_hours=check_hours,
+            plugin_isolation=_printable_capped(plugins_cfg.get("isolation"), 32),
             mcp_servers=self._collect_mcp_servers(cfg),
             boot_md_present=boot_safe and boot_md.exists(),
             boot_md_mtime=_mtime(boot_md) if boot_safe else None,
@@ -5276,11 +5443,34 @@ class Collector:
     def _with_desktop_plugins(self, current: SkillsMemory) -> SkillsMemory:
         """Add the root app-extension inventory without coupling its health to skills."""
         plugins, truncated = self._collect_desktop_plugins()
+        app_count = _read_desktop_installed_app_count(
+            self._paths.shared_path(), self._read_json_cached
+        )
         return current.model_copy(
             update={
                 "desktop_plugins": plugins,
                 "desktop_plugin_scan_truncated": truncated,
+                "desktop_installed_app_count": app_count,
             }
+        )
+
+    def _with_plugin_updates(self, current: SkillsMemory) -> SkillsMemory:
+        """Read PROFILE ``plugin-update-checks/`` and ``cache/plugin-update-locks/``."""
+        return current.model_copy(
+            update=_read_plugin_update_checks(
+                self._paths.profile_path(),
+                now=self._clock(),
+                read_json_list=self._read_json_list_cached,
+            )
+        )
+
+    def _with_default_plugins(self, current: SkillsMemory) -> SkillsMemory:
+        """Read ROOT ``cache/default-plugins.*`` preflight status."""
+        return current.model_copy(
+            update=_read_default_plugins_preflight(
+                self._paths.shared_path(),
+                self._read_json_cached,
+            )
         )
 
     def _with_skills_hub(self, current: SkillsMemory) -> SkillsMemory:
@@ -6095,6 +6285,18 @@ class Collector:
                 self._paths.profile_path("logs", "managed-worker.log"),
                 _LOG_TAIL_LINES,
                 profile,
+            ),
+            (
+                "backend.migration",
+                self._paths.profile_path("logs", "backend-migration.log"),
+                _LOG_TAIL_LINES,
+                profile,
+            ),
+            (
+                "default.plugins",
+                self._paths.shared_path("logs", "default-plugins.log"),
+                _LOG_TAIL_LINES,
+                root,
             ),
             (
                 "mcp.stderr",

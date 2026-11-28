@@ -218,11 +218,17 @@ _KNOWN_TABLES = frozenset(
         # shared-state.db (gateway/hosted_rooms.py:87-148). The
         # hosted_room_policy_* tables beside these are deliberately absent: they
         # hold conversation transcripts, which hermesd never reads.
+        "hosted_room_attachment_blobs",
+        "hosted_room_attachments",
+        "hosted_room_driver_leases",
+        "hosted_room_driver_tasks",
         "hosted_room_events",
         "hosted_room_gateway_handoffs",
         "hosted_room_links",
+        "hosted_room_owed_revokes",
         "hosted_room_peer_reservations",
         "hosted_room_remote_runs",
+        "hosted_room_replicas",
         "hosted_room_retired_ids",
         "hosted_room_revoked_grants",
         "hosted_rooms",
@@ -230,6 +236,7 @@ _KNOWN_TABLES = frozenset(
         "package_outbox",
         "project_folders",
         "projects",
+        "response_keys",
         "responses",
         # Unified gateway authority & durable subagents (v0.23 state.db).
         "resumable_subagents",
