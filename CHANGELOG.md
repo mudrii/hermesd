@@ -7,6 +7,8 @@ and this project uses date-based versions in `YYYY.M.D` form.
 
 ## [Unreleased]
 
+## [2026.11.29] - 2026-11-29
+
 ### Security
 
 - **ReDoS & Secret Redaction:** Eliminated quadratic backtracking in `_SECRET_TEXT_VALUE_RE` and bounded untrusted redaction inputs (`AUD-001`). Closed redaction bypasses on URL fragments, nested query URLs, malformed URL paths, comma-bearing userinfo, shell `-c` / attached flags / `-u user:pass` arguments, route free-text, MCP stderr signatures, pre-truncation slices, and additional bare token prefixes (`xapp-`, `AIza`, `AKIA`/`ASIA`, `gsk_`, `hf_`, `glpat-`, Telegram bot tokens), and redacted/capped previously unredacted collector free-text/command fields (`AUD-003`, `AUD-004`, `AUD-046`).
