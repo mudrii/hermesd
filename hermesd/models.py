@@ -649,6 +649,30 @@ class SessionInfo(BaseModel):
     compression_ineffective_count: int = 0
     compression_overload_streak: int = 0
     compression_recovery_deadline: float | None = None
+    # v0.23 prompt-cache clock (sessions.prompt_cache_clock JSON, route redacted).
+    prompt_cache_tier: str = ""
+    prompt_cache_confidence: str = ""
+    prompt_cache_route_class: str = ""
+    prompt_cache_route: str = ""
+    prompt_cache_guaranteed_until: float | None = None
+    prompt_cache_estimated_until: float | None = None
+
+    def prompt_cache_warm_remaining(self, now: float) -> float | None:
+        """Seconds remaining until the guaranteed prompt-cache deadline, else None."""
+        return _remaining_seconds(self.prompt_cache_guaranteed_until, now)
+
+    def prompt_cache_status(self, now: float) -> str:
+        """Live prompt-cache temperature at ``now``: warm/maybe_warm/cold/resident/''."""
+        if (
+            self.prompt_cache_guaranteed_until is not None
+            and self.prompt_cache_guaranteed_until > now
+        ):
+            return "warm"
+        if self.prompt_cache_estimated_until is not None:
+            return "maybe_warm" if self.prompt_cache_estimated_until > now else "cold"
+        if self.prompt_cache_confidence in {"proven", "declared"}:
+            return "resident"
+        return ""
 
     @property
     def effective_source(self) -> str:
@@ -866,15 +890,49 @@ class TerminalSessionReadout(BaseModel):
     truncated: bool = False
 
 
+class AuthorityState(BaseModel):
+    """Unified gateway authority, turn admissions, managed workers & durable subagents.
+
+    Read from PROFILE ``state.db`` (``runtime_epoch``, ``session_admissions``,
+    ``worker_executions``, ``worker_receipts``, ``resumable_subagents``) plus
+    stat-only entry count of PROFILE ``worker-outboxes/``. Content columns
+    (``payload_json``, ``lineage_json``, ``adoption_digest``, ``result_json``,
+    ``record_json``) are never selected.
+    """
+
+    present: bool = False
+    runtime_epoch: int = 0
+    instance_id: str = ""
+    admissions_by_status: dict[str, int] = Field(default_factory=dict)
+    admissions_by_intent: dict[str, int] = Field(default_factory=dict)
+    admissions_queued: int = 0
+    admissions_started: int = 0
+    admissions_unknown: int = 0
+    workers_by_kind: dict[str, int] = Field(default_factory=dict)
+    workers_by_status: dict[str, int] = Field(default_factory=dict)
+    workers_active: int = 0
+    workers_unknown: int = 0
+    worker_receipt_count: int = 0
+    worker_outbox_count: int = 0
+    subagent_total: int = 0
+    subagent_by_state: dict[str, int] = Field(default_factory=dict)
+    subagent_pinned_count: int = 0
+    subagent_expired_count: int = 0
+    subagent_live_owner_count: int = 0
+    subagent_dead_owner_count: int = 0
+
+
 class SessionCoordinationState(BaseModel):
     """Gateway/lease coordination state beside the session table.
 
-    Four independently-failing sources write nested groups here:
+    Five independently-failing sources write nested groups here:
     ``session_leases`` (turn leases + compression locks), ``gateway_hygiene``
     (per-chat hygiene failure streaks), ``gateway_routes`` (decoded routing
-    entries) and ``generation_churn`` (conversation generations). All read the
-    selected profile's ``state.db``; totals are exact row counts while the row
-    lists are capped, so a panel must never present a capped list as the count.
+    entries), ``generation_churn`` (conversation generations) and ``authority``
+    (unified gateway epoch, admissions, managed workers & durable subagents).
+    All read the selected profile's ``state.db``; totals are exact row counts
+    while the row lists are capped, so a panel must never present a capped list
+    as the count.
     """
 
     leases: list[SessionLease] = Field(default_factory=list)
@@ -891,6 +949,7 @@ class SessionCoordinationState(BaseModel):
     generation_reset_total: int = 0
     # The never-prune invariant broke: the row count shrank between refreshes.
     generation_count_shrank: bool = False
+    authority: AuthorityState = Field(default_factory=AuthorityState)
 
 
 class ActiveSurface(BaseModel):
@@ -1036,6 +1095,34 @@ class ModelUsageTotals(BaseModel):
     token_count: int = 0
 
 
+class PromptCacheRouteEntry(BaseModel):
+    """One active learned route in PROFILE ``cache/prompt_cache_routes.json``."""
+
+    provider: str = ""
+    endpoint: str = ""
+    model: str = ""
+    mode: str = ""
+    rule: str = ""
+    reads: int = 0
+    attempts: int = 0
+    write_on_hit: int = 0
+    samples: int = 0
+    longest_hit_seconds: float = 0.0
+    age_seconds: float | None = None
+
+
+class PromptCacheRoutesState(BaseModel):
+    """Learned prompt-cache route facts from PROFILE ``cache/prompt_cache_routes.json``."""
+
+    present: bool = False
+    active_route_count: int = 0
+    expired_route_count: int = 0
+    malformed_route_count: int = 0
+    rule_counts: dict[str, int] = Field(default_factory=dict)
+    routes: list[PromptCacheRouteEntry] = Field(default_factory=list)
+    routes_truncated: bool = False
+
+
 class TokenAnalytics(BaseModel):
     windows: list[TokenWindowSummary] = Field(default_factory=list)
     by_model: list[TokenBreakdown] = Field(default_factory=list)
@@ -1050,6 +1137,7 @@ class TokenAnalytics(BaseModel):
     model_usage_7d: list[ModelUsage] = Field(default_factory=list)
     model_usage_24h_totals: ModelUsageTotals | None = None
     model_usage_7d_totals: ModelUsageTotals | None = None
+    prompt_cache_routes: PromptCacheRoutesState = Field(default_factory=PromptCacheRoutesState)
 
 
 class DailyUsage(BaseModel):
@@ -3063,6 +3151,13 @@ class DiskUsageState(BaseModel):
     checkpoint_legacy_bytes: int = 0
     scratch_bytes: int = 0
     scratch_truncated: bool = False
+    # Stat-only accounting of PROFILE cache/pruned/ and cache/spillover/ (never read).
+    pruned_cache_bytes: int = 0
+    pruned_cache_files: int = 0
+    pruned_cache_truncated: bool = False
+    spillover_cache_bytes: int = 0
+    spillover_cache_files: int = 0
+    spillover_cache_truncated: bool = False
     # cache/* dirs outside the pruned scratch/terminal at or above 1 GiB
     # (``hermes_cli/doctor_state.py:168-190``).
     cache_hogs: list[CacheDirUsage] = Field(default_factory=list)

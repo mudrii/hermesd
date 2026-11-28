@@ -231,8 +231,12 @@ _KNOWN_TABLES = frozenset(
         "project_folders",
         "projects",
         "responses",
+        # Unified gateway authority & durable subagents (v0.23 state.db).
+        "resumable_subagents",
         # runs_idempotency.db (api_server_run_idempotency.py:86-99).
         "run_idempotency",
+        "runtime_epoch",
+        "session_admissions",
         "session_turn_leases",
         "task_attachments",
         "task_comments",
@@ -242,6 +246,8 @@ _KNOWN_TABLES = frozenset(
         "tasks",
         "verification_events",
         "verification_state",
+        "worker_executions",
+        "worker_receipts",
     }
 )
 

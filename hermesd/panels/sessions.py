@@ -184,6 +184,14 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
         # The never-prune invariant broke. Compact has no Reset Churn head, so
         # the flag rides its own marker rather than staying detail-only.
         lines.append("  ⚠ reset churn: generations table shrank", style=f"bold {theme.ui_error}")
+    auth = coord.authority
+    if auth.present:
+        if auth.admissions_queued:
+            lines.append(f"  {auth.admissions_queued} queued", style=theme.ui_accent)
+        if auth.workers_unknown:
+            lines.append(f"  ⚠ {auth.workers_unknown} worker unknown", style=theme.ui_warn)
+        if auth.subagent_pinned_count:
+            lines.append(f"  {auth.subagent_pinned_count} pinned sub", style=theme.banner_dim)
     if state.terminal_sessions.count:
         lines.append(f"  {state.terminal_sessions.count} cli tty", style=theme.banner_dim)
     lines.append(f"   {total_msgs} msgs  {total_tc} tools\n", style=theme.banner_text)
@@ -975,6 +983,9 @@ def _coordination_sections(state: DashboardState, theme: Theme) -> list[Renderab
     if coord.generation_chat_total or coord.generation_count_shrank:
         sections.append(section_heading("Reset Churn", theme))
         sections.append(_reset_churn_section(coord, theme))
+    if coord.authority.present:
+        sections.append(section_heading("Unified Authority & Workers", theme))
+        sections.append(_authority_section(coord, theme))
     term = state.terminal_sessions
     if term.count:
         sections.append(section_heading("CLI Terminals", theme))
@@ -1165,6 +1176,47 @@ _TERMINAL_NOTE = (
     "session recently, not that the terminal is still alive, and stale files "
     "linger up to 30 days"
 )
+
+
+def _authority_section(coord: SessionCoordinationState, theme: Theme) -> RenderableType:
+    """Unified gateway epoch, turn admissions, managed workers & durable subagents."""
+    auth = coord.authority
+    table = Table(box=None, show_header=False, padding=(0, 2))
+    table.add_column("Key", style=theme.ui_label)
+    table.add_column("Value", style=theme.banner_text)
+    if auth.runtime_epoch or auth.instance_id:
+        inst = f" ({sanitize_terminal_text(auth.instance_id)})" if auth.instance_id else ""
+        table.add_row("Authority", f"epoch {auth.runtime_epoch}{inst}")
+    if auth.admissions_by_status:
+        parts = [f"{k} {v}" for k, v in sorted(auth.admissions_by_status.items())]
+        if auth.admissions_by_intent:
+            intents = ", ".join(f"{k}:{v}" for k, v in sorted(auth.admissions_by_intent.items()))
+            parts.append(f"intents [{intents}]")
+        table.add_row("Admissions", escape(" · ".join(parts)))
+    if auth.workers_by_status or auth.worker_receipt_count or auth.worker_outbox_count:
+        wparts = [f"{auth.workers_active} active"]
+        if auth.workers_unknown:
+            wparts.append(f"{auth.workers_unknown} unknown")
+        if auth.workers_by_kind:
+            kinds = ", ".join(f"{k}:{v}" for k, v in sorted(auth.workers_by_kind.items()))
+            wparts.append(f"kinds [{kinds}]")
+        if auth.worker_receipt_count:
+            wparts.append(f"{auth.worker_receipt_count} receipts")
+        if auth.worker_outbox_count:
+            wparts.append(f"{auth.worker_outbox_count} outbox files")
+        table.add_row("Workers", escape(" · ".join(wparts)))
+    if auth.subagent_total:
+        sparts = [f"{auth.subagent_total} total"]
+        if auth.subagent_pinned_count:
+            sparts.append(f"{auth.subagent_pinned_count} pinned")
+        if auth.subagent_expired_count:
+            sparts.append(f"{auth.subagent_expired_count} expired")
+        if auth.subagent_live_owner_count or auth.subagent_dead_owner_count:
+            sparts.append(
+                f"owners {auth.subagent_live_owner_count} live / {auth.subagent_dead_owner_count} dead"
+            )
+        table.add_row("Subagents", escape(" · ".join(sparts)))
+    return table
 
 
 def _terminal_section(term: TerminalSessionReadout, theme: Theme) -> RenderableType:

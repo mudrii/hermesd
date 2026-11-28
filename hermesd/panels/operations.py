@@ -285,6 +285,32 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
         sections.extend(_live_manifest_sections(ops, theme))
         sections.append(_note(_LIVE_MANIFEST_NOTE_LINES, theme))
 
+    auth = state.session_coordination.authority
+    if auth.present and (
+        auth.workers_active
+        or auth.workers_unknown
+        or auth.worker_outbox_count
+        or auth.subagent_total
+    ):
+        sections.append(_heading("Managed Workers & Outboxes", theme))
+        wtable = Table(box=None, show_header=False, padding=(0, 2))
+        wtable.add_column("Key", style=theme.ui_label)
+        wtable.add_column("Value", style=theme.banner_text)
+        wtable.add_row(
+            "Workers",
+            f"{auth.workers_active} active · {auth.workers_unknown} unknown · "
+            f"{auth.worker_receipt_count} receipts",
+        )
+        if auth.worker_outbox_count:
+            wtable.add_row("Outboxes", f"{auth.worker_outbox_count} pending file(s)")
+        if auth.subagent_total:
+            wtable.add_row(
+                "Resumable Subagents",
+                f"{auth.subagent_total} total · {auth.subagent_pinned_count} pinned · "
+                f"{auth.subagent_expired_count} expired",
+            )
+        sections.append(wtable)
+
     # Stated whenever the panel has anything else to show: an absent receipt
     # store is the normal case on a quiet machine, not a failure. On a machine
     # with no artifacts at all this section is replaced by the single
@@ -1021,6 +1047,8 @@ def _disk_has_readout(disk: DiskUsageState) -> bool:
         or disk.sessions_bytes
         or disk.checkpoints_bytes
         or disk.scratch_bytes
+        or disk.pruned_cache_files
+        or disk.spillover_cache_files
         or disk.cache_hogs
         or disk.state_db_wal_bytes
         or disk.databases
@@ -1057,6 +1085,18 @@ def _disk_table(ops: OperationsState, disk: DiskUsageState, theme: Theme) -> Tab
         "Scratch",
         f"{_approx_size(disk.scratch_bytes, disk.scratch_truncated)} (pruned after idle)",
     )
+    if disk.pruned_cache_files or disk.pruned_cache_bytes:
+        table.add_row(
+            "Pruned Cache",
+            f"{_approx_size(disk.pruned_cache_bytes, disk.pruned_cache_truncated)} "
+            f"({disk.pruned_cache_files} file(s))",
+        )
+    if disk.spillover_cache_files or disk.spillover_cache_bytes:
+        table.add_row(
+            "Spillover Cache",
+            f"{_approx_size(disk.spillover_cache_bytes, disk.spillover_cache_truncated)} "
+            f"({disk.spillover_cache_files} file(s))",
+        )
     for hog in disk.cache_hogs:
         table.add_row(
             escape(f"cache/{hog.name}"),

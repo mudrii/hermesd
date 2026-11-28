@@ -276,6 +276,7 @@ from hermesd.collect.redaction import (
     clear_redaction_memo,
 )
 from hermesd.collect.sessions import (
+    _authority_fields,
     _background_process_from_ledger,
     _context_limit_for,
     _count_cost_statuses,
@@ -283,6 +284,8 @@ from hermesd.collect.sessions import (
     _gateway_route_fields,
     _generation_fields,
     _hygiene_fields,
+    _parse_prompt_cache_clock,
+    _parse_prompt_cache_routes,
     _read_session_coordination_rows,
     _read_session_tools,
     _resolved_session_cost,
@@ -438,6 +441,7 @@ _STATE_DB_SOURCES = frozenset(
         "gateway_hygiene",
         "gateway_routes",
         "generation_churn",
+        "authority",
     }
 )
 _EMPTY_STATE_DB_READ = StateDbRead(
@@ -717,6 +721,8 @@ _GENERATION_FIELDS = (
     "generation_reset_total",
     "generation_count_shrank",
 )
+_AUTHORITY_FIELDS = ("authority",)
+_PROMPT_CACHE_ROUTES_FIELDS = ("prompt_cache_routes",)
 # terminal-sessions/ scan bounds. One file per terminal identity upstream
 # (writer hermes_cli/terminal_breadcrumbs.py:85-92); the count is an upper
 # bound on live terminals, and only the newest rows are retained for display.
@@ -1422,6 +1428,17 @@ class Collector:
                 TokenAnalytics,
             ),
             _SourceSpec(
+                "token_analytics",
+                "prompt_cache_routes",
+                lambda: self._with_prompt_cache_routes(results["token_analytics"]),
+                lambda: results["token_analytics"],
+                fallback=lambda: self._last_source_fields(
+                    "prompt_cache_routes",
+                    results["token_analytics"],
+                    _PROMPT_CACHE_ROUTES_FIELDS,
+                ),
+            ),
+            _SourceSpec(
                 "usage_analytics",
                 "usage_analytics",
                 derived(
@@ -1810,6 +1827,15 @@ class Collector:
                 lambda: results["session_coordination"],
                 fallback=lambda: self._last_source_fields(
                     "generation_churn", results["session_coordination"], _GENERATION_FIELDS
+                ),
+            ),
+            _SourceSpec(
+                "session_coordination",
+                "authority",
+                lambda: self._with_authority(results["session_coordination"]),
+                lambda: results["session_coordination"],
+                fallback=lambda: self._last_source_fields(
+                    "authority", results["session_coordination"], _AUTHORITY_FIELDS
                 ),
             ),
             _SourceSpec(
@@ -2903,6 +2929,7 @@ class Collector:
                 compression_recovery_deadline=_optional_epoch(
                     r.get("compression_recovery_deadline")
                 ),
+                **_parse_prompt_cache_clock(r.get("prompt_cache_clock")),
             )
             for r in rows
         ]
@@ -3084,6 +3111,56 @@ class Collector:
             update={
                 **_generation_fields(rows),
                 "generation_count_shrank": shrank,
+            }
+        )
+
+    def _with_authority(self, coord: SessionCoordinationState) -> SessionCoordinationState:
+        """Unified gateway authority, workers & durable subagents from PROFILE ``state.db``
+        plus stat-only entry count of PROFILE ``worker-outboxes/``."""
+        last = self._last_good_by_source.get("authority")
+        had_last_good = bool(last is not None and last.authority.present)
+        readout = self._state_db_for(
+            "authority",
+            "state.db unified authority",
+            had_last_good=had_last_good,
+        )
+        outbox_dir = self._paths.profile_path("worker-outboxes")
+        outbox_count = 0
+        if (
+            not outbox_dir.is_symlink()
+            and _path_resolves_under(outbox_dir, self._paths.profile_home)
+            and outbox_dir.is_dir()
+        ):
+            with contextlib.suppress(OSError), os.scandir(outbox_dir) as entries:
+                for entry in islice(entries, _BOUNDED_SCAN_LIMIT):
+                    if entry.name.startswith(".") or entry.is_symlink():
+                        continue
+                    outbox_count += 1
+        rows = readout.coordination if readout is not None else _SessionCoordinationRows()
+        if not rows.authority_present and outbox_count == 0:
+            return coord
+        return coord.model_copy(
+            update=_authority_fields(
+                rows,
+                now=self._clock(),
+                pid_exists=self._pid_exists,
+                worker_outbox_count=outbox_count,
+            )
+        )
+
+    def _with_prompt_cache_routes(self, analytics: TokenAnalytics) -> TokenAnalytics:
+        """Learned prompt-cache routes from PROFILE ``cache/prompt_cache_routes.json``."""
+        path = self._paths.profile_path("cache", "prompt_cache_routes.json")
+        if not _exists_strict(path):
+            return analytics
+        if not _safe_child_path(path, self._paths.profile_home):
+            raise RuntimeError(f"unsafe prompt cache routes file: {path.name}")
+        raw = self._read_json_reporting_stale(path)
+        return analytics.model_copy(
+            update={
+                "prompt_cache_routes": _parse_prompt_cache_routes(
+                    raw, now=self._clock(), present=True
+                )
             }
         )
 
@@ -6010,6 +6087,12 @@ class Collector:
             (
                 "auth.audit",
                 self._paths.profile_path("logs", "dashboard-auth.log"),
+                _LOG_TAIL_LINES,
+                profile,
+            ),
+            (
+                "managed.worker",
+                self._paths.profile_path("logs", "managed-worker.log"),
                 _LOG_TAIL_LINES,
                 profile,
             ),

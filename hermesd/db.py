@@ -393,6 +393,7 @@ class HermesDB:
             # databases written before they landed.
             "git_repo_root",
             "transport_profile",
+            "prompt_cache_clock",
         ]
         available = self._session_column_set(conn)
         return [column for column in wanted_columns if column in available]

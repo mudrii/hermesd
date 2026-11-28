@@ -19,6 +19,7 @@ from hermesd.panels.formatting import (
     escape_terminal_text as escape,
 )
 from hermesd.panels.formatting import (
+    fmt_age_seconds,
     fmt_tokens,
     fmt_usd,
     sanitize_terminal_text,
@@ -71,6 +72,7 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
         style=theme.banner_dim,
     )
     _append_top_models(lines, state, theme)
+    _append_cache_health_compact(lines, state, theme)
     _append_daily_sparkline(lines, state.usage_analytics, theme)
 
     return Panel(
@@ -112,6 +114,10 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
     if analytics.by_provider:
         sections.append(section_heading("By Provider", theme))
         sections.append(_render_breakdown_table(analytics.by_provider, theme, aggregate_estimated))
+
+    cache_health = _prompt_cache_health_sections(state, theme)
+    if cache_health:
+        sections.extend(cache_health)
 
     sections.extend(_usage_analytics_sections(state.usage_analytics, theme, aggregate_estimated))
 
@@ -290,7 +296,11 @@ def _model_usage_section(analytics: TokenAnalytics, theme: Theme) -> list[Render
     table.add_column("Cache-R", justify="right", style=theme.banner_text)
     table.add_column("Cost", justify="right", style=theme.ui_accent)
     aux: list[ModelUsage] = []
+    cache_warm: list[ModelUsage] = []
     for usage in analytics.model_usage_all:
+        if usage.task == "cache_warm":
+            cache_warm.append(usage)
+            continue
         if usage.task:
             aux.append(usage)
             continue
@@ -303,35 +313,101 @@ def _model_usage_section(analytics: TokenAnalytics, theme: Theme) -> list[Render
             fmt_tokens(usage.cache_read_tokens),
             _usage_cost_cell(usage),
         )
+    if cache_warm:
+        table.add_row(*_task_subtotal_row("cache_warm", cache_warm))
     if aux:
         table.add_row(*_aux_subtotal_row(aux))
     return [table, _usage_windows_line(analytics, theme)]
 
 
-def _aux_subtotal_row(aux: list[ModelUsage]) -> tuple[str, ...]:
-    """One `aux` row summing the task-tagged (auxiliary) model usage."""
-    rows = sum(usage.row_count for usage in aux)
+def _task_subtotal_row(label: str, rows_list: list[ModelUsage]) -> tuple[str, ...]:
+    """One subtotal row summing a task-tagged model-usage bucket (e.g. ``aux`` or ``cache_warm``)."""
+    rows = sum(usage.row_count for usage in rows_list)
     if rows:
         cost = _split_cost_cell(
-            sum(usage.reported_cost_usd for usage in aux),
-            sum(usage.estimated_only_cost_usd for usage in aux),
-            sum(usage.reported_row_count for usage in aux),
+            sum(usage.reported_cost_usd for usage in rows_list),
+            sum(usage.estimated_only_cost_usd for usage in rows_list),
+            sum(usage.reported_row_count for usage in rows_list),
             rows,
         )
     else:
         # Hand-built rows without aggregate counts: legacy winner-take-all.
-        actual = sum(usage.actual_cost_usd for usage in aux)
-        estimated = sum(usage.estimated_cost_usd for usage in aux)
+        actual = sum(usage.actual_cost_usd for usage in rows_list)
+        estimated = sum(usage.estimated_cost_usd for usage in rows_list)
         cost = fmt_usd(actual) if actual > 0 else f"{fmt_usd(estimated)} est."
     return (
-        f"aux ({len(aux)})",
+        f"{label} ({len(rows_list)})",
         "—",
-        str(sum(usage.api_calls for usage in aux)),
-        fmt_tokens(sum(usage.input_tokens for usage in aux)),
-        fmt_tokens(sum(usage.output_tokens for usage in aux)),
-        fmt_tokens(sum(usage.cache_read_tokens for usage in aux)),
+        str(sum(usage.api_calls for usage in rows_list)),
+        fmt_tokens(sum(usage.input_tokens for usage in rows_list)),
+        fmt_tokens(sum(usage.output_tokens for usage in rows_list)),
+        fmt_tokens(sum(usage.cache_read_tokens for usage in rows_list)),
         cost,
     )
+
+
+def _aux_subtotal_row(aux: list[ModelUsage]) -> tuple[str, ...]:
+    """One `aux` row summing the task-tagged (auxiliary) model usage."""
+    return _task_subtotal_row("aux", aux)
+
+
+def _append_cache_health_compact(lines: Text, state: DashboardState, theme: Theme) -> None:
+    pcr = state.token_analytics.prompt_cache_routes
+    degraded = sum(pcr.rule_counts.get(k, 0) for k in ("no-cache", "write-on-hit", "short-lived"))
+    warm_calls = sum(
+        u.api_calls for u in state.token_analytics.model_usage_all if u.task == "cache_warm"
+    )
+    if not degraded and not warm_calls:
+        return
+    parts: list[str] = []
+    if warm_calls:
+        parts.append(f"{warm_calls} warm calls")
+    if degraded:
+        parts.append(f"⚠ {degraded} degraded route(s)")
+    lines.append("\n  Cache", style=theme.ui_label)
+    lines.append(f"  {' · '.join(parts)}", style=theme.ui_warn if degraded else theme.banner_text)
+
+
+def _prompt_cache_health_sections(state: DashboardState, theme: Theme) -> list[RenderableType]:
+    now = state.collected_at
+    pcr = state.token_analytics.prompt_cache_routes
+    warm = sum(1 for s in state.sessions if s.prompt_cache_status(now) == "warm")
+    cold = sum(1 for s in state.sessions if s.prompt_cache_status(now) == "cold")
+    if not pcr.present and not warm and not cold:
+        return []
+    sections: list[RenderableType] = [section_heading("Prompt Cache Health", theme)]
+    summary = Text("  ")
+    bits: list[str] = []
+    if warm or cold:
+        bits.append(f"sessions: {warm} warm · {cold} cold")
+    if pcr.present:
+        bits.append(f"routes: {pcr.active_route_count} active")
+        if pcr.expired_route_count:
+            bits.append(f"{pcr.expired_route_count} expired")
+        if pcr.rule_counts:
+            rules = ", ".join(f"{k}:{v}" for k, v in sorted(pcr.rule_counts.items()))
+            bits.append(f"[{rules}]")
+    summary.append(" · ".join(bits), style=theme.banner_text)
+    sections.append(summary)
+    if pcr.routes:
+        table = Table(box=None, show_header=True, padding=(0, 2))
+        table.add_column("Provider", style=theme.ui_label)
+        table.add_column("Model", style=theme.banner_text)
+        table.add_column("Mode", style=theme.banner_dim)
+        table.add_column("Rule", style=theme.ui_warn)
+        table.add_column("Samples", justify="right", style=theme.banner_text)
+        table.add_column("Age", justify="right", style=theme.banner_dim)
+        for route in pcr.routes[:10]:
+            table.add_row(
+                escape(route.provider) or "—",
+                escape(route.model) or "—",
+                escape(route.mode) or "—",
+                escape(route.rule) or "—",
+                str(route.samples),
+                fmt_age_seconds(route.age_seconds),
+            )
+        sections.append(table)
+    return sections
 
 
 def _usage_windows_line(analytics: TokenAnalytics, theme: Theme) -> Text:

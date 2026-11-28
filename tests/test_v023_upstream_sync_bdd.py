@@ -13,6 +13,7 @@ import subprocess
 import time
 from pathlib import Path
 
+import pytest
 import yaml
 
 from hermesd.collect import cron as cron_collect
@@ -1300,3 +1301,376 @@ def test_bdd_migration_standalone_s6_windows_and_log_supervisor_rotation(
     assert state.migration.auto_multiplex_migration_disabled is True
     assert state.migration.default_profile.service_label == "s6"
     assert state.migration.secondaries[0].service_label == "windows"
+
+
+# ---------------------------------------------------------------------------
+# Phase 1A (P1-1 + P1-2) BDD Tests
+# ---------------------------------------------------------------------------
+
+
+def test_bdd_p1_1_unified_authority_workers_subagents_and_managed_worker_log(
+    hermes_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Given a v0.23 state.db with runtime_epoch, session_admissions, worker_executions,
+    worker_receipts, resumable_subagents, plus profile worker-outboxes/ and logs/managed-worker.log,
+    When Collector collects state (tracing all SQL statements),
+    Then authority/worker/subagent counts and liveness are surfaced on SessionCoordinationState,
+    NEVER selecting payload_json/lineage_json/adoption_digest/result_json/record_json,
+    logs/managed-worker.log appears as a PROFILE log stream, and Sessions/Operations panels render it.
+    """
+    from hermesd.panels import operations, sessions
+
+    now = 1_800_000_000.0
+    db_path = hermes_home / "state.db"
+    conn = sqlite3.connect(str(db_path))
+    create_state_db_tables(conn)
+    conn.executescript(
+        """
+        CREATE TABLE runtime_epoch (
+            singleton INTEGER PRIMARY KEY,
+            epoch INTEGER NOT NULL,
+            instance_id TEXT NOT NULL
+        );
+        CREATE TABLE session_admissions (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            admission_id TEXT NOT NULL UNIQUE,
+            request_id TEXT NOT NULL,
+            principal_id TEXT NOT NULL,
+            target_session_id TEXT NOT NULL,
+            lineage_json TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            payload_digest TEXT NOT NULL,
+            intent TEXT NOT NULL,
+            status TEXT NOT NULL,
+            outcome TEXT,
+            owner_epoch INTEGER,
+            generation INTEGER
+        );
+        CREATE TABLE worker_executions (
+            execution_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            owner_epoch INTEGER NOT NULL,
+            generation INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            adoption_digest TEXT NOT NULL,
+            last_sequence INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE worker_receipts (
+            execution_id TEXT NOT NULL,
+            sequence INTEGER NOT NULL,
+            payload_digest TEXT NOT NULL,
+            result_json TEXT NOT NULL,
+            PRIMARY KEY (execution_id, sequence)
+        );
+        CREATE TABLE resumable_subagents (
+            subagent_id TEXT PRIMARY KEY,
+            state TEXT NOT NULL,
+            pinned INTEGER NOT NULL DEFAULT 0,
+            stop_cause TEXT,
+            owner_pid INTEGER,
+            owner_started_at INTEGER,
+            record_json TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            expires_at REAL
+        );
+        """
+    )
+    conn.execute("INSERT INTO runtime_epoch VALUES (1, 7, 'inst-alpha-01')")
+    conn.execute(
+        "INSERT INTO session_admissions (admission_id, request_id, principal_id, target_session_id, "
+        "lineage_json, payload_json, payload_digest, intent, status) VALUES "
+        "('a1', 'r1', 'user', 's1', '[\"SECRET_LINEAGE\"]', '{\"prompt\":\"SECRET_PAYLOAD\"}', 'd1', 'queue', 'queued'),"
+        "('a2', 'r2', 'user', 's1', '[]', '{}', 'd2', 'steer', 'started'),"
+        "('a3', 'r3', 'cron', 's2', '[]', '{}', 'd3', 'redirect', 'unknown')"
+    )
+    conn.execute(
+        "INSERT INTO worker_executions VALUES "
+        "('w1', 's1', 'cron', 7, 1, 'running', 'SECRET_DIGEST', 2),"
+        "('w2', 's2', 'kanban', 6, 1, 'unknown', 'SECRET_DIGEST_2', 0),"
+        "('w3', 's3', 'child', 7, 1, 'terminal', 'SECRET_DIGEST_3', 5)"
+    )
+    conn.execute(
+        "INSERT INTO worker_receipts VALUES ('w1', 1, 'pd1', '{\"secret\":\"RECEIPT_SECRET\"}')"
+    )
+    conn.execute(
+        "INSERT INTO resumable_subagents VALUES "
+        "('sub1', 'paused', 1, 'idle', 4201, 1000, '{\"secret\":\"RECORD_SECRET\"}', ?, ?, ?),"
+        "('sub2', 'running', 0, NULL, 9999, 1000, '{\"secret\":\"RECORD_SECRET_2\"}', ?, ?, ?)",
+        (now - 300, now - 60, now + 3600, now - 600, now - 300, now - 10),
+    )
+    conn.commit()
+    conn.close()
+
+    outbox_dir = hermes_home / "worker-outboxes"
+    outbox_dir.mkdir(parents=True)
+    (outbox_dir / "w1.json").write_text('{"body": "OUTBOX_SECRET"}', encoding="utf-8")
+    (outbox_dir / "w2.json").write_text('{"body": "OUTBOX_SECRET_2"}', encoding="utf-8")
+
+    worker_log = hermes_home / "logs" / "managed-worker.log"
+    worker_log.parent.mkdir(parents=True, exist_ok=True)
+    worker_log.write_text("2026-11-28 12:00:00 INFO managed worker w1 started\n", encoding="utf-8")
+
+    traced_sql: list[str] = []
+    real_connect = sqlite3.connect
+
+    def tracing_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        c_obj = real_connect(*args, **kwargs)
+        c_obj.set_trace_callback(traced_sql.append)
+        return c_obj
+
+    monkeypatch.setattr(sqlite3, "connect", tracing_connect)
+
+    c = Collector(hermes_home, clock=lambda: now, pid_exists=lambda p: p == 4201)
+    try:
+        state = c.collect()
+    finally:
+        c.close()
+
+    # Secret blocklist enforcement on SQL & dumped state
+    for sql in traced_sql:
+        low = sql.lower()
+        for forbidden in (
+            "payload_json",
+            "lineage_json",
+            "adoption_digest",
+            "result_json",
+            "record_json",
+        ):
+            assert forbidden not in low, f"forbidden column {forbidden} queried in: {sql}"
+    dumped = json.dumps(state.model_dump(mode="json"))
+    for canary in (
+        "SECRET_LINEAGE",
+        "SECRET_PAYLOAD",
+        "SECRET_DIGEST",
+        "RECEIPT_SECRET",
+        "RECORD_SECRET",
+        "OUTBOX_SECRET",
+    ):
+        assert canary not in dumped
+
+    auth = state.session_coordination.authority
+    assert auth.present is True
+    assert auth.runtime_epoch == 7
+    assert auth.instance_id == "inst-alpha-01"
+    assert auth.admissions_queued == 1
+    assert auth.admissions_started == 1
+    assert auth.admissions_unknown == 1
+    assert auth.admissions_by_intent == {"queue": 1, "redirect": 1, "steer": 1}
+    assert auth.workers_active == 1
+    assert auth.workers_unknown == 1
+    assert auth.workers_by_kind == {"child": 1, "cron": 1, "kanban": 1}
+    assert auth.worker_receipt_count == 1
+    assert auth.worker_outbox_count == 2
+    assert auth.subagent_total == 2
+    assert auth.subagent_pinned_count == 1
+    assert auth.subagent_expired_count == 1
+    assert auth.subagent_live_owner_count == 1
+    assert auth.subagent_dead_owner_count == 1
+
+    stream_names = {s.name: s for s in state.logs.streams}
+    assert "managed.worker" in stream_names
+    assert stream_names["managed.worker"].scope.value == "profile"
+
+    sess_detail = render_to_str(
+        sessions.render_sessions(state, Theme(), detail=True), width=160, no_color=True
+    )
+    assert "epoch 7" in sess_detail.lower()
+    assert "subagent" in sess_detail.lower()
+
+    ops_detail = render_to_str(
+        operations.render_operations(state, Theme(), detail=True), width=160, no_color=True
+    )
+    assert "outbox" in ops_detail.lower() or "worker" in ops_detail.lower()
+
+
+def test_bdd_p1_2_prompt_cache_lifecycle_routes_warming_and_pruned_spillover(
+    hermes_home: Path,
+) -> None:
+    """Given sessions with prompt_cache_clock JSON (including a URL with embedded credentials),
+    session_model_usage with task='cache_warm' vs task='title',
+    cache/prompt_cache_routes.json with no-cache, write-on-hit, short-lived, and expired entries,
+    and cache/pruned/ + cache/spillover/ files,
+    When Collector collects state,
+    Then session cache status/TTL/redacted route are populated, learned routes are classified with
+    redacted endpoints, cache_warm renders separately from aux in Tokens panel, and DiskUsageState
+    accounts for pruned & spillover file counts and bytes without reading file contents.
+    """
+    from hermesd.panels import operations, tokens
+
+    now = 1_800_000_000.0
+    db_path = hermes_home / "state.db"
+    conn = sqlite3.connect(str(db_path))
+    create_state_db_tables(conn)
+    conn.execute("ALTER TABLE sessions ADD COLUMN prompt_cache_clock TEXT")
+    conn.execute(
+        """
+        CREATE TABLE session_model_usage (
+            session_id TEXT NOT NULL,
+            model TEXT NOT NULL,
+            billing_provider TEXT DEFAULT '',
+            billing_base_url TEXT DEFAULT '',
+            billing_mode TEXT DEFAULT '',
+            task TEXT DEFAULT '',
+            api_call_count INTEGER DEFAULT 0,
+            input_tokens INTEGER DEFAULT 0,
+            output_tokens INTEGER DEFAULT 0,
+            cache_read_tokens INTEGER DEFAULT 0,
+            cache_write_tokens INTEGER DEFAULT 0,
+            reasoning_tokens INTEGER DEFAULT 0,
+            estimated_cost_usd REAL DEFAULT 0,
+            actual_cost_usd REAL DEFAULT 0,
+            cost_status TEXT,
+            cost_source TEXT,
+            first_seen REAL,
+            last_seen REAL
+        )
+        """
+    )
+    warm_clock = json.dumps(
+        {
+            "route": [
+                "anthropic",
+                "https://user:TOPSECRET@api.anthropic.com/v1",
+                "claude-opus-4-6",
+            ],
+            "route_class": "anthropic_spec",
+            "tier": "1h",
+            "confidence": "proven",
+            "guaranteed_until": now + 1800.0,
+            "estimated_until": now + 3600.0,
+        }
+    )
+    cold_clock = json.dumps(
+        {
+            "route": ["openai", "https://api.openai.com/v1", "gpt-6"],
+            "route_class": "openai_spec",
+            "tier": "30m",
+            "confidence": "declared",
+            "guaranteed_until": now - 600.0,
+            "estimated_until": now - 60.0,
+        }
+    )
+    conn.execute(
+        "INSERT INTO sessions (id, source, model, started_at, input_tokens, output_tokens, prompt_cache_clock) "
+        "VALUES ('s_warm', 'cli', 'claude-opus-4-6', ?, 10000, 1000, ?)",
+        (now - 300, warm_clock),
+    )
+    conn.execute(
+        "INSERT INTO sessions (id, source, model, started_at, input_tokens, output_tokens, prompt_cache_clock) "
+        "VALUES ('s_cold', 'cli', 'gpt-6', ?, 5000, 500, ?)",
+        (now - 2400, cold_clock),
+    )
+    conn.execute(
+        "INSERT INTO session_model_usage (session_id, model, billing_provider, task, api_call_count, "
+        "input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, estimated_cost_usd, actual_cost_usd, last_seen) VALUES "
+        "('s_warm', 'claude-opus-4-6', 'anthropic', '', 10, 50000, 5000, 40000, 5000, 0.50, 0.50, ?),"
+        "('s_warm', 'claude-opus-4-6', 'anthropic', 'cache_warm', 4, 200, 4, 40000, 0, 0.04, 0.04, ?),"
+        "('s_warm', 'claude-haiku-4-5', 'anthropic', 'title', 1, 500, 20, 0, 0, 0.01, 0.01, ?)",
+        (now - 60, now - 30, now - 200),
+    )
+    conn.commit()
+    conn.close()
+
+    cache_dir = hermes_home / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    routes_payload = {
+        "nous|https://key:ROUTE_SECRET@inference.nous.example/v1|gemini-2.5-pro|explicit": {
+            "reads": 4,
+            "attempts": 0,
+            "write_on_hit": 3,
+            "samples": 4,
+            "longest_hit": 120.0,
+            "hit_gaps": [60.0, 120.0],
+            "miss_gaps": [],
+            "write_on_hit_gaps": [60.0, 120.0, 110.0],
+            "write_on_hit_gaps_sessions": ["s1", "s2", "s2"],
+            "updated": now - 600,
+        },
+        "badprov|https://api.bad.example/v1|no-cache-model|explicit": {
+            "reads": 0,
+            "attempts": 3,
+            "write_on_hit": 0,
+            "samples": 3,
+            "longest_hit": 0.0,
+            "hit_gaps": [],
+            "miss_gaps": [30.0, 45.0, 50.0],
+            "miss_gaps_sessions": ["s1", "s2", "s2"],
+            "updated": now - 300,
+        },
+        "fastprov|https://api.fast.example/v1|short-model|implicit": {
+            "reads": 1,
+            "attempts": 2,
+            "write_on_hit": 0,
+            "samples": 3,
+            "longest_hit": 10.0,
+            "hit_gaps": [10.0],
+            "miss_gaps": [45.0, 50.0],
+            "miss_gaps_sessions": ["s1", "s2"],
+            "updated": now - 120,
+        },
+        "oldprov|https://api.old.example/v1|expired-model|implicit": {
+            "reads": 5,
+            "attempts": 0,
+            "write_on_hit": 0,
+            "samples": 5,
+            "longest_hit": 300.0,
+            "updated": now - (8 * 86400),
+        },
+    }
+    (cache_dir / "prompt_cache_routes.json").write_text(
+        json.dumps(routes_payload), encoding="utf-8"
+    )
+
+    pruned_dir = cache_dir / "pruned"
+    pruned_dir.mkdir()
+    (pruned_dir / "p1.txt").write_bytes(b"PRUNED_BODY_SECRET" * 100)
+    spill_dir = cache_dir / "spillover"
+    spill_dir.mkdir()
+    (spill_dir / "sp1.txt").write_bytes(b"SPILL_BODY_SECRET" * 50)
+
+    c = Collector(hermes_home, clock=lambda: now)
+    try:
+        state = c.collect()
+    finally:
+        c.close()
+
+    dumped = json.dumps(state.model_dump(mode="json"))
+    for canary in ("TOPSECRET", "ROUTE_SECRET", "PRUNED_BODY_SECRET", "SPILL_BODY_SECRET"):
+        assert canary not in dumped
+
+    by_id = {s.session_id: s for s in state.sessions}
+    assert by_id["s_warm"].prompt_cache_tier == "1h"
+    assert by_id["s_warm"].prompt_cache_confidence == "proven"
+    assert by_id["s_warm"].prompt_cache_status(now) == "warm"
+    assert by_id["s_warm"].prompt_cache_warm_remaining(now) == pytest.approx(1800.0)
+    assert by_id["s_cold"].prompt_cache_status(now) == "cold"
+
+    pcr = state.token_analytics.prompt_cache_routes
+    assert pcr.present is True
+    assert pcr.active_route_count == 3
+    assert pcr.expired_route_count == 1
+    assert pcr.rule_counts["write-on-hit"] == 1
+    assert pcr.rule_counts["no-cache"] == 1
+    assert pcr.rule_counts["short-lived"] == 1
+
+    assert state.disk.pruned_cache_files == 1
+    assert state.disk.pruned_cache_bytes == len(b"PRUNED_BODY_SECRET" * 100)
+    assert state.disk.spillover_cache_files == 1
+    assert state.disk.spillover_cache_bytes == len(b"SPILL_BODY_SECRET" * 50)
+
+    tok_detail = render_to_str(
+        tokens.render_tokens(state, Theme(), detail=True), width=160, no_color=True
+    )
+    assert "cache_warm" in tok_detail
+    assert "aux (1)" in tok_detail
+    assert "write-on-hit" in tok_detail
+    assert "no-cache" in tok_detail
+
+    ops_detail = render_to_str(
+        operations.render_operations(state, Theme(), detail=True), width=160, no_color=True
+    )
+    assert "Pruned" in ops_detail
+    assert "Spillover" in ops_detail

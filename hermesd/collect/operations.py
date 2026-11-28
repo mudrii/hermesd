@@ -1539,6 +1539,39 @@ def _read_databases(
     return databases
 
 
+def _count_cache_subdir(directory: Path, profile_home: Path) -> tuple[int, int, bool]:
+    """Stat-only file count and total bytes under ``cache/{pruned,spillover}``.
+
+    Never opens or reads file contents — those directories hold raw tool output
+    and pruned context fragments.
+    """
+    if (
+        directory.is_symlink()
+        or not _path_resolves_under(directory, profile_home)
+        or not directory.is_dir()
+    ):
+        return 0, 0, False
+    count = 0
+    total_bytes = 0
+    truncated = False
+    try:
+        with os.scandir(directory) as entries:
+            for idx, entry in enumerate(entries):
+                if idx >= _BOUNDED_SCAN_LIMIT:
+                    truncated = True
+                    break
+                try:
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                        continue
+                    total_bytes += entry.stat(follow_symlinks=False).st_size
+                    count += 1
+                except OSError:
+                    continue
+    except OSError:
+        return 0, 0, False
+    return count, total_bytes, truncated
+
+
 def _read_disk_usage(
     *,
     root_logs: Path,
@@ -1614,6 +1647,12 @@ def _read_disk_usage(
     cache_dir = profile_home / "cache"
     scratch_bytes = 0
     scratch_truncated = False
+    pruned_files, pruned_bytes, pruned_truncated = _count_cache_subdir(
+        cache_dir / "pruned", profile_home
+    )
+    spill_files, spill_bytes, spill_truncated = _count_cache_subdir(
+        cache_dir / "spillover", profile_home
+    )
     hogs: list[CacheDirUsage] = []
     if _safe_child_path(cache_dir, profile_home) and cache_dir.is_dir():
         for entry in sorted(islice(cache_dir.iterdir(), _MAX_CACHE_DIRS)):
@@ -1650,6 +1689,12 @@ def _read_disk_usage(
         checkpoint_legacy_bytes=checkpoint_legacy_bytes,
         scratch_bytes=scratch_bytes,
         scratch_truncated=scratch_truncated,
+        pruned_cache_bytes=pruned_bytes,
+        pruned_cache_files=pruned_files,
+        pruned_cache_truncated=pruned_truncated,
+        spillover_cache_bytes=spill_bytes,
+        spillover_cache_files=spill_files,
+        spillover_cache_truncated=spill_truncated,
         cache_hogs=hogs,
         state_db_wal_bytes=wal_bytes,
         state_db_wal_verdict=_wal_verdict(wal_bytes),
