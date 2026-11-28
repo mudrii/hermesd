@@ -456,7 +456,7 @@ def _redact_secret_text_uncached(value: str) -> str:
         value,
     )
     redacted = re.sub(r"(?i)(bearer)\s+[^,\s]+", r"\1 [REDACTED]", redacted)
-    return _redact_bare_credentials(_redact_text_fields(redacted), token_start=True)
+    return _redact_text_fields(_redact_bare_credentials(redacted, token_start=True))
 
 
 # Log tails, delegation goals and error excerpts are re-read unchanged on every

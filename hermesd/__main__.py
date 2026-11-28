@@ -254,14 +254,7 @@ def main(argv: list[str] | None = None) -> None:
                         "Error: --snapshot-file must not write under hermes home", file=sys.stderr
                     )
                     sys.exit(1)
-                try:
-                    _write_snapshot_file(output_path, snapshot_text)
-                except OSError as exc:
-                    print(
-                        f"Error: failed to write --snapshot-file {output_path}: {exc}",
-                        file=sys.stderr,
-                    )
-                    sys.exit(1)
+                _write_snapshot_file(output_path, snapshot_text)
             else:
                 if args.snapshot_format == "json":
                     print(snapshot_text)
@@ -276,4 +269,8 @@ def main(argv: list[str] | None = None) -> None:
 
 
 if __name__ == "__main__":  # pragma: no cover - exercised via subprocess test
-    main()
+    try:
+        main()
+    except OSError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)

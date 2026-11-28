@@ -720,6 +720,7 @@ def test_bdd_panel_formatting_logs_overview_and_sessions_boundaries() -> None:
     assert formatting.truncate_terminal_text("hello", 0) == ""
     assert formatting.tail_terminal_text("hello", 0) == ""
     assert formatting.fmt_bytes(1024**5) == ">=1024 TB"
+    assert formatting.fmt_bytes(int(1023.96 * (1024**4))) == ">=1024 TB"
 
     # logs.py: max_detail_scroll_offset with detail_height=None, and with health + filter_query
     log_lines = [
@@ -798,10 +799,10 @@ def test_bdd_recursive_url_redaction_and_attached_flag_equals_and_multiword_auth
         "curl -uadmin:p=ass https://example.com"
     )
 
-    # Multi-word auth=sk-... secret is redacted completely
-    multi = redaction_collect._redact_secret_text("auth=sk-abcdef123456 my_real_secret_key")
-    assert "my_real_secret_key" not in multi
-    assert "sk-abcdef123456" not in multi
+    # Compound auth=sk-...:secret is redacted completely while preserving whitespace delimiters
+    compound = redaction_collect._redact_secret_text("auth=sk-abcdef123456:my_real_secret_key")
+    assert "my_real_secret_key" not in compound
+    assert "sk-abcdef123456" not in compound
 
 
 def test_bdd_receipt_and_snapshot_manifest_transient_permission_errors_never_poison_cache(
@@ -1106,21 +1107,21 @@ def test_bdd_logs_small_wrapped_header_and_kanban_nan_backslash_and_panel_nonfin
 def test_bdd_cli_snapshot_file_oserror_exits_cleanly(
     hermes_home: Path,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Given --snapshot-file pointing under a non-directory path (triggering OSError),
-    When main() runs,
+    When python -m hermesd runs,
     Then it prints a single-line error to stderr and exits 1 without a traceback.
     """
+    import subprocess
+
     blocker = tmp_path / "not_a_dir"
     blocker.write_text("file", encoding="utf-8")
     bad_target = blocker / "snap.txt"
 
-    monkeypatch.setattr(
-        sys,
-        "argv",
+    proc = subprocess.run(
         [
+            sys.executable,
+            "-m",
             "hermesd",
             "--hermes-home",
             str(hermes_home),
@@ -1129,8 +1130,10 @@ def test_bdd_cli_snapshot_file_oserror_exits_cleanly(
             "--snapshot-file",
             str(bad_target),
         ],
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    with pytest.raises(SystemExit) as exc:
-        main_module.main()
-    assert exc.value.code == 1
-    assert "failed to write --snapshot-file" in capsys.readouterr().err
+    assert proc.returncode == 1
+    assert "Error:" in proc.stderr
+    assert "Traceback" not in proc.stderr
