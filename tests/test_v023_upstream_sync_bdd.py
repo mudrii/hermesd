@@ -2190,3 +2190,186 @@ def test_bdd_p1_5_plugin_auto_update_default_plugins_and_desktop_plugin_halves(
     )
     assert "auto-apply" in ov_detail.lower() or "my-plug" in ov_detail
     assert "honcho" in ov_detail
+
+
+# ---------------------------------------------------------------------------
+# Phase 2A (P2-1 + P2-2) BDD Tests
+# ---------------------------------------------------------------------------
+
+
+def test_bdd_p2_1_managed_llamacpp_local_runtime_drops_api_key(hermes_home: Path) -> None:
+    """Given runtimes/llamacpp/{server.json,presets.ini,window_overrides.json,.api_key,models/*.gguf},
+    logs/llama-server.log, and local_runtime config,
+    When Collector collects state,
+    Then server liveness/port, preset spill/refusal verdicts, window overrides, GGUF byte totals,
+    and llama.server log stream are reported, while server.json api_key and .api_key NEVER leak.
+    """
+    from hermesd.panels import operations
+
+    now = 1_800_000_000.0
+    (hermes_home / "config.yaml").write_text(
+        yaml.dump({"local_runtime": {"enabled": True, "models_max": 3}}),
+        encoding="utf-8",
+    )
+    rt = hermes_home / "runtimes" / "llamacpp"
+    (rt / "models" / "assets").mkdir(parents=True)
+    (rt / ".api_key").write_text("LLAMA_FILE_API_KEY_SECRET", encoding="utf-8")
+    (rt / "server.json").write_text(
+        json.dumps(
+            {
+                "pid": 6100,
+                "port": 18434,
+                "base_url": "http://127.0.0.1:18434/v1",
+                "api_key": "LLAMA_JSON_API_KEY_SECRET",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (rt / "presets.ini").write_text(
+        '# hermes-decision: {"model_id": "qwen-32b", "window": 32768, "spilled": true, "refusal": null}\n'
+        "[qwen-32b]\nctx-size = 32768\n\n"
+        '# hermes-decision: {"model_id": "giant-405b", "window": 0, "spilled": false, "refusal": "insufficient VRAM"}\n',
+        encoding="utf-8",
+    )
+    (rt / "window_overrides.json").write_text(json.dumps({"qwen-32b": 16384}), encoding="utf-8")
+    (rt / "models" / "qwen-32b.gguf").write_bytes(b"\x00" * 4096)
+    (rt / "models" / "assets" / "mmproj.bin").write_bytes(b"\x00" * 1024)
+    (hermes_home / "logs").mkdir(parents=True, exist_ok=True)
+    (hermes_home / "logs" / "llama-server.log").write_text(
+        "2026-11-28 12:00:00 INFO llama-server listening on 127.0.0.1:18434\n",
+        encoding="utf-8",
+    )
+
+    c = Collector(hermes_home, clock=lambda: now, pid_exists=lambda p: p == 6100)
+    try:
+        state = c.collect()
+    finally:
+        c.close()
+
+    dumped = json.dumps(state.model_dump(mode="json"))
+    assert "LLAMA_FILE_API_KEY_SECRET" not in dumped
+    assert "LLAMA_JSON_API_KEY_SECRET" not in dumped
+
+    lr = state.operations.local_runtime
+    assert lr.present is True
+    assert lr.server_running is True
+    assert lr.server_pid == 6100
+    assert lr.server_port == 18434
+    assert lr.spilled_model_count == 1
+    assert lr.refused_model_count == 1
+    assert lr.window_override_count == 1
+    assert lr.gguf_file_count == 1
+    assert lr.gguf_total_bytes == 5120
+    assert lr.config_enabled is True
+    assert lr.config_models_max == 3
+    assert state.disk.gguf_models_bytes == 5120
+    assert "llama.server" in {s.name for s in state.logs.streams}
+
+    ops_detail = render_to_str(
+        operations.render_operations(state, Theme(), detail=True), width=160, no_color=True
+    )
+    assert "llama" in ops_detail.lower()
+    assert "18434" in ops_detail
+
+
+def test_bdd_p2_2_hermes_pm_disk_hygiene_known_dbs_and_cron_free_space(
+    hermes_home: Path,
+) -> None:
+    """Given tools/facts.json + tools/facts.corrupt, installs/<sha16>/environments/,
+    cache/partials/, sandboxes/, pastes/ + pastes/pending.json (with paste_*.txt secret),
+    cache/scratch/.prune_stuck.json, backups/pre-update-*.incomplete.zip, and the 5 new DBs,
+    When Collector collects state,
+    Then PackageManagerState, DiskUsageState.databases, and CronState.disk_free_bytes reflect
+    all PM & hygiene signals without reading paste bodies.
+    """
+    from hermesd.panels import operations, tools
+
+    now = 1_800_000_000.0
+    (hermes_home / "tools").mkdir(parents=True)
+    (hermes_home / "tools" / "facts.json").write_text(
+        json.dumps({"uv": {"version": "0.5"}, "node": {"version": "22"}}), encoding="utf-8"
+    )
+    (hermes_home / "tools" / "facts.corrupt").write_text("{broken", encoding="utf-8")
+
+    env_dir = hermes_home / "installs" / "1122334455667788" / "environments" / "venv-1"
+    env_dir.mkdir(parents=True)
+    (env_dir / "lib.so").write_bytes(b"a" * 3000)
+
+    partials = hermes_home / "cache" / "partials"
+    partials.mkdir(parents=True)
+    (partials / "dl.part").write_bytes(b"b" * 1500)
+
+    sb = hermes_home / "sandboxes" / "docker"
+    sb.mkdir(parents=True)
+    (sb / "layer.tar").write_bytes(b"c" * 2500)
+
+    pastes = hermes_home / "pastes"
+    pastes.mkdir(parents=True)
+    (pastes / "paste_1.txt").write_text("PASTE_BODY_SECRET_NEVER_READ", encoding="utf-8")
+    (pastes / "pending.json").write_text(
+        json.dumps(
+            {
+                "p1": {"expires_at": now - 60},
+                "p2": {"expires_at": now + 3600},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    scratch = hermes_home / "cache" / "scratch"
+    scratch.mkdir(parents=True)
+    (scratch / ".prune_stuck.json").write_text(
+        json.dumps({"ts": now - 7200, "reason": "EACCES root-owned"}), encoding="utf-8"
+    )
+
+    backups = hermes_home / "backups"
+    backups.mkdir(parents=True)
+    (backups / "pre-update-20261128.incomplete.zip").write_bytes(b"z" * 4096)
+
+    # Create one of the 5 newly registered databases
+    (hermes_home / "cron").mkdir(parents=True, exist_ok=True)
+    nconn = sqlite3.connect(str(hermes_home / "cron" / "notepad.db"))
+    nconn.execute("CREATE TABLE cron_notepad (k TEXT PRIMARY KEY, value TEXT)")
+    nconn.commit()
+    nconn.close()
+
+    c = Collector(hermes_home, clock=lambda: now)
+    try:
+        state = c.collect()
+    finally:
+        c.close()
+
+    dumped = json.dumps(state.model_dump(mode="json"))
+    assert "PASTE_BODY_SECRET_NEVER_READ" not in dumped
+
+    pm = state.operations.package_manager
+    assert pm.present is True
+    assert pm.tools_facts_present is True
+    assert pm.tools_facts_count == 2
+    assert pm.tools_facts_corrupt is True
+    assert pm.install_count == 1
+    assert pm.env_count == 1
+    assert pm.env_total_bytes >= 3000
+    assert pm.partials_files == 1
+    assert pm.partials_bytes == 1500
+    assert pm.sandboxes_backend_count == 1
+    assert pm.sandboxes_bytes >= 2500
+    assert pm.pastes_count == 1
+    assert pm.pastes_pending_count == 2
+    assert pm.pastes_expired_pending_count == 1
+    assert pm.scratch_prune_stuck is True
+    assert pm.incomplete_backup_count == 1
+    assert pm.incomplete_backup_bytes == 4096
+
+    db_names = {d.name for d in state.disk.databases}
+    assert "cron/notepad.db" in db_names
+    assert state.cron.disk_free_bytes is not None and state.cron.disk_free_bytes >= 0
+
+    ops_detail = render_to_str(
+        operations.render_operations(state, Theme(), detail=True), width=160, no_color=True
+    )
+    assert "facts.corrupt" in ops_detail.lower() or "package manager" in ops_detail.lower()
+    tools_detail = render_to_str(
+        tools.render_tools(state, Theme(), detail=True), width=160, no_color=True
+    )
+    assert "facts" in tools_detail.lower() or "2" in tools_detail

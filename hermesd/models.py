@@ -1621,6 +1621,9 @@ class CronState(BaseModel):
     chronos_audience_configured: bool = False
     chronos_jwks_configured: bool = False
     suggestion_count: int = 0
+    # Read-only os.statvfs free-space check on cron/ (never writes probe files).
+    disk_free_bytes: int | None = None
+    disk_low_space: bool = False
     jobs: list[CronJob] = Field(default_factory=list)
 
     @computed_field  # type: ignore[prop-decorator]
@@ -3210,6 +3213,7 @@ class DiskUsageState(BaseModel):
     spillover_cache_truncated: bool = False
     plugin_data_bytes: int = 0
     plugin_data_truncated: bool = False
+    gguf_models_bytes: int = 0
     # cache/* dirs outside the pruned scratch/terminal at or above 1 GiB
     # (``hermes_cli/doctor_state.py:168-190``).
     cache_hogs: list[CacheDirUsage] = Field(default_factory=list)
@@ -3261,6 +3265,64 @@ class StateSnapshotSummary(BaseModel):
     manifest_total_size: int = 0
     failed_dbs: list[str] = Field(default_factory=list)
     oversized_skipped: list[str] = Field(default_factory=list)
+
+
+class LocalRuntimePresetDecision(BaseModel):
+    """One ``# hermes-decision: {...}`` record from ``runtimes/llamacpp/presets.ini``."""
+
+    model_id: str = ""
+    window: int = 0
+    spilled: bool = False
+    refusal: str = ""
+
+
+class LocalRuntimeState(BaseModel):
+    """Managed ``llama.cpp`` local runtime state (ROOT ``runtimes/llamacpp/``).
+
+    ``server.json["api_key"]`` is dropped immediately and ``.api_key`` is never opened.
+    """
+
+    present: bool = False
+    server_running: bool = False
+    server_pid: int = 0
+    server_port: int = 0
+    server_base_url: str = ""
+    presets: list[LocalRuntimePresetDecision] = Field(default_factory=list)
+    spilled_model_count: int = 0
+    refused_model_count: int = 0
+    window_override_count: int = 0
+    gguf_file_count: int = 0
+    gguf_total_bytes: int = 0
+    config_enabled: bool = False
+    config_models_max: int = 0
+
+
+class PackageManagerState(BaseModel):
+    """Unified package manager (``hermes pm``) & disk hygiene signals.
+
+    ``pastes/paste_*.txt`` and backup zips are stat-only — never read.
+    """
+
+    present: bool = False
+    tools_facts_present: bool = False
+    tools_facts_count: int = 0
+    tools_facts_corrupt: bool = False
+    install_count: int = 0
+    env_count: int = 0
+    env_total_bytes: int = 0
+    env_bytes_truncated: bool = False
+    partials_bytes: int = 0
+    partials_files: int = 0
+    sandboxes_bytes: int = 0
+    sandboxes_backend_count: int = 0
+    pastes_count: int = 0
+    pastes_bytes: int = 0
+    pastes_pending_count: int = 0
+    pastes_expired_pending_count: int = 0
+    scratch_prune_stuck: bool = False
+    scratch_prune_stuck_age_seconds: float | None = None
+    incomplete_backup_count: int = 0
+    incomplete_backup_bytes: int = 0
 
 
 class GatewayConnectionSummary(BaseModel):
@@ -3405,6 +3467,10 @@ class OperationsState(BaseModel):
     process_marker_watchdog: int = 0
     # Fleet connections, cross-host Bot Relay & live Bot Chat delivery.
     fleet_relay: FleetRelayState = Field(default_factory=FleetRelayState)
+    # Managed llama.cpp local runtime (ROOT runtimes/llamacpp/).
+    local_runtime: LocalRuntimeState = Field(default_factory=LocalRuntimeState)
+    # Unified package manager & disk hygiene.
+    package_manager: PackageManagerState = Field(default_factory=PackageManagerState)
 
     @computed_field  # type: ignore[prop-decorator]
     @property

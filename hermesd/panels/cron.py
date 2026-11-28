@@ -31,6 +31,7 @@ from hermesd.panels.formatting import (
 )
 from hermesd.panels.formatting import (
     fmt_age_seconds,
+    fmt_bytes,
     fmt_iso_timestamp,
     fmt_tokens,
     sanitize_terminal_text,
@@ -156,6 +157,9 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     # catch-up counter is history, so it stays in the detail view.
     if c.catch_up_missed_disabled:
         lines.append("  ⚠ Catch-up off: missed runs are skipped\n", style=theme.ui_warn)
+    if c.disk_low_space:
+        free_str = fmt_bytes(c.disk_free_bytes) if c.disk_free_bytes is not None else "low"
+        lines.append(f"  ⚠ Low cron disk space ({free_str} free)\n", style=theme.ui_error)
     if c.ticker_error_recorded:
         lines.append(
             f"  ⚠ Tick error {_fmt_error_age(c.ticker_last_error_age_seconds)}\n",
@@ -311,6 +315,11 @@ def _cron_header(c: CronState, theme: Theme) -> Text:
         header.append(f"  suggestions={c.suggestion_count}", style=theme.banner_text)
     if c.provider == "chronos" or c.chronos_configured:
         header.append(f"  chronos {_chronos_label(c)}", style=theme.banner_text)
+    if c.disk_low_space:
+        free_str = fmt_bytes(c.disk_free_bytes) if c.disk_free_bytes is not None else "low"
+        header.append(
+            f"\n⚠ Low disk space on cron filesystem: {free_str} free", style=theme.ui_error
+        )
     header.append("\n\n")
     return header
 

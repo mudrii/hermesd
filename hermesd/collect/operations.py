@@ -45,6 +45,7 @@ from hermesd.collect.common import (
     _safe_mtime,
 )
 from hermesd.collect.kanban import _kanban_board_present
+from hermesd.collect.local_runtime import _read_gguf_totals
 from hermesd.collect.redaction import _redact_command_string, _redact_secret_text
 from hermesd.collect.sqlite_util import (
     _count_rows,
@@ -1401,9 +1402,14 @@ _SQLITE_HEADER_MAGIC = b"SQLite format 3\x00"
 _KNOWN_DATABASES = (
     "state.db",
     "cron/executions.db",
+    "cron/deliveries.db",
+    "cron/notepad.db",
     "gateway/discord_message_recovery.db",
     "projects.db",
     "response_store.db",
+    "runs_idempotency.db",
+    "shared-state.db",
+    "telemetry/shared_metrics/metrics.sqlite3",
     "memory_store.db",
     "verification_evidence.db",
     "kanban.db",
@@ -1615,6 +1621,9 @@ def _read_disk_usage(
 
     sessions_bytes, sessions_truncated = walk(profile_home / "sessions")
     plugin_data_bytes, plugin_data_truncated = walk(profile_home / "plugin-data")
+    _, gguf_models_bytes = _read_gguf_totals(
+        root_home / "runtimes" / "llamacpp" / "models", root_home
+    )
     checkpoints_dir = profile_home / "checkpoints"
     checkpoints_bytes, checkpoints_truncated = walk(checkpoints_dir)
     checkpoint_gc_pending = False
@@ -1698,6 +1707,7 @@ def _read_disk_usage(
         spillover_cache_truncated=spill_truncated,
         plugin_data_bytes=plugin_data_bytes,
         plugin_data_truncated=plugin_data_truncated,
+        gguf_models_bytes=gguf_models_bytes,
         cache_hogs=hogs,
         state_db_wal_bytes=wal_bytes,
         state_db_wal_verdict=_wal_verdict(wal_bytes),

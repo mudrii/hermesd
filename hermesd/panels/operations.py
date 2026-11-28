@@ -415,6 +415,70 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
             )
         sections.append(ftable)
 
+    lr = ops.local_runtime
+    if lr.present:
+        sections.append(_heading("Managed Local Runtime (llama.cpp)", theme))
+        ltable = Table(box=None, show_header=False, padding=(0, 2))
+        ltable.add_column("Key", style=theme.ui_label)
+        ltable.add_column("Value", style=theme.banner_text)
+        status_str = (
+            f"running (pid {lr.server_pid}, port {lr.server_port})"
+            if lr.server_running
+            else ("stopped" if lr.server_pid or lr.server_port else "inactive")
+        )
+        ltable.add_row("Server", status_str)
+        if lr.presets:
+            ltable.add_row(
+                "Presets",
+                f"{len(lr.presets)} model(s) · {lr.spilled_model_count} spilled · "
+                f"{lr.refused_model_count} refused · {lr.window_override_count} override(s)",
+            )
+        if lr.gguf_file_count or lr.gguf_total_bytes:
+            ltable.add_row(
+                "GGUF Models",
+                f"{lr.gguf_file_count} file(s) · {_size_label(lr.gguf_total_bytes)}",
+            )
+        sections.append(ltable)
+
+    pm = ops.package_manager
+    if pm.present:
+        sections.append(_heading("Package Manager & Hygiene", theme))
+        ptable = Table(box=None, show_header=False, padding=(0, 2))
+        ptable.add_column("Key", style=theme.ui_label)
+        ptable.add_column("Value", style=theme.banner_text)
+        if pm.tools_facts_present or pm.tools_facts_corrupt:
+            corrupt = " · ⚠ facts.corrupt present" if pm.tools_facts_corrupt else ""
+            ptable.add_row("Tool Facts", f"{pm.tools_facts_count} tool(s){corrupt}")
+        if pm.install_count or pm.env_count:
+            ptable.add_row(
+                "Installs & Envs",
+                f"{pm.install_count} install(s) · {pm.env_count} env(s) · "
+                f"{_approx_size(pm.env_total_bytes, pm.env_bytes_truncated)}",
+            )
+        if pm.partials_files or pm.sandboxes_backend_count:
+            ptable.add_row(
+                "Partials & Sandboxes",
+                f"{pm.partials_files} partial(s) ({_size_label(pm.partials_bytes)}) · "
+                f"{pm.sandboxes_backend_count} sandbox backend(s) ({_size_label(pm.sandboxes_bytes)})",
+            )
+        if pm.pastes_count or pm.pastes_pending_count:
+            ptable.add_row(
+                "Pastes",
+                f"{pm.pastes_count} file(s) ({_size_label(pm.pastes_bytes)}) · "
+                f"{pm.pastes_pending_count} pending ({pm.pastes_expired_pending_count} expired)",
+            )
+        if pm.scratch_prune_stuck:
+            ptable.add_row(
+                "Scratch Prune",
+                f"⚠ stuck ({fmt_age_seconds(pm.scratch_prune_stuck_age_seconds)} ago)",
+            )
+        if pm.incomplete_backup_count:
+            ptable.add_row(
+                "Incomplete Backups",
+                f"{pm.incomplete_backup_count} file(s) ({_size_label(pm.incomplete_backup_bytes)})",
+            )
+        sections.append(ptable)
+
     if no_artifacts:
         sections.append(Text("\n  No operations artifacts found\n", style=theme.banner_dim))
 
@@ -472,6 +536,8 @@ def _has_no_artifacts(ops: OperationsState, state: DashboardState | None = None)
         and not ops.fleet_relay.connections_present
         and not ops.fleet_relay.relay_present
         and not ops.fleet_relay.live_delivery_present
+        and not ops.local_runtime.present
+        and not ops.package_manager.present
         and (state is None or (not state.logs.health and not _disk_has_readout(state.disk)))
     )
 
@@ -1107,6 +1173,7 @@ def _disk_has_readout(disk: DiskUsageState) -> bool:
         or disk.pruned_cache_files
         or disk.spillover_cache_files
         or disk.plugin_data_bytes
+        or disk.gguf_models_bytes
         or disk.cache_hogs
         or disk.state_db_wal_bytes
         or disk.databases
@@ -1160,6 +1227,8 @@ def _disk_table(ops: OperationsState, disk: DiskUsageState, theme: Theme) -> Tab
             "Plugin Data",
             _approx_size(disk.plugin_data_bytes, disk.plugin_data_truncated),
         )
+    if disk.gguf_models_bytes:
+        table.add_row("GGUF Models", _size_label(disk.gguf_models_bytes))
     for hog in disk.cache_hogs:
         table.add_row(
             escape(f"cache/{hog.name}"),

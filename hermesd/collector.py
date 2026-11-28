@@ -202,6 +202,7 @@ from hermesd.collect.kanban import (
     _read_kanban_notify,
     _read_kanban_state,
 )
+from hermesd.collect.local_runtime import _read_local_runtime, _read_package_manager
 from hermesd.collect.logs import (
     _ERROR_LOG_TAIL_LINES,
     _LOG_LINE_PATTERN,
@@ -551,6 +552,8 @@ _PROCESS_MARKER_FIELDS = (
     "process_marker_watchdog",
 )
 _FLEET_RELAY_FIELDS = ("fleet_relay",)
+_LOCAL_RUNTIME_FIELDS = ("local_runtime",)
+_PACKAGE_MANAGER_FIELDS = ("package_manager",)
 # skills/.hub — the fields the `skills_hub` source owns on SkillsMemory.
 _SKILLS_HUB_FIELDS = ("hub_lock_present", "hub_installed_count", "hub_quarantine_count")
 # skills/.hub/quarantine/ listing bound: one entry per quarantined skill.
@@ -1707,6 +1710,24 @@ class Collector:
                 lambda: results["operations"],
                 fallback=lambda: self._last_source_fields(
                     "fleet_relay", results["operations"], _FLEET_RELAY_FIELDS
+                ),
+            ),
+            _SourceSpec(
+                "operations",
+                "local_runtime",
+                lambda: self._with_local_runtime(results["operations"]),
+                lambda: results["operations"],
+                fallback=lambda: self._last_source_fields(
+                    "local_runtime", results["operations"], _LOCAL_RUNTIME_FIELDS
+                ),
+            ),
+            _SourceSpec(
+                "operations",
+                "package_manager",
+                lambda: self._with_package_manager(results["operations"]),
+                lambda: results["operations"],
+                fallback=lambda: self._last_source_fields(
+                    "package_manager", results["operations"], _PACKAGE_MANAGER_FIELDS
                 ),
             ),
             # Eighth writer of `operations`: the live delegation manifests are a
@@ -3905,6 +3926,17 @@ class Collector:
         ticker_error, ticker_error_age = _cron_ticker_last_error(cron_dir, now=now, root=root)
         catch_up_count, catch_up_recorded = _cron_catch_up_occurrences(cron_dir, root)
         catch_up_missed, catch_up_missed_set = _cron_catch_up_policy(cron_cfg)
+        disk_free_bytes: int | None = None
+        statvfs = getattr(os, "statvfs", None)
+        if statvfs is not None:
+            stat_target = (
+                cron_dir if _exists_strict(cron_dir) and _safe_child_path(cron_dir, root) else root
+            )
+            if _exists_strict(stat_target):
+                with contextlib.suppress(OSError):
+                    vfs = statvfs(stat_target)
+                    disk_free_bytes = int(vfs.f_frsize) * int(vfs.f_bavail)
+        disk_low_space = disk_free_bytes is not None and disk_free_bytes < 100 * 1024 * 1024
         return CronState(
             last_tick_ago_seconds=last_tick,
             ticker_heartbeat_age_seconds=heartbeat_age,
@@ -3937,6 +3969,8 @@ class Collector:
             ),
             chronos_jwks_configured=bool(_as_dict(cron_cfg.get("chronos")).get("nas_jwks_url")),
             suggestion_count=_cron_suggestion_count(cron_dir),
+            disk_free_bytes=disk_free_bytes,
+            disk_low_space=disk_low_space,
             jobs=jobs,
         )
 
@@ -4991,6 +5025,33 @@ class Collector:
                 "fleet_relay": _read_fleet_relay(
                     root_home=root_home,
                     profile_home=profile_home,
+                    now=self._clock(),
+                    read_json=self._read_json_cached,
+                )
+            }
+        )
+
+    def _with_local_runtime(self, operations: OperationsState) -> OperationsState:
+        """Read ROOT ``runtimes/llamacpp/`` & ``local_runtime.*`` config."""
+        return operations.model_copy(
+            update={
+                "local_runtime": _read_local_runtime(
+                    self._paths.shared_path(),
+                    cfg=self._read_yaml_cached(),
+                    pid_exists=self._pid_exists,
+                    read_json=self._read_json_cached,
+                )
+            }
+        )
+
+    def _with_package_manager(self, operations: OperationsState) -> OperationsState:
+        """Read ROOT ``tools/facts*``, ``installs/``, ``cache/partials/`` and PROFILE
+        ``sandboxes/``, ``pastes/``, ``cache/scratch/.prune_stuck.json``, ``backups/*.incomplete.zip``."""
+        return operations.model_copy(
+            update={
+                "package_manager": _read_package_manager(
+                    root_home=self._paths.shared_path(),
+                    profile_home=self._paths.profile_path(),
                     now=self._clock(),
                     read_json=self._read_json_cached,
                 )
@@ -6295,6 +6356,12 @@ class Collector:
             (
                 "default.plugins",
                 self._paths.shared_path("logs", "default-plugins.log"),
+                _LOG_TAIL_LINES,
+                root,
+            ),
+            (
+                "llama.server",
+                self._paths.shared_path("logs", "llama-server.log"),
                 _LOG_TAIL_LINES,
                 root,
             ),

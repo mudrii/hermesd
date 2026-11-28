@@ -67,6 +67,7 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
         Text("\n"),
         *_background_processes_section(state, theme),
         Text("\n"),
+        *_pm_tools_section(state, theme),
         *_checkpoints_section(state, theme),
     ]
 
@@ -147,6 +148,18 @@ def _toolset_availability_lines(state: DashboardState, theme: Theme) -> list[Ren
         line.append(f" · {' · '.join(configured)}", style=theme.banner_dim)
     line.append("\n")
     return [line]
+
+
+def _pm_tools_section(state: DashboardState, theme: Theme) -> list[RenderableType]:
+    pm = state.operations.package_manager
+    if not (pm.tools_facts_present or pm.tools_facts_corrupt):
+        return []
+    header = section_heading("Managed Tool Facts", theme, leading_blank=False)
+    line = Text(f"  {pm.tools_facts_count} managed tool(s) recorded", style=theme.banner_text)
+    if pm.tools_facts_corrupt:
+        line.append("  ⚠ tools/facts.corrupt present", style=theme.ui_warn)
+    line.append("\n")
+    return [header, line]
 
 
 def _background_processes_section(state: DashboardState, theme: Theme) -> list[RenderableType]:
