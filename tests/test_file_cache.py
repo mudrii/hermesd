@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+import hermesd.file_cache as file_cache
 from hermesd.file_cache import _MAX_PARSED_FILE_BYTES, LastGoodFileCache
 
 
@@ -351,35 +352,31 @@ def test_file_grown_past_cap_between_stat_and_read_is_rejected(tmp_path, monkeyp
 
 
 def test_file_swapped_mid_read_is_not_cached_under_stale_mtime(tmp_path, monkeypatch):
-    """A post-read mtime mismatch must drop the read instead of caching it."""
+    """Given a same-size mtime-only file update during a read, keep last-good data until stable."""
     cache = LastGoodFileCache()
     path = tmp_path / "data.json"
     path.write_text(json.dumps({"v": 1}))
     assert cache.read_json_mapping(path) == {"v": 1}
 
+    base_ns = path.stat().st_mtime_ns
     path.write_text(json.dumps({"v": 2}))
-    real_stat = Path.stat
-    stat_calls = 0
+    os.utime(path, ns=(base_ns + 1_000_000, base_ns + 1_000_000))
+    load_json = file_cache._load_json
 
-    def swapped_stat(self: Path, *args, **kwargs) -> os.stat_result:
-        nonlocal stat_calls
-        result = real_stat(self, *args, **kwargs)
-        if self == path:
-            stat_calls += 1
-            if stat_calls == 2:
-                return _clone_stat(
-                    result,
-                    st_mtime=result.st_mtime,
-                    st_mtime_ns=result.st_mtime_ns + 1_000_000,
-                )
-        return result
+    def read_then_update(source: Path) -> object:
+        value = load_json(source)
+        # Same 8-byte payload size with bumped mtime verifies mtime-only swap detection
+        # without depending on coarse filesystem timestamp ticks or size changes.
+        source.write_text(json.dumps({"v": 3}))
+        os.utime(source, ns=(base_ns + 2_000_000, base_ns + 2_000_000))
+        return value
 
-    monkeypatch.setattr(Path, "stat", swapped_stat)
+    monkeypatch.setattr(file_cache, "_load_json", read_then_update)
     assert cache.read_json_mapping(path) == {"v": 1}
     assert cache.last_read_was_stale(path) is True
 
     monkeypatch.undo()
-    assert cache.read_json_mapping(path) == {"v": 2}
+    assert cache.read_json_mapping(path) == {"v": 3}
 
 
 def test_file_just_under_the_cap_still_loads(tmp_path):

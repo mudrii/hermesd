@@ -106,7 +106,12 @@ _TASK_RUN_SELECT_COLUMNS = (
 
 
 def _read_kanban_state(
-    db_path: Path, base_state: KanbanState, *, now: float, resolved: bool = False
+    db_path: Path,
+    base_state: KanbanState,
+    *,
+    now: float,
+    resolved: bool = False,
+    protected_home: Path | None = None,
 ) -> KanbanState:
     """Board state from kanban.db.
 
@@ -114,7 +119,9 @@ def _read_kanban_state(
     database (the collector copies it once per refresh and points every reader
     at the same file), so the sidecar check must not run again.
     """
-    with _connect_readonly_sqlite(db_path, resolved=resolved) as conn:
+    with _connect_readonly_sqlite(
+        db_path, resolved=resolved, protected_home=protected_home
+    ) as conn:
         conn.row_factory = sqlite3.Row
         task_cols = _table_columns(conn, "tasks")
         selected_task_cols = ", ".join(_select_columns(task_cols, _TASK_SELECT_COLUMNS)) or "id"
@@ -187,8 +194,11 @@ def _read_kanban_board_summary(
     claim_ttl_seconds: int,
     now: float,
     resolved: bool = False,
+    protected_home: Path | None = None,
 ) -> KanbanBoardSummary:
-    with _connect_readonly_sqlite(db_path, resolved=resolved) as conn:
+    with _connect_readonly_sqlite(
+        db_path, resolved=resolved, protected_home=protected_home
+    ) as conn:
         conn.row_factory = sqlite3.Row
         return KanbanBoardSummary(
             slug=slug,
@@ -550,10 +560,16 @@ def _read_kanban_notify_fields(
 
 
 def _read_kanban_notify(
-    db_path: Path, *, known_profiles: frozenset[str] | None, resolved: bool = False
+    db_path: Path,
+    *,
+    known_profiles: frozenset[str] | None,
+    resolved: bool = False,
+    protected_home: Path | None = None,
 ) -> dict[str, Any]:
     """kanban_notify_subs reads; {} on a pre-subs schema, errors propagate so
     the kanban_notify source fails to its last-good value."""
-    with _connect_readonly_sqlite(db_path, resolved=resolved) as conn:
+    with _connect_readonly_sqlite(
+        db_path, resolved=resolved, protected_home=protected_home
+    ) as conn:
         conn.row_factory = sqlite3.Row
         return _read_kanban_notify_fields(conn, known_profiles=known_profiles)

@@ -49,9 +49,15 @@ def _check(condition: object, message: str) -> None:
         raise SystemExit(message)
 
 
-def hermesd(*args: str, home: Path | None = None) -> subprocess.CompletedProcess[str]:
+def hermesd(
+    *args: str, home: Path | None = None, console_script: bool = False
+) -> subprocess.CompletedProcess[str]:
     """Run the installed CLI from an isolated cwd, never the source tree."""
-    command = [sys.executable, "-I", "-m", "hermesd"]
+    command = (
+        [str(Path(sys.executable).with_name("hermesd"))]
+        if console_script
+        else [sys.executable, "-I", "-m", "hermesd"]
+    )
     if home is not None:
         command += ["--hermes-home", str(home)]
     with tempfile.TemporaryDirectory(prefix="hermesd-smoke-cwd-") as working_directory:
@@ -147,6 +153,23 @@ def check_missing_home(home: Path) -> None:
     _check(not result.stdout, f"missing home: unexpected output: {result.stdout!r}")
     _check("does not exist" in result.stderr, f"missing home: wrong error: {result.stderr!r}")
     _check(not home.exists(), "missing home: hermesd created the absent home")
+
+
+def check_export_error(home: Path) -> None:
+    """An installed console script reports a failed export in one line."""
+    parent = home.parent / "regular-file"
+    parent.write_text("keep me", encoding="utf-8")
+    output = parent / "snapshot.txt"
+    for console_script in (False, True):
+        result = hermesd("--snapshot-file", str(output), home=home, console_script=console_script)
+        _check(result.returncode == 1, f"failed export: unexpected exit {result.returncode}")
+        errors = result.stderr.splitlines()
+        _check(
+            len(errors) == 1 and errors[0].startswith("Error: "),
+            f"failed export: expected one error line, got {result.stderr!r}",
+        )
+        _check(not result.stdout, "failed export: unexpected output")
+    _check(parent.read_text(encoding="utf-8") == "keep me", "failed export changed its parent")
 
 
 def check_snapshots(home: Path, label: str, *, populated: bool) -> None:
@@ -259,7 +282,9 @@ def main() -> int:
         populated_home = build_home(root / "populated", populated=True)
         with _populated_wal_db(populated_home, populated=True):
             check_snapshots(populated_home, "populated home", populated=True)
-        check_snapshots(build_home(root / "empty", populated=False), "empty home", populated=False)
+        empty_home = build_home(root / "empty", populated=False)
+        check_snapshots(empty_home, "empty home", populated=False)
+        check_export_error(empty_home)
 
     print(f"installed smoke OK: hermesd {version} (text/JSON snapshots, panels, read-only)")
     return 0

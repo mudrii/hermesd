@@ -10,7 +10,6 @@ from rich.table import Table
 from rich.text import Text
 
 from hermesd.models import (
-    AUTHORITATIVE_COST_STATUSES,
     ActiveSurface,
     DashboardState,
     GatewayHygieneState,
@@ -546,7 +545,7 @@ def _session_display_name(session: SessionInfo) -> str:
 
 def _is_cost_authoritative(session: SessionInfo) -> bool:
     """True when the session's displayed cost is provider-billed/authoritative."""
-    return session.actual_cost_usd > 0 or session.cost_status in AUTHORITATIVE_COST_STATUSES
+    return session.has_authoritative_cost
 
 
 def _display_cost(session: SessionInfo) -> float:

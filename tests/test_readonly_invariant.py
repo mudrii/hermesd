@@ -12,7 +12,10 @@ from __future__ import annotations
 import hashlib
 import os
 import sqlite3
+import tempfile
 from pathlib import Path
+
+import pytest
 
 from hermesd.app import DashboardApp
 from hermesd.collector import Collector
@@ -139,10 +142,18 @@ def _open_live_wal_db(db_path: Path, ddl_and_dml: str) -> sqlite3.Connection:
     return conn
 
 
-def test_live_wal_databases_do_not_mutate_hermes_home(tmp_path: Path):
+@pytest.mark.parametrize("temp_inside_home", [False, True])
+def test_live_wal_databases_do_not_mutate_hermes_home(
+    tmp_path: Path, monkeypatch, temp_inside_home
+):
     """All SQLite stores read cleanly with live open WAL writers and zero mutations."""
     home = tmp_path / "hermes-wal"
     home.mkdir()
+    if temp_inside_home:
+        staging = home / "configured-tmp"
+        staging.mkdir()
+        monkeypatch.setenv("TMPDIR", str(staging))
+        monkeypatch.setattr(tempfile, "tempdir", None)
     conns: list[sqlite3.Connection] = []
     try:
         conns.append(
@@ -262,6 +273,7 @@ def test_live_wal_databases_do_not_mutate_hermes_home(tmp_path: Path):
             assert state.operations.api_runs.db_present is True
             assert state.cron_executions.db_present is True
             assert state.cron_deliveries.db_present is True
+            assert _manifest(home) == before
         finally:
             collector.close()
 
@@ -277,11 +289,14 @@ def test_live_wal_databases_do_not_mutate_hermes_home(tmp_path: Path):
             conn.close()
 
 
-def test_profiled_collector_does_not_mutate_root_or_profile_home(tmp_path: Path):
+def test_profiled_collector_does_not_mutate_root_or_profile_home(tmp_path: Path, monkeypatch):
     """Profile-scoped collection never writes to root or profile directories."""
     root = tmp_path / "hermes-profiled"
     profile = root / "profiles" / "coding"
     (profile / "logs").mkdir(parents=True)
+    scratch = root / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
     (root / "config.yaml").write_text("model:\n  default: gpt-4o\n", encoding="utf-8")
     (profile / "logs" / "agent.log").write_text(
         "2026-11-28 00:00:00 INFO agent started\n", encoding="utf-8"
@@ -314,6 +329,7 @@ def test_profiled_collector_does_not_mutate_root_or_profile_home(tmp_path: Path)
             state = collector.collect()
             collector.collect()
             assert [s.session_id for s in state.sessions] == ["sp1"]
+            assert _manifest(root) == before
         finally:
             collector.close()
 

@@ -15,7 +15,7 @@ import json
 import os
 import socket
 import sqlite3
-import subprocess  # noqa: F401  # re-exported: tests patch hermesd.collector.subprocess.run
+import subprocess  # also re-exported: tests patch hermesd.collector.subprocess.run
 import threading
 import time
 import tomllib
@@ -271,6 +271,7 @@ from hermesd.collect.sessions import (
     _read_session_coordination_rows,
     _read_session_tools,
     _resolved_session_cost,
+    _session_cost_is_reported,
     _session_lease_fields,
     _SessionCoordinationRows,
     _summarize_breakdown,
@@ -351,6 +352,7 @@ from hermesd.models import (
     MigrationState,
     ModelCacheSummary,
     ModelUsage,
+    ModelUsageTotals,
     OperationsState,
     PluginActivation,
     PluginInfo,
@@ -716,6 +718,8 @@ class _ModelUsageBundle:
     all_time: tuple[ModelUsage, ...] = ()
     last_24h: tuple[ModelUsage, ...] = ()
     last_7d: tuple[ModelUsage, ...] = ()
+    totals_24h: ModelUsageTotals | None = None
+    totals_7d: ModelUsageTotals | None = None
 
 
 _EMPTY_MODEL_USAGE_BUNDLE = _ModelUsageBundle()
@@ -754,6 +758,18 @@ def _model_usage_from_rows(rows: list[dict[str, Any]]) -> tuple[ModelUsage, ...]
             last_seen=_coerce_float(row.get("last_seen")),
         )
         for row in rows
+    )
+
+
+def _model_usage_totals(rows: list[dict[str, Any]]) -> ModelUsageTotals | None:
+    if not rows:
+        return ModelUsageTotals()
+    first = rows[0]
+    if "window_model_count" not in first or "window_token_count" not in first:
+        return None
+    return ModelUsageTotals(
+        model_count=_coerce_int(first.get("window_model_count")),
+        token_count=_coerce_int(first.get("window_token_count")),
     )
 
 
@@ -927,7 +943,11 @@ class Collector:
             # symlink swaps on every (re)connect, not just at startup. Confine
             # the active profile's state.db strictly to profile_home so a
             # symlink into a sibling profile is refused.
-            db_factory = functools.partial(HermesDB, allowed_root=self._paths.profile_home)
+            db_factory = functools.partial(
+                HermesDB,
+                allowed_root=self._paths.profile_home,
+                protected_home=self._paths.root_home,
+            )
         self._db_factory = db_factory
         self._db = db_factory(self._paths.profile_path("state.db"))
         self._env = env if env is not None else os.environ
@@ -1014,6 +1034,7 @@ class Collector:
         # MEMORY.md / USER.md / SOUL.md is not re-read on every tick.
         self._derived_file_cache: dict[str, tuple[tuple[str, int, int] | None, Any]] = {}
         self._kanban_board_errors: list[str] = []
+        self._checkpoint_errors: list[str] = []
         # telemetry/shared_metrics/metrics.sqlite3 readout keyed on the db+WAL
         # signature, so an idle store is not re-queried every refresh.
         self._shared_metrics_cache: tuple[_DbSourceSignature, dict[str, Any]] | None = None
@@ -1749,6 +1770,7 @@ class Collector:
         )
 
         self._kanban_board_errors = []
+        self._checkpoint_errors = []
         pass_good: dict[str, Any] = {}
         for spec in specs:
             # close() sets _closing before it queues for the collect lock, so a
@@ -1765,6 +1787,8 @@ class Collector:
                 pass_good[spec.source_name] = results[spec.field]
         if self._kanban_board_errors:
             health.mark_failed("kanban", "; ".join(self._kanban_board_errors))
+        if self._checkpoint_errors:
+            health.mark_failed("checkpoints", "; ".join(self._checkpoint_errors))
         # Advance each source's last-good baseline only when that source
         # succeeded this pass; a failed source's fallback/default value must
         # never become the next pass's baseline. Kanban board errors are
@@ -1782,6 +1806,8 @@ class Collector:
                 "model_usage_all": list(model_usage.all_time),
                 "model_usage_24h": list(model_usage.last_24h),
                 "model_usage_7d": list(model_usage.last_7d),
+                "model_usage_24h_totals": model_usage.totals_24h,
+                "model_usage_7d_totals": model_usage.totals_7d,
             }
         )
         health_summary = HealthSummary(
@@ -1944,16 +1970,23 @@ class Collector:
             return {}
         return self._read_json_cached(path)
 
-    def _read_json_reporting_stale(self, path: Path) -> JsonMapping:
-        """Read a JSON mapping, raising when the file cache had to serve last-good.
+    def _read_json_reporting_stale(
+        self, path: Path, *, allow_unparsed: bool = False
+    ) -> JsonMapping:
+        """Read a JSON mapping, distinguishing a failed read from a missing file.
 
         Silently reusing the cached value would leave a corrupt source invisible
         in ``health.failed_sources``; raising names the source while the caller's
         fallback still preserves the cached data.
         """
         data = self._read_json_cached(path)
-        if self._file_cache.last_read_was_stale(path):
-            raise RuntimeError(f"{path.name} is unreadable; keeping last-good values")
+        failed = (
+            self._file_cache.last_read_was_stale(path)
+            if allow_unparsed
+            else self._file_cache.last_read_failed(path)
+        )
+        if failed:
+            raise RuntimeError(f"{path.name} is unreadable")
         return data
 
     def _read_json_list_cached(self, path: Path) -> JsonObjectList:
@@ -2478,7 +2511,7 @@ class Collector:
         ):
             return MigrationState()
         return _migration_state(
-            self._read_json_reporting_stale(path),
+            self._read_json_reporting_stale(path, allow_unparsed=True),
             now=self._clock(),
             cfg=self._read_yaml_reporting_stale(),
             gateway=gateway,
@@ -2585,6 +2618,7 @@ class Collector:
                 cache_write_tokens=_coerce_int(r.get("cache_write_tokens")),
                 reasoning_tokens=_coerce_int(r.get("reasoning_tokens")),
                 estimated_cost_usd=_resolved_session_cost(r),
+                cost_is_estimated=not _session_cost_is_reported(r),
                 api_call_count=_coerce_int(r.get("api_call_count")),
                 cwd=str(r.get("cwd") or ""),
                 # Strict, like every other flag read from a DB row: INTEGER
@@ -2647,6 +2681,8 @@ class Collector:
             all_time=_model_usage_from_rows(usage["all"]),
             last_24h=_model_usage_from_rows(usage["24h"]),
             last_7d=_model_usage_from_rows(usage["7d"]),
+            totals_24h=_model_usage_totals(usage["24h"]),
+            totals_7d=_model_usage_totals(usage["7d"]),
         )
 
     def _collect_active_surfaces(self) -> _ActiveSurfaceReadout:
@@ -3156,6 +3192,8 @@ class Collector:
 
     def _collect_config(self) -> ConfigSummary:
         cfg = self._read_yaml_reporting_stale()
+        if self._file_cache.last_read_failed(self._paths.shared_path("config.yaml")):
+            raise RuntimeError("config.yaml is unreadable")
         if not cfg:
             # A config.yaml that parses to nothing after a good read is a
             # truncated or emptied write, not a real "no configuration": fail
@@ -3503,7 +3541,9 @@ class Collector:
             return CronDeliveryQueueState()
         if not _safe_child_path(db_path, self._paths.root_home) or not db_path.is_file():
             raise RuntimeError("cron/deliveries.db replaced by unsafe path")
-        return _read_cron_delivery_queue(db_path, now=self._clock())
+        return _read_cron_delivery_queue(
+            db_path, now=self._clock(), protected_home=self._paths.root_home
+        )
 
     def _collect_cron_bot_chat(self) -> CronBotChatState:
         """Deferred Bot Chat receipts under ``cron/bot_chat_pending/``.
@@ -3630,7 +3670,7 @@ class Collector:
             if owner is not None:
                 owner.cleanup()
             del self._kanban_snapshots[db_path]
-        snapshot = _snapshot_wal_if_present(db_path)
+        snapshot = _snapshot_wal_if_present(db_path, protected_home=self._paths.root_home)
         if snapshot is None:
             self._kanban_snapshots[db_path] = (key, db_path, None)
             return db_path, False
@@ -3669,6 +3709,7 @@ class Collector:
                 base_state,
                 now=self._clock(),
                 resolved=snapshotted,
+                protected_home=self._paths.root_home,
             )
         )
 
@@ -3745,6 +3786,7 @@ class Collector:
                         claim_ttl_seconds=state.claim_ttl_seconds,
                         now=self._clock(),
                         resolved=snapshotted,
+                        protected_home=self._paths.root_home,
                     )
                 except (sqlite3.Error, OSError) as exc:
                     self._kanban_board_errors.append(
@@ -3784,6 +3826,7 @@ class Collector:
                 read_path,
                 known_profiles=self._kanban_notifier_profile_names(),
                 resolved=snapshotted,
+                protected_home=self._paths.root_home,
             )
         )
 
@@ -3956,7 +3999,7 @@ class Collector:
             if last is not None and last.response_store_present:
                 raise RuntimeError("response_store.db replaced by unsafe path")
             return operations
-        with _connect_readonly_sqlite(db_path) as conn:
+        with _connect_readonly_sqlite(db_path, protected_home=self._paths.root_home) as conn:
             conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
             return operations.model_copy(
                 update={
@@ -3983,7 +4026,7 @@ class Collector:
             if last is not None and last.verification_db_present:
                 raise RuntimeError("verification_evidence.db replaced by unsafe path")
             return operations
-        with _connect_readonly_sqlite(db_path) as conn:
+        with _connect_readonly_sqlite(db_path, protected_home=self._paths.root_home) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
             return _read_verification_evidence(conn, operations)
@@ -4055,7 +4098,7 @@ class Collector:
             if last is not None and last.projects_db_present:
                 raise RuntimeError("projects.db replaced by unsafe path")
             return operations
-        with _connect_readonly_sqlite(db_path) as conn:
+        with _connect_readonly_sqlite(db_path, protected_home=self._paths.root_home) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
             return _read_projects_state(conn, operations, self._paths)
@@ -4305,7 +4348,7 @@ class Collector:
             if last is not None and last.hosted_rooms.db_present:
                 raise RuntimeError("shared-state.db replaced by unsafe path")
             return operations
-        with _connect_readonly_sqlite(db_path) as conn:
+        with _connect_readonly_sqlite(db_path, protected_home=self._paths.root_home) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
             hosted_rooms = _read_hosted_rooms(
@@ -4343,7 +4386,7 @@ class Collector:
             if last is not None and last.api_runs.db_present:
                 raise RuntimeError("runs_idempotency.db replaced by unsafe path")
             return operations
-        with _connect_readonly_sqlite(db_path) as conn:
+        with _connect_readonly_sqlite(db_path, protected_home=self._paths.root_home) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
             api_runs = _read_api_runs(
@@ -4942,7 +4985,7 @@ class Collector:
         if cached is not None and signature is not None and cached[0] == signature:
             readout = cached[1]
         else:
-            with _connect_readonly_sqlite(path) as conn:
+            with _connect_readonly_sqlite(path, protected_home=self._paths.root_home) as conn:
                 readout = shared_metrics_readout(conn)
             self._shared_metrics_cache = (signature, readout) if signature is not None else None
         return current.model_copy(update={"shared_metrics_present": True, **readout})
@@ -5296,11 +5339,20 @@ class Collector:
         ):
             return []
 
+        prior_by_id = {
+            cp.repo_id: cp for cp in (self._last_good_by_source.get("checkpoints") or ())
+        }
         checkpoints: list[CheckpointInfo] = []
         for repo_dir in sorted(islice(checkpoints_dir.iterdir(), _BOUNDED_SCAN_LIMIT)):
             if repo_dir.is_symlink() or not repo_dir.is_dir():
                 continue
-            checkpoints.append(self._summarize_checkpoint(repo_dir))
+            try:
+                checkpoints.append(self._summarize_checkpoint(repo_dir))
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                self._checkpoint_errors.append(f"{repo_dir.name}: {_safe_exception_text(exc)}")
+                cached = prior_by_id.get(repo_dir.name)
+                if cached is not None:
+                    checkpoints.append(cached)
         return checkpoints
 
     def _summarize_checkpoint(self, repo_dir: Path) -> CheckpointInfo:
@@ -5322,6 +5374,11 @@ class Collector:
         # Two git subprocesses per repo per tick dominate a collect pass; the
         # answer only changes when the repo's refs change.
         key = str(repo_dir)
+        head_path = repo_dir / "HEAD"
+        if head_path.is_symlink():
+            raise OSError(f"Refusing to inspect symlinked checkpoint HEAD: {head_path}")
+        if not _exists_strict(head_path):
+            return 0, None, ""
         signature = _git_ref_signature(repo_dir)
         cached = self._checkpoint_summary_cache.get(key)
         if cached is not None and cached[0] == signature:
@@ -5652,7 +5709,9 @@ class Collector:
         db = (
             self._custom_db_factory(db_path)
             if self._custom_db_factory is not None
-            else HermesDB(db_path, allowed_root=db_path.parent)
+            else HermesDB(
+                db_path, allowed_root=db_path.parent, protected_home=self._paths.root_home
+            )
         )
         try:
             session_count = db.read_session_count()

@@ -9,6 +9,7 @@ import os
 import re
 import sqlite3
 import time
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -35,6 +36,33 @@ from tests.test_collector_operations import (
     create_projects_db_tables,
     create_verification_evidence_db_tables,
 )
+
+
+def test_running_profile_keeps_its_data_when_its_directory_is_relinked(hermes_home: Path):
+    """Given a changed profile directory, a running dashboard keeps only its last-good rows."""
+    profiles = hermes_home / "profiles"
+    selected = profiles / "coding"
+    other = profiles / "research"
+    selected.mkdir(parents=True)
+    other.mkdir()
+    _write_minimal_state_db(selected / "state.db", "coding-session", "cli")
+    _write_minimal_state_db(other / "state.db", "research-session", "cli")
+
+    with closing(Collector(hermes_home, profile_name="coding")) as collector:
+        assert [s.session_id for s in collector.collect().sessions] == ["coding-session"]
+
+        original = selected.rename(profiles / "coding-saved")
+        selected.symlink_to(other, target_is_directory=True)
+        degraded = collector.collect()
+        assert "sessions" in degraded.health.failed_sources
+        assert [s.session_id for s in degraded.sessions] == ["coding-session"]
+
+        selected.unlink()
+        original.rename(selected)
+        for _ in range(4):
+            recovered = collector.collect()
+        assert "sessions" not in recovered.health.failed_sources
+        assert [s.session_id for s in recovered.sessions] == ["coding-session"]
 
 
 def test_summarize_profile_uses_session_count_reader(hermes_home: Path):

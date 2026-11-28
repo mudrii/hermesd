@@ -145,23 +145,9 @@ def resolve_profile_name(args: argparse.Namespace) -> str | None:
 
 
 def _snapshot_file_inside_hermes_home(snapshot_file: Path, hermes_home: Path) -> bool:
-    output_path = snapshot_file.expanduser().resolve(strict=False)
-    home_path = hermes_home.expanduser().resolve(strict=False)
-    if output_path == home_path or output_path.is_relative_to(home_path):
-        return True
-    # Path strings miss aliases of the same directory (case-insensitive
-    # filesystems: $d/HOME is $d/home), so compare existing ancestors by identity.
-    try:
-        home_stat = home_path.stat()
-    except OSError:
-        return False
-    for ancestor in (output_path, *output_path.parents):
-        try:
-            if os.path.samestat(ancestor.stat(), home_stat):
-                return True
-        except OSError:
-            continue
-    return False
+    from hermesd.collect.common import _path_is_within
+
+    return _path_is_within(snapshot_file.expanduser(), hermes_home.expanduser())
 
 
 def _write_snapshot_file(output_path: Path, snapshot_text: str) -> None:
@@ -268,9 +254,14 @@ def main(argv: list[str] | None = None) -> None:
     app.run()
 
 
-if __name__ == "__main__":  # pragma: no cover - exercised via subprocess test
+def cli() -> None:
+    """Run the command-line entry point with user-facing I/O errors."""
     try:
         main()
     except OSError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
+
+
+if __name__ == "__main__":  # pragma: no cover - exercised via subprocess test
+    cli()

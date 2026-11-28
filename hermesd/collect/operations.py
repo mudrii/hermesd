@@ -1399,11 +1399,9 @@ def _read_journal_mode(path: Path, *, raise_io_error: bool = False) -> tuple[str
     """``(mode, error)`` from SQLite header byte 18: 2 = WAL, 1 = rollback.
 
     Mirrors ``hermes_cli/doctor_platform.py:64-81``: the file is opened for
-    reading only and just its first 20 bytes are read — never through SQLite,
-    which would create ``-wal``/``-shm`` sidecars beside the monitored file.
-    hermesd holds no POSIX lock on these files (its own SQLite reads use
-    ``immutable=1`` or a private snapshot), so closing this descriptor cannot
-    drop one. When ``raise_io_error`` is True, transient open/read ``OSError``
+    reading only and just its first 20 bytes are read. This gives the source
+    mode directly even when a database connection would see a private snapshot.
+    When ``raise_io_error`` is True, transient open/read ``OSError``
     propagates so signature-cached callers do not poison their cache on a
     temporary ``PermissionError``.
     """

@@ -16,6 +16,8 @@ from hermesd.collect.common import (
     _DbSourceSignature,
     _exists_strict,
     _open_regular_file,
+    _path_is_within,
+    _resolve_path_or_oserror,
     _safe_child_path,
 )
 from hermesd.models import AUTHORITATIVE_COST_STATUSES
@@ -48,12 +50,20 @@ _MODEL_USAGE_WINDOWS: tuple[tuple[str, float | None], ...] = (
 
 
 class HermesDB:
-    def __init__(self, db_path: Path, allowed_root: Path | None = None):
+    def __init__(
+        self, db_path: Path, allowed_root: Path | None = None, *, protected_home: Path | None = None
+    ):
         self._path = db_path
-        # When set, _open_target re-validates on every (re)connect that the db
-        # path is not a symlink and still resolves under this root, closing the
-        # profile symlink TOCTOU window left by startup-only validation.
-        self._allowed_root = allowed_root
+        # Resolve the trust boundary once. Re-resolving it on open would let
+        # a replaced profile directory move the boundary along with state.db.
+        self._allowed_root: Path | None = None
+        self._allowed_root_error: OSError | None = None
+        if allowed_root is not None:
+            try:
+                self._allowed_root = _resolve_path_or_oserror(allowed_root)
+            except OSError as exc:
+                self._allowed_root_error = exc
+        self._protected_home = protected_home or self._allowed_root or db_path.parent
         # Guards the SQLite connection lifecycle and serializes reads against
         # the cached last-good result/version state below.
         self._lock = threading.RLock()
@@ -124,6 +134,9 @@ class HermesDB:
                 uri, uri=True, timeout=_SQLITE_TIMEOUT_SECONDS, check_same_thread=False
             )
             try:
+                # Keep SQLite temp B-trees in memory so large sorts/window
+                # queries never spill etilqs_* files into TMPDIR (~/.hermes).
+                conn.execute("PRAGMA temp_store = MEMORY")
                 # Opening SQLite is lazy: validate the schema before publishing
                 # the handle, so unreadable snapshots enter the normal
                 # stale-data/reconnect path immediately.
@@ -179,7 +192,7 @@ class HermesDB:
             self._snapshot_dir = None
 
     def _open_target(self) -> tuple[Path, bool]:
-        """Select an immutable source read or a private WAL snapshot.
+        """Select an immutable WAL-mode source or a private database snapshot.
 
         Returns the path to open and whether to open it ``immutable=1``.
 
@@ -188,23 +201,25 @@ class HermesDB:
         WAL databases so SQLite bookkeeping stays outside the Hermes home.
         The snapshot is reused until the source mtime changes.
         """
-        if self._allowed_root is not None and not _safe_child_path(self._path, self._allowed_root):
-            raise OSError(f"Refusing to open database outside allowed root: {self._path}")
+        if self._allowed_root_error is not None:
+            raise self._allowed_root_error
         _assert_regular_sqlite_file(self._path)
-        wal_path = self._path.with_name(f"{self._path.name}-wal")
+        db_path = _resolve_path_or_oserror(self._path)
+        if self._allowed_root is not None and not db_path.is_relative_to(self._allowed_root):
+            raise OSError(f"Refusing to open database outside allowed root: {self._path}")
+        wal_path = db_path.with_name(f"{db_path.name}-wal")
         if wal_path.is_symlink():
             raise OSError(f"Refusing to open database with unsafe SQLite WAL sidecar: {wal_path}")
         # _exists_strict, not Path.exists(): on Python 3.14 an unreadable -wal
         # would otherwise read as "no WAL" and silently route to immutable=1,
         # serving checkpoint-lagging data instead of failing the source.
-        if not _exists_strict(wal_path):
-            return self._path, True
-        return self._snapshot_wal_database(), False
-
-    def _snapshot_wal_database(self) -> Path:
-        snapshot_dir, snapshot_db = snapshot_wal_database(self._path, prefix="hermesd-state-")
+        if not _exists_strict(wal_path) and _sqlite_header_is_wal(db_path):
+            return db_path, True
+        snapshot_dir, snapshot_db = snapshot_wal_database(
+            db_path, prefix="hermesd-state-", protected_home=self._protected_home
+        )
         self._snapshot_dir = snapshot_dir
-        return snapshot_db
+        return snapshot_db, False
 
     def _source_signature(self) -> _DbSourceSignature | None:
         return _db_source_signature(self._path)
@@ -462,6 +477,16 @@ class HermesDB:
         actual_col = "actual_cost_usd" if "actual_cost_usd" in cols else "0"
         status_col = "cost_status" if "cost_status" in cols else "''"
         last_seen_expr = "MAX(last_seen)" if has_last_seen else "0"
+        # Window functions run over all groups before LIMIT. The two ranks
+        # count distinct models even when providers or tasks split their rows.
+        window_totals = (
+            "DENSE_RANK() OVER (ORDER BY COALESCE(model, '') ASC) "
+            "+ DENSE_RANK() OVER (ORDER BY COALESCE(model, '') DESC) - 1 AS window_model_count, "
+            f"TOTAL(COALESCE(SUM({input_col}), 0) + COALESCE(SUM({output_col}), 0)) "
+            "OVER () AS window_token_count, "
+            if cutoff is not None
+            else ""
+        )
         cur = conn.execute(
             f"SELECT model, {provider_col} AS provider, {task_col} AS task, "
             f"SUM({api_calls_col}) AS api_calls, "
@@ -489,6 +514,7 @@ class HermesDB:
             f"OR {status_col} IN ({_AUTHORITATIVE_COST_STATUS_SQL}) "
             f"THEN 1 ELSE 0 END) AS reported_row_count, "
             "COUNT(*) AS row_count, "
+            f"{window_totals}"
             f"{last_seen_expr} AS last_seen "
             f"FROM session_model_usage {where_clause}"
             f"GROUP BY model, {provider_col}, {task_col} "
@@ -580,18 +606,17 @@ class HermesDB:
                 self._last_message_search_stale = False
                 return self._cached_message_search_results
             try:
+                session_ids: set[str] = set()
                 if self._messages_fts_enabled(conn):
                     try:
                         session_ids = self._search_session_ids_by_fts(conn, normalized)
-                    except sqlite3.Error:
-                        session_ids = self._search_session_ids_by_like(conn, normalized)
-                    else:
-                        # FTS matches whole tokens, so a mid-token substring
-                        # legitimately misses; LIKE is what finds it.
-                        if not session_ids:
-                            session_ids = self._search_session_ids_by_like(conn, normalized)
-                else:
-                    session_ids = self._search_session_ids_by_like(conn, normalized)
+                    except sqlite3.Error as exc:
+                        # Interrupts clear SQLite's interrupt flag; propagate
+                        # immediately instead of launching a full LIKE scan.
+                        if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+                            raise
+                # Token matches do not cover substrings inside other sessions' tokens.
+                session_ids.update(self._search_session_ids_by_like(conn, normalized))
                 self._cached_message_search_query = normalized
                 self._cached_message_search_results = session_ids
                 self._cached_message_search_initialized = True
@@ -703,19 +728,22 @@ class HermesDB:
 
     def _search_session_ids_by_like(self, conn: sqlite3.Connection, query: str) -> set[str]:
         pattern = f"%{_escape_like_pattern(query.lower())}%"
-        # The OR pair must stay parenthesised: AND binds tighter, so an unbracketed
-        # active filter would only constrain the tool_name branch.
-        active_filter = (
-            " AND COALESCE(active, 1) = 1" if self._filters_inactive_messages(conn) else ""
-        )
+        columns = self._message_columns(conn)
+        matches = [
+            f"LOWER(COALESCE({column}, '')) LIKE ? ESCAPE '\\'"
+            for column in ("content", "tool_name")
+            if column in columns
+        ]
+        if not matches or "session_id" not in columns:
+            return set()
+        active_filter = " AND COALESCE(active, 1) = 1" if "active" in columns else ""
         cur = conn.execute(
             "SELECT DISTINCT session_id "
             "FROM messages "
-            "WHERE (LOWER(COALESCE(content, '')) LIKE ? ESCAPE '\\' "
-            "OR LOWER(COALESCE(tool_name, '')) LIKE ? ESCAPE '\\')"
+            f"WHERE ({' OR '.join(matches)})"
             f"{active_filter} "
             "LIMIT ?",
-            (pattern, pattern, _LIKE_SEARCH_LIMIT),
+            (*([pattern] * len(matches)), _LIKE_SEARCH_LIMIT),
         )
         return {str(row[0]) for row in cur.fetchall() if row[0]}
 
@@ -746,13 +774,14 @@ def _escape_like_pattern(query: str) -> str:
     return query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def readonly_sqlite_uri(path: Path, *, immutable: bool) -> str:
-    """The read-only SQLite URI for ``path``; ``immutable`` for sidecar-free sources.
+def _sqlite_header_is_wal(path: Path) -> bool:
+    with _open_regular_file(path) as handle:
+        header = handle.read(20)
+    return header.startswith(b"SQLite format 3\x00") and header[18:20] == b"\x02\x02"
 
-    ``immutable=1`` tells SQLite the file cannot change, so it takes no locks
-    and never creates ``-wal``/``-shm`` beside it; only valid when no WAL exists
-    (or for a private snapshot hermesd owns).
-    """
+
+def readonly_sqlite_uri(path: Path, *, immutable: bool) -> str:
+    """Use an immutable open for sidecar-free WAL sources and read-only for private copies."""
     suffix = "?mode=ro&immutable=1" if immutable else "?mode=ro"
     return f"{path.resolve().as_uri()}{suffix}"
 
@@ -786,15 +815,56 @@ def _copy_regular_file(src: Path, dst: Path) -> None:
         shutil.copyfileobj(reader, writer)
 
 
+def _assert_no_active_rollback_journal(db_path: Path) -> None:
+    journal = db_path.with_name(f"{db_path.name}-journal")
+    try:
+        with _open_regular_file(journal) as handle:
+            first_byte = handle.read(1)
+    except FileNotFoundError:
+        return
+    # SQLite invalidates retained PERSIST journals by zeroing the header.
+    if first_byte not in (b"", b"\x00"):
+        raise OSError(f"SQLite rollback journal is active: {db_path}")
+
+
+def _snapshot_temp_parent(protected_home: Path) -> Path:
+    # gettempdir() probes candidates by creating a file. Validate each path
+    # before passing it explicitly to TemporaryDirectory.
+    for candidate in (
+        tempfile.tempdir,
+        os.getenv("TMPDIR"),
+        os.getenv("TEMP"),
+        os.getenv("TMP"),
+        "/tmp",
+        "/var/tmp",
+    ):
+        if candidate:
+            try:
+                directory = Path(os.fsdecode(candidate)).resolve()
+                if (
+                    not _path_is_within(directory, protected_home)
+                    and directory.is_dir()
+                    and os.access(directory, os.W_OK | os.X_OK)
+                ):
+                    return directory
+            except (OSError, RuntimeError):
+                continue
+    raise OSError("No writable SQLite snapshot directory outside the Hermes home")
+
+
 def snapshot_wal_database(
-    db_path: Path, *, prefix: str
+    db_path: Path, *, prefix: str, protected_home: Path | None = None
 ) -> tuple[tempfile.TemporaryDirectory[str], Path]:
-    """Copy a WAL-mode database and its -wal sidecar into a fresh temp dir.
+    """Copy a database and any WAL sidecar into a private temporary directory.
 
     Returns the TemporaryDirectory (caller owns cleanup) and the snapshot db
     path. A missing -wal is allowed; a present one must resolve safely under
     db_path's directory or the snapshot is refused. -shm is not copied: SQLite
     rebuilds the wal-index from the WAL in the private snapshot directory.
+
+    An active rollback journal may correspond to uncommitted pages in the db
+    file. Reject the read before or after copying if a journal is active, and
+    verify the file's signature to catch a completed transaction racing the copy.
 
     The db and -wal are copied separately, so a checkpoint landing between
     the two copies would pair mismatched files. A checkpoint rewrites the db,
@@ -804,7 +874,9 @@ def snapshot_wal_database(
     meanwhile are harmless: SQLite ignores a torn tail by frame checksum, so a
     busy writer does not make every snapshot fail.
     """
-    snapshot_dir = tempfile.TemporaryDirectory(prefix=prefix)
+    snapshot_dir = tempfile.TemporaryDirectory(
+        prefix=prefix, dir=_snapshot_temp_parent(protected_home or db_path.parent)
+    )
     snapshot_root = Path(snapshot_dir.name)
     snapshot_db = snapshot_root / db_path.name
     wal_path = db_path.with_name(f"{db_path.name}-wal")
@@ -812,6 +884,7 @@ def snapshot_wal_database(
     try:
         for _attempt in range(_SNAPSHOT_ATTEMPTS):
             before = _snapshot_stability_key(db_path, wal_path)
+            _assert_no_active_rollback_journal(db_path)
             _copy_regular_file(db_path, snapshot_db)
             snapshot_wal.unlink(missing_ok=True)
             if wal_path.is_symlink():
@@ -820,6 +893,7 @@ def snapshot_wal_database(
                 if not _safe_child_path(wal_path, db_path.parent):
                     raise OSError(f"Refusing to snapshot unsafe SQLite sidecar: {wal_path}")
                 _copy_regular_file(wal_path, snapshot_wal)
+            _assert_no_active_rollback_journal(db_path)
             if _snapshot_stability_key(db_path, wal_path) == before:
                 return snapshot_dir, snapshot_db
         raise OSError(f"SQLite database changed during snapshot: {db_path}")

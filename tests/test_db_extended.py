@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -312,10 +313,35 @@ def test_read_only_uri_is_immutable_and_does_not_create_sidecars(tmp_path: Path)
 
     db = HermesDB(db_path)
     assert db.read_sessions()[0]["id"] == "sess_001"
-    assert db._uri.endswith("?mode=ro&immutable=1")  # rollback-journal path unchanged
+    assert db._uri.endswith("?mode=ro&immutable=1")
     assert not db_path.with_name("state.db-wal").exists()
     assert not db_path.with_name("state.db-shm").exists()
     db.close()
+
+
+def test_mode_change_during_open_does_not_create_source_sidecars(tmp_path: Path, monkeypatch):
+    """Given a rollback-to-WAL switch during open, the reader leaves the source untouched."""
+    db_path = tmp_path / "state.db"
+    open_sqlite = sqlite3.connect
+    with closing(open_sqlite(db_path)) as writer:
+        writer.executescript(
+            "CREATE TABLE sessions (id TEXT, started_at REAL); "
+            "INSERT INTO sessions VALUES ('existing', 1.0);"
+        )
+
+    def open_after_switch(*args, **kwargs):
+        with closing(open_sqlite(db_path)) as writer:
+            assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        return open_sqlite(*args, **kwargs)
+
+    with monkeypatch.context() as during_open:
+        during_open.setattr(sqlite3, "connect", open_after_switch)
+        with closing(HermesDB(db_path)) as reader:
+            assert [row["id"] for row in reader.read_sessions()] == ["existing"]
+            assert not reader.last_read_sessions_stale
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["state.db"]
+    with closing(HermesDB(db_path)) as reader:
+        assert [row["id"] for row in reader.read_sessions()] == ["existing"]
 
 
 def test_wal_snapshot_reads_uncheckpointed_data_without_home_sidecars(tmp_path: Path):
@@ -378,9 +404,9 @@ def test_wal_snapshot_is_reused_until_source_changes(tmp_path: Path, monkeypatch
     snapshots: list[Path] = []
     original = db_module.snapshot_wal_database
 
-    def counting(target: Path, *, prefix: str):
+    def counting(target: Path, **kwargs):
         snapshots.append(Path(target))
-        return original(target, prefix=prefix)
+        return original(target, **kwargs)
 
     monkeypatch.setattr(db_module, "snapshot_wal_database", counting)
 
@@ -417,9 +443,9 @@ def test_wal_snapshot_open_failure_marks_stale_and_recovers(tmp_path: Path, monk
     snapshots: list[Path] = []
     original_snapshot = db_module.snapshot_wal_database
 
-    def counting_snapshot(target: Path, *, prefix: str):
+    def counting_snapshot(target: Path, **kwargs):
         snapshots.append(Path(target))
-        return original_snapshot(target, prefix=prefix)
+        return original_snapshot(target, **kwargs)
 
     monkeypatch.setattr(db_module, "snapshot_wal_database", counting_snapshot)
 
@@ -579,9 +605,9 @@ def test_wal_snapshot_probe_failure_marks_stale_and_recovers(tmp_path: Path, mon
     snapshots: list[Path] = []
     original_snapshot = db_module.snapshot_wal_database
 
-    def counting_snapshot(target: Path, *, prefix: str):
+    def counting_snapshot(target: Path, **kwargs):
         snapshots.append(Path(target))
-        return original_snapshot(target, prefix=prefix)
+        return original_snapshot(target, **kwargs)
 
     monkeypatch.setattr(db_module, "snapshot_wal_database", counting_snapshot)
 
@@ -640,9 +666,9 @@ def test_wal_without_shm_uses_snapshot_and_creates_no_sidecars(tmp_path: Path, m
     snapshots: list[Path] = []
     original = db_module.snapshot_wal_database
 
-    def counting(target: Path, *, prefix: str):
+    def counting(target: Path, **kwargs):
         snapshots.append(Path(target))
-        return original(target, prefix=prefix)
+        return original(target, **kwargs)
 
     monkeypatch.setattr(db_module, "snapshot_wal_database", counting)
 
@@ -1038,6 +1064,38 @@ def test_search_falls_back_to_like_when_fts_returns_no_rows(hermes_home):
     # the LIKE fallback matches the substring.
     assert db.search_session_ids_by_message("oo:ba") == {"sess_sub"}
     db.close()
+
+
+def test_message_search_finds_substrings_alongside_full_text_hits(hermes_home):
+    """Given token and substring hits, searching returns sessions of both kinds."""
+    db_path = hermes_home / "state.db"
+    with closing(sqlite3.connect(db_path)) as conn:
+        create_state_db_tables(conn, include_schema_version=False)
+        conn.executescript("""
+            INSERT INTO messages (session_id, role, content, timestamp)
+                VALUES ('whole', 'user', 'notify now', 1.0),
+                       ('substring', 'user', 'prenotify', 2.0),
+                       ('unrelated', 'user', 'notification', 3.0);
+            CREATE VIRTUAL TABLE messages_fts USING fts5(content, tool_name);
+            INSERT INTO messages_fts (rowid, content, tool_name)
+                SELECT id, content, tool_name FROM messages;
+        """)
+    with closing(HermesDB(db_path)) as db:
+        assert db.search_session_ids_by_message("notify") == {"whole", "substring"}
+
+
+def test_message_search_includes_substrings_with_a_content_only_schema(hermes_home):
+    """Given older messages with no tool-name column, search still reads their content."""
+    db_path = hermes_home / "state.db"
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.executescript("""
+            CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, content TEXT);
+            INSERT INTO messages VALUES (1, 'whole', 'notify now'), (2, 'substring', 'prenotify');
+            CREATE VIRTUAL TABLE messages_fts USING fts5(content);
+            INSERT INTO messages_fts (rowid, content) SELECT id, content FROM messages;
+        """)
+    with closing(HermesDB(db_path)) as db:
+        assert db.search_session_ids_by_message("notify") == {"whole", "substring"}
 
 
 def test_search_like_result_is_bounded_by_a_limit(hermes_home):

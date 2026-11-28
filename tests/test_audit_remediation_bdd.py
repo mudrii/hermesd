@@ -261,10 +261,7 @@ def test_bdd_file_cache_trims_oldest_paths_and_stale_flags(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Given more files than _MAX_CACHED_PATHS and excess stale-read markers,
-    When read through LastGoodFileCache,
-    Then both value caches and _stale_reads are bounded.
-    """
+    """Given many files, the cache retains only the newest values and failure markers."""
     monkeypatch.setattr(file_cache_module, "_MAX_CACHED_PATHS", 2)
     cache = file_cache_module.LastGoodFileCache()
     for i in range(4):
@@ -273,13 +270,13 @@ def test_bdd_file_cache_trims_oldest_paths_and_stale_flags(
         assert cache.read_json_mapping(p) == {"n": i}
     assert len(cache._json_values) <= 2
 
-    # Populate > _MAX_CACHED_PATHS * 4 stale markers and verify trimming runs
-    for i in range(12):
-        cache._stale_reads[f"/missing/{i}.json"] = False
-    p_extra = tmp_path / "extra.json"
-    p_extra.write_text('{"ok": true}', encoding="utf-8")
-    assert cache.read_json_mapping(p_extra) == {"ok": True}
-    assert len(cache._stale_reads) <= 2
+    paths = [tmp_path / f"invalid-{i}.json" for i in range(4)]
+    for path in paths:
+        path.write_text("[")
+        assert cache.read_json_mapping(path) == {}
+        assert cache.last_read_failed(path)
+    assert not any(cache.last_read_failed(path) for path in paths[:2])
+    assert all(cache.last_read_failed(path) for path in paths[2:])
 
 
 def test_bdd_db_missing_model_column_and_non_regular_wal_snapshot(tmp_path: Path) -> None:
@@ -1137,3 +1134,361 @@ def test_bdd_cli_snapshot_file_oserror_exits_cleanly(
     assert proc.returncode == 1
     assert "Error:" in proc.stderr
     assert "Traceback" not in proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# Follow-up Audit Findings BDD/TDD Scenarios (M-1..M-4, L-1..L-5)
+# ---------------------------------------------------------------------------
+
+
+def test_bdd_message_search_propagates_sqlite_interrupt_without_running_like_scan(
+    tmp_path: Path,
+) -> None:
+    """Given an FTS5-backed messages table,
+    When conn.interrupt() interrupts the FTS query (SQLITE_INTERRUPT),
+    Then search_session_ids_by_message stops immediately without starting the LIKE scan
+    and does not cache a partial result under the current data_version.
+    """
+    db_path = tmp_path / "state.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, started_at REAL)")
+    conn.execute(
+        "CREATE TABLE messages ("
+        "id INTEGER PRIMARY KEY, session_id TEXT, content TEXT, tool_name TEXT, active INTEGER DEFAULT 1)"
+    )
+    conn.execute("CREATE VIRTUAL TABLE messages_fts USING fts5(content, session_id UNINDEXED)")
+    conn.execute("INSERT INTO messages (id, session_id, content) VALUES (1, 's1', 'needle')")
+    conn.execute("INSERT INTO messages_fts (rowid, content, session_id) VALUES (1, 'needle', 's1')")
+    conn.commit()
+    conn.close()
+
+    db = HermesDB(db_path, allowed_root=tmp_path)
+    try:
+        like_called = False
+
+        def interrupted_fts(_conn: sqlite3.Connection, _query: str) -> set[str]:
+            err = sqlite3.OperationalError("interrupted")
+            err.sqlite_errorcode = sqlite3.SQLITE_INTERRUPT
+            raise err
+
+        def forbidden_like(_conn: sqlite3.Connection, _query: str) -> set[str]:
+            nonlocal like_called
+            like_called = True
+            return {"s1"}
+
+        db._search_session_ids_by_fts = interrupted_fts  # type: ignore[method-assign]
+        db._search_session_ids_by_like = forbidden_like  # type: ignore[method-assign]
+
+        result = db.search_session_ids_by_message("needle")
+        assert result == set()
+        assert like_called is False
+        assert db._cached_message_search_version is None
+    finally:
+        db.close()
+
+
+def test_bdd_sqlite_connections_enforce_memory_temp_store(tmp_path: Path) -> None:
+    """Given read-only SQLite connections opened by HermesDB and sqlite_util,
+    When PRAGMA temp_store is queried,
+    Then both report 2 (MEMORY) so temp B-trees never spill into TMPDIR / HERMES_HOME.
+    """
+    db_path = tmp_path / "state.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, started_at REAL)")
+    conn.commit()
+    conn.close()
+
+    db = HermesDB(db_path, allowed_root=tmp_path)
+    try:
+        db_temp_store = db.run_readout(lambda c: c.execute("PRAGMA temp_store").fetchone()[0])
+        assert db_temp_store == 2
+    finally:
+        db.close()
+
+    with sqlite_util._connect_readonly_sqlite(db_path, protected_home=tmp_path) as util_conn:
+        assert util_conn.execute("PRAGMA temp_store").fetchone()[0] == 2
+
+
+def test_bdd_db_source_signature_tracks_rollback_journal_sidecar(tmp_path: Path) -> None:
+    """Given a rollback-journal database whose main file stat has not changed within a tick,
+    When an active -journal sidecar appears beside it,
+    Then HermesDB detects the source change, refuses uncommitted reads, and preserves last-good rows.
+    """
+    db_path = tmp_path / "state.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA journal_mode=DELETE")
+    conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, started_at REAL)")
+    conn.execute("INSERT INTO sessions VALUES ('s1', 'committed', 1.0)")
+    conn.commit()
+    conn.close()
+
+    db = HermesDB(db_path, allowed_root=tmp_path)
+    try:
+        assert [row["title"] for row in db.read_sessions()] == ["committed"]
+        assert db.last_read_sessions_stale is False
+
+        st_before = db_path.stat()
+        journal = tmp_path / "state.db-journal"
+        journal.write_bytes(b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7" + b"\x00" * 504)
+        os.utime(db_path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+
+        assert db._source_changed() is True
+        assert [row["title"] for row in db.read_sessions()] == ["committed"]
+        assert db.last_read_sessions_stale is True
+    finally:
+        db.close()
+
+
+def test_bdd_symlink_loop_converts_runtime_error_to_oserror_cleanly(
+    hermes_home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Given symlink loops in --snapshot-file, kanban board dirs, or HermesDB paths,
+    When hermesd resolves those paths,
+    Then RuntimeError (ELOOP) is converted into OSError and handled cleanly without tracebacks.
+    """
+    loop_a = tmp_path / "loop_a"
+    loop_b = tmp_path / "loop_b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+
+    # 1. CLI --snapshot-file through symlink loop exits 1 with clean stderr message
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "hermesd",
+            "--hermes-home",
+            str(hermes_home),
+            "--snapshot",
+            "--no-color",
+            "--snapshot-file",
+            str(loop_a / "snap.txt"),
+        ],
+    )
+    with pytest.raises(SystemExit) as exc:
+        main_module.cli()
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "Error:" in err
+    assert "Traceback" not in err
+
+    # 2. _SnapshotCache.acquire converts RuntimeError to OSError
+    real_db = tmp_path / "real.db"
+    conn = sqlite3.connect(real_db)
+    conn.execute("CREATE TABLE t (id INTEGER)")
+    conn.commit()
+    conn.close()
+    with pytest.raises(OSError, match="Unable to resolve"):
+        sqlite_util._SNAPSHOTS.acquire(real_db, protected_home=loop_a)
+
+    # 3. HermesDB with symlink-loop allowed_root or db path fails closed without crashing init
+    db_bad_root = HermesDB(real_db, allowed_root=loop_a)
+    try:
+        assert db_bad_root.read_sessions() == []
+        assert db_bad_root.last_read_sessions_stale is True
+    finally:
+        db_bad_root.close()
+
+    # 4. HermesDB._open_target converts Path.resolve RuntimeError to OSError (db.py:197-198)
+    orig_resolve = Path.resolve
+
+    def loop_on_real_db(self: Path, strict: bool = False) -> Path:
+        if self == real_db:
+            raise RuntimeError(f"Symlink loop from {str(self)!r}")
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", loop_on_real_db)
+    db_loop_target = HermesDB(real_db, allowed_root=tmp_path)
+    try:
+        assert db_loop_target.read_sessions() == []
+        assert db_loop_target.last_read_sessions_stale is True
+    finally:
+        db_loop_target.close()
+
+
+def test_bdd_corrupt_checkpoint_isolated_from_healthy_repos_and_symlink_head_rejected(
+    hermes_home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Given one healthy git checkpoint alongside a corrupt checkpoint dir or symlinked HEAD,
+    When Collector collects checkpoints,
+    Then the healthy checkpoint is still returned while health flags checkpoints as degraded.
+    """
+    import subprocess
+
+    checkpoints_dir = hermes_home / "checkpoints"
+    checkpoints_dir.mkdir(parents=True, exist_ok=True)
+
+    good = checkpoints_dir / "aaa-good"
+    good.mkdir()
+    subprocess.run(["git", "init", "--bare", str(good)], check=True, capture_output=True)
+    (good / "HERMES_WORKDIR").write_text("/tmp/good-project", encoding="utf-8")
+
+    corrupt = checkpoints_dir / "bbb-corrupt"
+    corrupt.mkdir()
+    (corrupt / "HEAD").write_text("not a git ref\n", encoding="utf-8")
+
+    sym_repo = checkpoints_dir / "ccc-symlink-head"
+    sym_repo.mkdir()
+    outside_head = tmp_path / "outside_HEAD"
+    outside_head.write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (sym_repo / "HEAD").symlink_to(outside_head)
+
+    collector = Collector(hermes_home)
+    try:
+        state = collector.collect()
+        repo_ids = [cp.repo_id for cp in state.checkpoints]
+        assert "aaa-good" in repo_ids
+        assert "bbb-corrupt" not in repo_ids
+        assert "ccc-symlink-head" not in repo_ids
+        assert "checkpoints" in state.health.failed_sources
+    finally:
+        collector.close()
+
+    # Non-integer git rev-list stdout converts ValueError to OSError
+    class _BadCountResult:
+        returncode = 0
+        stdout = "not-a-number\n"
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: _BadCountResult())
+    with pytest.raises(OSError, match="invalid count"):
+        system_collect._git_checkpoint_summary(good)
+
+
+def test_bdd_model_usage_totals_falls_back_when_window_columns_absent() -> None:
+    """Given non-empty model usage rows lacking SQL window total keys,
+    When _model_usage_totals runs,
+    Then it returns None so the Tokens panel falls back to summing the visible rows.
+    """
+    from hermesd.models import ModelUsage, TokenAnalytics
+    from hermesd.panels.tokens import render_tokens
+
+    legacy_rows = [
+        {"model": "gpt-5.4", "input_tokens": 1200, "output_tokens": 300},
+        {"model": "gpt-5.4", "input_tokens": 800, "output_tokens": 200},
+    ]
+    assert collector_module._model_usage_totals(legacy_rows) is None
+    assert collector_module._model_usage_totals([]) == collector_module.ModelUsageTotals(
+        model_count=0, token_count=0
+    )
+
+    state = DashboardState(
+        token_analytics=TokenAnalytics(
+            usage_source="session_model_usage",
+            model_usage_all=[ModelUsage(model="gpt-5.4", input_tokens=2000, output_tokens=500)],
+            model_usage_24h=[
+                ModelUsage(model="gpt-5.4", provider="a", input_tokens=1200, output_tokens=300),
+                ModelUsage(model="gpt-5.4", provider="b", input_tokens=800, output_tokens=200),
+            ],
+            model_usage_24h_totals=None,
+            model_usage_7d=[
+                ModelUsage(model="gpt-5.4", provider="a", input_tokens=1200, output_tokens=300),
+                ModelUsage(model="claude", provider="b", input_tokens=500, output_tokens=500),
+            ],
+            model_usage_7d_totals=None,
+        )
+    )
+    rendered = render_to_str(render_tokens(state, Theme(), detail=True), width=160, no_color=True)
+    assert "24h 1 models  2.5K tok" in rendered
+    assert "7d 2 models  2.5K tok" in rendered
+
+
+def test_bdd_model_usage_window_totals_survive_int64_sum_overflow(tmp_path: Path) -> None:
+    """Given two valid int64 session_model_usage rows whose sum exceeds INT64_MAX,
+    When HermesDB.read_model_usage queries 24h/7d windows,
+    Then TOTAL(...) OVER () avoids SQLite integer overflow and returns non-stale results.
+    """
+    db_path = tmp_path / "state.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, started_at REAL)")
+    conn.execute(
+        "CREATE TABLE session_model_usage ("
+        "id INTEGER PRIMARY KEY, model TEXT, provider TEXT, task TEXT, api_call_count INTEGER, "
+        "input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, "
+        "cache_write_tokens INTEGER, reasoning_tokens INTEGER, estimated_cost_usd REAL, "
+        "actual_cost_usd REAL, cost_status TEXT, last_seen REAL)"
+    )
+    conn.execute(
+        "INSERT INTO session_model_usage VALUES "
+        "(1, 'm1', 'p', '', 1, 5000000000000000000, 0, 0, 0, 0, 0.0, 0.0, 'reported', 1000.0)"
+    )
+    conn.execute(
+        "INSERT INTO session_model_usage VALUES "
+        "(2, 'm2', 'p', '', 1, 5000000000000000000, 0, 0, 0, 0, 0.0, 0.0, 'reported', 1000.0)"
+    )
+    conn.commit()
+    conn.close()
+
+    db = HermesDB(db_path, allowed_root=tmp_path)
+    try:
+        usage = db.read_model_usage(now=1100.0)
+        assert db.last_read_model_usage_stale is False
+        assert len(usage["24h"]) == 2
+        assert usage["24h"][0]["window_model_count"] == 2
+        assert usage["24h"][0]["window_token_count"] >= 9_000_000_000_000_000_000
+    finally:
+        db.close()
+
+
+def test_bdd_cli_entry_point_handles_success_and_oserror_in_process(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Given cli() wrapping main(),
+    When main() succeeds it returns cleanly, and when main() raises OSError it exits 1 with stderr.
+    """
+    called = False
+
+    def ok_main() -> None:
+        nonlocal called
+        called = True
+
+    monkeypatch.setattr(main_module, "main", ok_main)
+    main_module.cli()
+    assert called is True
+
+    def failing_main() -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(main_module, "main", failing_main)
+    with pytest.raises(SystemExit) as exc:
+        main_module.cli()
+    assert exc.value.code == 1
+    assert "Error: disk full" in capsys.readouterr().err
+
+
+def test_bdd_db_edge_paths_missing_messages_and_no_writable_temp_parent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Given a DB without a messages table or an environment with no writable temp dir outside home,
+    When LIKE search or _snapshot_temp_parent runs,
+    Then LIKE search returns empty set and _snapshot_temp_parent raises OSError cleanly.
+    """
+    import tempfile
+
+    from hermesd.db import _snapshot_temp_parent
+
+    db_path = tmp_path / "state.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, started_at REAL)")
+    conn.commit()
+    conn.close()
+
+    db = HermesDB(db_path, allowed_root=tmp_path)
+    try:
+        assert db.search_session_ids_by_message("anything") == set()
+        assert db.last_message_search_stale is False
+    finally:
+        db.close()
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    for var in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.setenv(var, str(tmp_path))
+    monkeypatch.setattr(os, "access", lambda *_a, **_kw: False)
+    with pytest.raises(OSError, match="No writable SQLite snapshot directory"):
+        _snapshot_temp_parent(tmp_path)

@@ -62,7 +62,7 @@ Issues = "https://github.com/mudrii/hermesd/issues"
 Changelog = "https://github.com/mudrii/hermesd/blob/main/CHANGELOG.md"
 
 [project.scripts]
-hermesd = "hermesd.__main__:main"
+hermesd = "hermesd.__main__:cli"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

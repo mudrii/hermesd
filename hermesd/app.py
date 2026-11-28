@@ -893,7 +893,11 @@ class DashboardApp:
         bg = active_theme.status_bar_bg
         now = datetime.now().strftime("%H:%M:%S")
         t = Text(style=f"on {bg}")
-        t.append(f" ⚕ hermesd {__version__}", style=f"bold {active_theme.banner_title} on {bg}")
+        title = f"hermesd {__version__}"
+        decorated_title = f" ⚕ {title}"
+        if cell_len(decorated_title) <= active_console.width:
+            title = decorated_title
+        t.append(title, style=f"bold {active_theme.banner_title} on {bg}")
         if state.runtime.estop_engaged:
             t.append(
                 f"  {sanitize_single_line_text(estop_banner(state.runtime))}",

@@ -9,7 +9,6 @@ from rich.table import Table
 from rich.text import Text
 
 from hermesd.models import (
-    AUTHORITATIVE_COST_STATUSES,
     DashboardState,
     ModelUsage,
     TokenAnalytics,
@@ -337,10 +336,18 @@ def _aux_subtotal_row(aux: list[ModelUsage]) -> tuple[str, ...]:
 
 def _usage_windows_line(analytics: TokenAnalytics, theme: Theme) -> Text:
     line = Text("  ")
-    for label, rows in (("24h", analytics.model_usage_24h), ("7d", analytics.model_usage_7d)):
-        tokens = sum(usage.input_tokens + usage.output_tokens for usage in rows)
+    for label, rows, totals in (
+        ("24h", analytics.model_usage_24h, analytics.model_usage_24h_totals),
+        ("7d", analytics.model_usage_7d, analytics.model_usage_7d_totals),
+    ):
+        if totals is None:
+            model_count = len({row.model for row in rows})
+            tokens = sum(row.input_tokens + row.output_tokens for row in rows)
+        else:
+            model_count = totals.model_count
+            tokens = totals.token_count
         line.append(f"{label} ", style=theme.ui_label)
-        line.append(f"{len(rows)} models  {fmt_tokens(tokens)} tok   ", style=theme.banner_text)
+        line.append(f"{model_count} models  {fmt_tokens(tokens)} tok   ", style=theme.banner_text)
     return line
 
 
@@ -355,7 +362,6 @@ def _sessions_table(state: DashboardState, theme: Theme) -> Table:
     table.add_column("Cost", justify="right", style=theme.ui_accent)
 
     for s in state.sessions[:_DETAIL_MAX_SESSION_ROWS]:
-        is_authoritative = s.actual_cost_usd > 0 or s.cost_status in AUTHORITATIVE_COST_STATUSES
         cost = s.actual_cost_usd if s.actual_cost_usd > 0 else s.estimated_cost_usd
         table.add_row(
             escape(tail_terminal_text(s.session_id, 8)),
@@ -364,7 +370,7 @@ def _sessions_table(state: DashboardState, theme: Theme) -> Table:
             fmt_tokens(s.cache_read_tokens),
             fmt_tokens(s.cache_write_tokens),
             fmt_tokens(s.reasoning_tokens),
-            _fmt_cost(cost, estimated=not is_authoritative),
+            _fmt_cost(cost, estimated=not s.has_authoritative_cost),
         )
     return table
 

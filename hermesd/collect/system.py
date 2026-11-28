@@ -290,20 +290,28 @@ def _git_ref_signature(repo_dir: Path) -> tuple[int, ...]:
 
 
 def _git_checkpoint_summary(repo_dir: Path) -> tuple[int, float | None, str]:
-    commit_count = 0
-    git_env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C"}
+    git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    git_env.update(
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_ALLOW_PROTOCOL="",
+        GIT_NO_LAZY_FETCH="1",
+        GIT_OPTIONAL_LOCKS="0",
+        LC_ALL="C",
+    )
     git_prefix = [
         "git",
         "-c",
-        "safe.directory=*",
+        f"safe.directory={repo_dir.resolve()}",
         "-c",
         "core.fsmonitor=false",
         "--git-dir",
         str(repo_dir),
     ]
-    try:
-        count_result = subprocess.run(
-            [*git_prefix, "rev-list", "--count", "HEAD"],
+
+    def read_metadata(*args: str) -> str:
+        result = subprocess.run(
+            [*git_prefix, *args],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -312,33 +320,19 @@ def _git_checkpoint_summary(repo_dir: Path) -> tuple[int, float | None, str]:
             check=False,
             timeout=_GIT_SUBPROCESS_TIMEOUT_SECONDS,
         )
-    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
-        return 0, None, ""
+        if result.returncode != 0:
+            raise OSError(f"git {args[0]} failed while reading checkpoint metadata")
+        return result.stdout.strip()
 
-    if count_result.returncode == 0:
-        commit_count = _coerce_int(count_result.stdout.strip())
-    if commit_count <= 0:
-        return 0, None, ""
-
+    raw_count = read_metadata("rev-list", "--count", "--ignore-missing", "HEAD")
     try:
-        log_result = subprocess.run(
-            [*git_prefix, "log", "-1", "--format=%ct%x09%s", "HEAD"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=git_env,
-            check=False,
-            timeout=_GIT_SUBPROCESS_TIMEOUT_SECONDS,
-        )
-    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
-        # A non-UTF-8 commit subject must not fail the whole checkpoints source.
-        return commit_count, None, ""
+        commit_count = int(raw_count)
+    except ValueError as exc:
+        raise OSError(f"git rev-list returned invalid count: {raw_count!r}") from exc
+    if commit_count == 0:
+        return 0, None, ""
 
-    if log_result.returncode != 0:
-        return commit_count, None, ""
-
-    raw = log_result.stdout.strip()
+    raw = read_metadata("log", "-1", "--no-show-signature", "--format=%ct%x09%s", "HEAD")
     if "\t" not in raw:
         return commit_count, None, raw
 

@@ -332,7 +332,7 @@ def test_ci_and_publish_workflows_match_documented_release_gate() -> None:
     }
     assert ci["permissions"] == {"contents": "read"}
     assert ci["concurrency"] == {
-        "group": "ci-${{ github.ref }}",
+        "group": "ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}",
         "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
     }
     assert publish["on"] == {"release": {"types": ["published"]}}

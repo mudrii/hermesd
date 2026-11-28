@@ -706,7 +706,7 @@ def _read_cron_executions_state(
     """
     if not _safe_child_path(db_path, root) or not db_path.is_file():
         return CronExecutionsState()
-    with _connect_readonly_sqlite(db_path) as conn:
+    with _connect_readonly_sqlite(db_path, protected_home=root) as conn:
         conn.row_factory = sqlite3.Row
         columns = _executions_columns(conn)
         recent_rows = _recent_execution_rows(conn, columns=columns)
@@ -1204,14 +1204,16 @@ _DELIVERY_STATUS_KIND_LIMIT = 8
 _DELIVERY_FAILURES_LIMIT = 5
 
 
-def _read_cron_delivery_queue(db_path: Path, *, now: float) -> CronDeliveryQueueState:
+def _read_cron_delivery_queue(
+    db_path: Path, *, now: float, protected_home: Path | None = None
+) -> CronDeliveryQueueState:
     """Pending/failed counts, oldest pending age and the newest failures.
 
     ``content`` and ``job_json`` hold the message payload and are never read.
     The caller has already confined ``db_path``; read errors propagate so the
     source keeps its last-good value.
     """
-    with _connect_readonly_sqlite(db_path) as conn:
+    with _connect_readonly_sqlite(db_path, protected_home=protected_home) as conn:
         conn.row_factory = sqlite3.Row
         if not _table_exists(conn, "deliveries"):
             return CronDeliveryQueueState(db_present=True)

@@ -222,14 +222,20 @@ _DbSourceSignature = tuple[tuple[int, int, int] | None, ...]
 
 
 def _db_source_signature(db_path: Path) -> _DbSourceSignature | None:
-    """(st_mtime_ns, st_size, st_ino) of a SQLite db and its -wal sidecar.
+    """(st_mtime_ns, st_size, st_ino) of a SQLite db and its -wal/-journal sidecars.
 
     Stricter change key than mtime alone: a same-timestamp write on a
-    coarse-granularity filesystem still changes the size or inode. None when
-    neither path can be stat'd ("unknown", not "unchanged").
+    coarse-granularity filesystem still changes the size or inode, and
+    tracking -journal catches active or committed rollback transactions even
+    when the main db file's stat is unchanged within a tick. None when none
+    of the paths can be stat'd ("unknown", not "unchanged").
     """
     signature: list[tuple[int, int, int] | None] = []
-    for candidate in (db_path, db_path.with_name(f"{db_path.name}-wal")):
+    for candidate in (
+        db_path,
+        db_path.with_name(f"{db_path.name}-wal"),
+        db_path.with_name(f"{db_path.name}-journal"),
+    ):
         try:
             stat = candidate.stat()
         except OSError:
@@ -280,6 +286,31 @@ def _path_resolves_under(path: Path, root: Path) -> bool:
 
 def _safe_child_path(path: Path, root: Path) -> bool:
     return not path.is_symlink() and _path_resolves_under(path, root)
+
+
+def _resolve_path_or_oserror(path: Path) -> Path:
+    """Resolve ``path``, converting Python 3.11's symlink-loop RuntimeError to OSError."""
+    try:
+        return path.resolve()
+    except RuntimeError as exc:
+        raise OSError(f"Unable to resolve path: {path}") from exc
+
+
+def _path_is_within(path: Path, root: Path) -> bool:
+    path = _resolve_path_or_oserror(path)
+    root = _resolve_path_or_oserror(root)
+    if path.is_relative_to(root):
+        return True
+    # Directory identity also recognizes aliases on case-insensitive filesystems.
+    try:
+        root_stat = root.stat()
+    except OSError:
+        return False
+    for ancestor in (path, *path.parents):
+        with contextlib.suppress(OSError):
+            if os.path.samestat(ancestor.stat(), root_stat):
+                return True
+    return False
 
 
 def _safe_or_absent_child_path(path: Path, root: Path) -> bool:

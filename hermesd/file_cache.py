@@ -47,16 +47,18 @@ class LastGoodFileCache:
         self._json_bad_signatures: dict[str, _Signature] = {}
         self._json_list_bad_signatures: dict[str, _Signature] = {}
         self._yaml_bad_signatures: dict[str, _Signature] = {}
-        # True when the most recent read of a path served a previously cached
-        # value because the file could not be read or parsed. Callers use it to
-        # mark their source degraded while still showing last-good data
-        # (mirrors HermesDB.last_read_sessions_stale).
-        self._stale_reads: dict[str, bool] = {}
+        # Failed reads only. The value records whether last-good data was available.
+        self._failed_reads: dict[str, bool] = {}
 
     def last_read_was_stale(self, path: Path) -> bool:
         """Whether the last read of path fell back to a cached value."""
         with self._lock:
-            return self._stale_reads.get(str(path), False)
+            return self._failed_reads.get(str(path), False)
+
+    def last_read_failed(self, path: Path) -> bool:
+        """Whether the last read failed, including before any successful read."""
+        with self._lock:
+            return str(path) in self._failed_reads
 
     def read_json_mapping(self, path: Path) -> JsonMapping:
         return self._cached_read(
@@ -123,7 +125,7 @@ class LastGoodFileCache:
                 signatures.pop(key, None)
                 bad_signatures.pop(key, None)
                 values.pop(key, None)
-                self._stale_reads.pop(key, None)
+                self._failed_reads.pop(key, None)
                 return default_factory()
             except OSError:
                 return self._stale(key, values, default_factory)
@@ -134,7 +136,7 @@ class LastGoodFileCache:
                 return self._stale(key, values, default_factory)
             signature = _signature(stat)
             if signatures.get(key) == signature and key in values:
-                self._stale_reads[key] = False
+                self._failed_reads.pop(key, None)
                 return values[key]
             if bad_signatures.get(key) == signature:
                 return self._stale(key, values, default_factory)
@@ -175,7 +177,7 @@ class LastGoodFileCache:
                 # refresh re-read a stable file. Not recorded as a bad
                 # signature — the file is changing, not malformed.
                 return self._stale(key, values, default_factory)
-            self._stale_reads[key] = False
+            self._failed_reads.pop(key, None)
             signatures[key] = signature
             bad_signatures.pop(key, None)
             # is_valid is a TypeGuard, so `value` is narrowed to T here: the
@@ -200,9 +202,7 @@ class LastGoodFileCache:
             values.pop(oldest, None)
             signatures.pop(oldest, None)
             bad_signatures.pop(oldest, None)
-            self._stale_reads.pop(oldest, None)
-        if len(self._stale_reads) > _MAX_CACHED_PATHS * 4:
-            self._trim_dict(self._stale_reads)
+            self._failed_reads.pop(oldest, None)
 
     def _stale(
         self,
@@ -210,9 +210,8 @@ class LastGoodFileCache:
         values: dict[str, T],
         default_factory: Callable[[], T],
     ) -> T:
-        # Only a fallback onto a previously good value counts as stale; a file
-        # that was never readable yields the default and is simply absent.
-        self._stale_reads[key] = key in values
+        self._failed_reads[key] = key in values
+        self._trim_dict(self._failed_reads)
         return values.get(key, default_factory())
 
 

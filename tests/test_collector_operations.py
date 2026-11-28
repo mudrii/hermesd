@@ -854,27 +854,30 @@ def test_git_checkpoint_summary_handles_missing_git(monkeypatch):
         raise OSError("git not found")
 
     monkeypatch.setattr("hermesd.collector.subprocess.run", fake_run)
-    assert _git_checkpoint_summary(Path("/tmp/repo.git")) == (0, None, "")
+    with pytest.raises(OSError, match="git not found"):
+        _git_checkpoint_summary(Path("/tmp/repo.git"))
 
 
-def test_git_checkpoint_summary_log_failure_keeps_commit_count(monkeypatch):
+def test_git_checkpoint_summary_reports_log_io_error(monkeypatch):
     def fake_run(*args, **kwargs):
         if "rev-list" in args[0]:
             return CompletedProcess(args[0], 0, stdout="3\n")
         raise OSError("git log failed")
 
     monkeypatch.setattr("hermesd.collector.subprocess.run", fake_run)
-    assert _git_checkpoint_summary(Path("/tmp/repo.git")) == (3, None, "")
+    with pytest.raises(OSError, match="git log failed"):
+        _git_checkpoint_summary(Path("/tmp/repo.git"))
 
 
-def test_git_checkpoint_summary_log_nonzero_exit_keeps_commit_count(monkeypatch):
+def test_git_checkpoint_summary_reports_unsuccessful_log_command(monkeypatch):
     def fake_run(*args, **kwargs):
         if "rev-list" in args[0]:
             return CompletedProcess(args[0], 0, stdout="3\n")
         return CompletedProcess(args[0], 128, stdout="")
 
     monkeypatch.setattr("hermesd.collector.subprocess.run", fake_run)
-    assert _git_checkpoint_summary(Path("/tmp/repo.git")) == (3, None, "")
+    with pytest.raises(OSError, match="git log failed"):
+        _git_checkpoint_summary(Path("/tmp/repo.git"))
 
 
 def test_git_checkpoint_summary_log_without_tab_returns_raw_reason(monkeypatch):
@@ -1667,13 +1670,16 @@ def test_connect_readonly_sqlite_cleans_up_snapshot_when_close_raises(
             cleaned_up = True
 
     class _CloseRaisingConnection:
+        def execute(self, *args: object, **kwargs: object) -> None:
+            return None
+
         def close(self) -> None:
             raise RuntimeError("close failed")
 
     monkeypatch.setattr(
         sqlite_util_module,
         "snapshot_wal_database",
-        lambda path, *, prefix: (_FakeSnapshotDir(), path),
+        lambda path, **kwargs: (_FakeSnapshotDir(), path),
     )
     monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: _CloseRaisingConnection())
 
@@ -2152,9 +2158,9 @@ def test_state_db_wal_snapshot_is_shared_and_reused_until_change(
     snapshots: list[Path] = []
     original = db_module.snapshot_wal_database
 
-    def counting(target: Path, *, prefix: str):
+    def counting(target: Path, **kwargs):
         snapshots.append(Path(target))
-        return original(target, prefix=prefix)
+        return original(target, **kwargs)
 
     monkeypatch.setattr(db_module, "snapshot_wal_database", counting)
     monkeypatch.setattr(sqlite_util_module, "snapshot_wal_database", counting)

@@ -70,7 +70,7 @@ CREATE TABLE run_idempotency (
 
 
 def create_runs_db(conn: sqlite3.Connection, *, legacy: bool = False) -> None:
-    """Create run_idempotency. DELETE journal keeps reads on immutable=1."""
+    """Create run_idempotency in DELETE rollback-journal mode (snapshotted on read)."""
     conn.execute("PRAGMA journal_mode=DELETE")
     conn.executescript(LEGACY_RUN_IDEMPOTENCY_DDL if legacy else RUN_IDEMPOTENCY_DDL)
 

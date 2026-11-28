@@ -1670,9 +1670,9 @@ def test_kanban_db_wal_is_copied_once_per_refresh(
     copies: list[Path] = []
     original = sqlite_util_module.snapshot_wal_database
 
-    def counting(source: Path, *, prefix: str):
+    def counting(source: Path, **kwargs):
         copies.append(source)
-        return original(source, prefix=prefix)
+        return original(source, **kwargs)
 
     monkeypatch.setattr(sqlite_util_module, "snapshot_wal_database", counting)
     try:

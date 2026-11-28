@@ -143,8 +143,8 @@ def create_shared_state_db(
 ) -> None:
     """Create the hosted-room schema.
 
-    ``journal_mode=DELETE`` keeps the read on the ``immutable=1`` branch of
-    ``_connect_readonly_sqlite``; pass ``WAL`` to exercise the snapshot branch.
+    ``journal_mode=DELETE`` uses the rollback-journal snapshot path of
+    ``_connect_readonly_sqlite``; pass ``WAL`` to exercise WAL sidecar snapshotting.
     """
     conn.execute(f"PRAGMA journal_mode={journal_mode}")
     ddl = HOSTED_ROOM_DDL

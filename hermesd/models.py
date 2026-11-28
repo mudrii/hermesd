@@ -573,6 +573,7 @@ class SessionInfo(BaseModel):
     end_reason: str = ""
     context_limit: int = 0
     cost_status: str = ""
+    cost_is_estimated: bool | None = None
     pricing_version: str = ""
     message_count: int = 0
     tool_call_count: int = 0
@@ -617,6 +618,13 @@ class SessionInfo(BaseModel):
     compression_fallback_streak: int = 0
     compression_ineffective_count: int = 0
     compression_recovery_deadline: float | None = None
+
+    @property
+    def has_authoritative_cost(self) -> bool:
+        """Whether the resolved cost is authoritative, including a recorded zero."""
+        if self.cost_is_estimated is not None:
+            return not self.cost_is_estimated
+        return self.actual_cost_usd > 0 or self.cost_status in AUTHORITATIVE_COST_STATUSES
 
     def compression_cooldown_remaining(self, now: float) -> float | None:
         """Seconds of live compression-failure cooldown at ``now``, else None.
@@ -987,6 +995,11 @@ class TokenBreakdown(BaseModel):
     cost_is_estimated: bool | None = None
 
 
+class ModelUsageTotals(BaseModel):
+    model_count: int = 0
+    token_count: int = 0
+
+
 class TokenAnalytics(BaseModel):
     windows: list[TokenWindowSummary] = Field(default_factory=list)
     by_model: list[TokenBreakdown] = Field(default_factory=list)
@@ -999,6 +1012,8 @@ class TokenAnalytics(BaseModel):
     model_usage_all: list[ModelUsage] = Field(default_factory=list)
     model_usage_24h: list[ModelUsage] = Field(default_factory=list)
     model_usage_7d: list[ModelUsage] = Field(default_factory=list)
+    model_usage_24h_totals: ModelUsageTotals | None = None
+    model_usage_7d_totals: ModelUsageTotals | None = None
 
 
 class DailyUsage(BaseModel):
