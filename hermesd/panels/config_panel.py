@@ -52,15 +52,19 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     if not c.config_backups_present:
         lines.append("—", style=theme.banner_dim)
     else:
-        lines.append(backups.newest_good_stamp or "no good copy", style=theme.banner_text)
+        lines.append(
+            sanitize_terminal_text(backups.newest_good_stamp) or "no good copy",
+            style=theme.banner_text,
+        )
         if backups.corrupt_count:
             lines.append(f" · corrupt {backups.corrupt_count}", style=theme.ui_error)
         if c.config_backup_groups_truncated:
             lines.append(" · truncated", style=theme.banner_dim)
     findings = int(bool(c.stale_root_keys)) + int(bool(c.legacy_custom_provider_labels))
     if findings:
+        noun = "finding" if findings == 1 else "findings"
         lines.append("\n  Doctor: ", style=theme.ui_label)
-        lines.append(f"{findings} findings", style=theme.ui_warn)
+        lines.append(f"{findings} {noun}", style=theme.ui_warn)
 
     return Panel(
         lines,
@@ -134,7 +138,13 @@ def _settings_table(c: ConfigSummary, theme: Theme) -> Table:
     table.add_row("Kanban Dispatch", _kanban_config_label(c))
     table.add_row("Gateway Media", _gateway_media_label(c))
     table.add_row("MoA", escape(_moa_label(c)))
-    table.add_row("Auxiliary Slots", str(len(c.auxiliary_slots)))
+    aux_label = str(len(c.auxiliary_slots))
+    if c.auxiliary_slots:
+        shown_slots = sorted(c.auxiliary_slots)[:6]
+        extra_slots = len(c.auxiliary_slots) - len(shown_slots)
+        suffix = f", +{extra_slots} more" if extra_slots > 0 else ""
+        aux_label = f"{aux_label} ({', '.join(shown_slots)}{suffix})"
+    table.add_row("Auxiliary Slots", escape(aux_label))
     return table
 
 

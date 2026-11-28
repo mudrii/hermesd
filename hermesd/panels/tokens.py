@@ -23,6 +23,8 @@ from hermesd.panels.formatting import (
     sanitize_terminal_text,
     section_heading,
     sparkline,
+    tail_terminal_text,
+    truncate_terminal_text,
 )
 from hermesd.theme import Theme
 
@@ -213,7 +215,7 @@ def _daily_table(analytics: UsageAnalytics, theme: Theme) -> Table:
         if not day.sessions:
             continue
         table.add_row(
-            escape(day.day[5:]),
+            escape(sanitize_terminal_text(day.day)[5:]),
             str(day.sessions),
             str(day.api_calls),
             fmt_tokens(day.input_tokens),
@@ -236,14 +238,20 @@ def _source_table(analytics: UsageAnalytics, theme: Theme, estimated: bool) -> T
     table.add_column("7d Cost", justify="right", style=theme.ui_accent)
     for week in analytics.by_source_7d:
         day = day_by_label.get(week.label)
+        day_est = (
+            day.cost_is_estimated
+            if day is not None and day.cost_is_estimated is not None
+            else estimated
+        )
+        week_est = week.cost_is_estimated if week.cost_is_estimated is not None else estimated
         table.add_row(
             escape(week.label),
             str(day.session_count) if day else "—",
             fmt_tokens(day.input_tokens + day.output_tokens) if day else "—",
-            _fmt_cost(day.total_cost_usd, estimated=estimated) if day else "—",
+            _fmt_cost(day.total_cost_usd, estimated=day_est) if day else "—",
             str(week.session_count),
             fmt_tokens(week.input_tokens + week.output_tokens),
-            _fmt_cost(week.total_cost_usd, estimated=estimated),
+            _fmt_cost(week.total_cost_usd, estimated=week_est),
         )
     return table
 
@@ -257,11 +265,9 @@ def _top_sessions_table(analytics: UsageAnalytics, theme: Theme) -> Table:
     table.add_column("Tokens", justify="right", style=theme.banner_text)
     table.add_column("Cost", justify="right", style=theme.ui_accent)
     for top in analytics.top_sessions_7d:
-        title = top.title
-        if len(title) > _TOP_SESSION_TITLE_CHARS:
-            title = f"{title[: _TOP_SESSION_TITLE_CHARS - 1]}…"
+        title = truncate_terminal_text(top.title, _TOP_SESSION_TITLE_CHARS, ellipsis="…")
         table.add_row(
-            escape(top.session_id[-8:]),
+            escape(tail_terminal_text(top.session_id, 8)),
             escape(title) if title else "—",
             escape(top.source) if top.source else "—",
             escape(top.model) if top.model else "—",
@@ -346,15 +352,16 @@ def _sessions_table(state: DashboardState, theme: Theme) -> Table:
     table.add_column("Cost", justify="right", style=theme.ui_accent)
 
     for s in state.sessions[:_DETAIL_MAX_SESSION_ROWS]:
-        estimated = s.cost_status not in AUTHORITATIVE_COST_STATUSES
+        is_authoritative = s.actual_cost_usd > 0 or s.cost_status in AUTHORITATIVE_COST_STATUSES
+        cost = s.actual_cost_usd if s.actual_cost_usd > 0 else s.estimated_cost_usd
         table.add_row(
-            escape(s.session_id[-8:]),
+            escape(tail_terminal_text(s.session_id, 8)),
             fmt_tokens(s.input_tokens),
             fmt_tokens(s.output_tokens),
             fmt_tokens(s.cache_read_tokens),
             fmt_tokens(s.cache_write_tokens),
             fmt_tokens(s.reasoning_tokens),
-            _fmt_cost(s.estimated_cost_usd, estimated=estimated),
+            _fmt_cost(cost, estimated=not is_authoritative),
         )
     return table
 
@@ -382,13 +389,14 @@ def _windows_table(analytics: TokenAnalytics, theme: Theme, estimated: bool) -> 
     windows.add_column("Cache %", justify="right", style=theme.banner_text)
     windows.add_column("Cost", justify="right", style=theme.ui_accent)
     for window in analytics.windows:
+        win_est = window.cost_is_estimated if window.cost_is_estimated is not None else estimated
         windows.add_row(
             escape(window.label),
             str(window.session_count),
             fmt_tokens(window.input_tokens),
             fmt_tokens(window.output_tokens),
             f"{window.cache_ratio * 100:.0f}%",
-            _fmt_cost(window.total_cost_usd, estimated=estimated),
+            _fmt_cost(window.total_cost_usd, estimated=win_est),
         )
     return windows
 
@@ -402,12 +410,13 @@ def _render_breakdown_table(entries: list[TokenBreakdown], theme: Theme, estimat
     table.add_column("Cache-R", justify="right", style=theme.banner_text)
     table.add_column("Cost", justify="right", style=theme.ui_accent)
     for entry in entries:
+        row_est = entry.cost_is_estimated if entry.cost_is_estimated is not None else estimated
         table.add_row(
             escape(entry.label),
             str(entry.session_count),
             fmt_tokens(entry.input_tokens),
             fmt_tokens(entry.output_tokens),
             fmt_tokens(entry.cache_read_tokens),
-            _fmt_cost(entry.total_cost_usd, estimated=estimated),
+            _fmt_cost(entry.total_cost_usd, estimated=row_est),
         )
     return table

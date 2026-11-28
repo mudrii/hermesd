@@ -8,7 +8,12 @@ from rich.text import Text
 
 from hermesd.models import DashboardState, KanbanState, KanbanTaskSummary, WorkerIdentity
 from hermesd.panels.formatting import escape_terminal_text as escape
-from hermesd.panels.formatting import fmt_age_seconds, sanitize_terminal_text, section_heading
+from hermesd.panels.formatting import (
+    fmt_age_seconds,
+    sanitize_terminal_text,
+    section_heading,
+    truncate_terminal_text,
+)
 from hermesd.theme import Theme
 
 # Cap on task ids / profile names listed inline in the compact view.
@@ -64,15 +69,17 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
             # Text.append never parses Rich markup, so only terminal controls
             # are stripped here; escaping would show literal backslashes.
             lines.append(f"{sanitize_terminal_text(orphans)}{suffix}\n", style=theme.ui_warn)
-        tripped_ids = [
-            task.task_id
-            for task in (
-                *kanban.active_tasks,
-                *kanban.problem_tasks,
-                *kanban.recent_tasks,
+        tripped_ids = list(
+            dict.fromkeys(
+                task.task_id
+                for task in (
+                    *kanban.active_tasks,
+                    *kanban.problem_tasks,
+                    *kanban.recent_tasks,
+                )
+                if task.breaker_tripped
             )
-            if task.breaker_tripped
-        ]
+        )
         if tripped_ids:
             shown = tripped_ids[:_COMPACT_INLINE_LIST_LIMIT]
             extra = len(tripped_ids) - len(shown)
@@ -189,6 +196,8 @@ def _summary_table(kanban: KanbanState, theme: Theme) -> Table:
         summary.add_row("Current Board", escape(kanban.current_board))
     if kanban.stale_claim_count:
         summary.add_row("Stale Claims", str(kanban.stale_claim_count))
+    if kanban.worker_pid_reused_count:
+        summary.add_row("Reused Worker PIDs", str(kanban.worker_pid_reused_count))
     if kanban.notify_sub_count:
         summary.add_row("Notify Subs", str(kanban.notify_sub_count))
         backlog = (
@@ -250,8 +259,10 @@ def _boards_table(kanban: KanbanState, theme: Theme) -> Table:
     board_table.add_column("Block Kinds", style=theme.banner_dim)
     for board in kanban.boards:
         block_kinds = (
-            ", ".join(
-                f"{escape(kind)}:{count}" for kind, count in sorted(board.block_kind_counts.items())
+            escape(
+                ", ".join(
+                    f"{kind}:{count}" for kind, count in sorted(board.block_kind_counts.items())
+                )
             )
             if board.block_kind_counts
             else "—"
@@ -287,21 +298,26 @@ def _status_counts_table(kanban: KanbanState, theme: Theme) -> Table:
 
 
 def _recent_runs_table(kanban: KanbanState, theme: Theme) -> Table:
+    show_pid = any(run.worker_pid for run in kanban.recent_runs)
     runs = Table(box=None, show_header=True, padding=(0, 1))
     runs.add_column("Run", justify="right", style=theme.ui_accent)
     runs.add_column("Task", style=theme.ui_label)
     runs.add_column("Profile", style=theme.banner_text)
+    if show_pid:
+        runs.add_column("PID", justify="right", style=theme.banner_dim)
     runs.add_column("Status", style=theme.banner_text)
     runs.add_column("Outcome", style=theme.banner_dim)
     runs.add_column("Error", style=theme.ui_error)
     for run in kanban.recent_runs:
+        pid_col = [_worker_pid_label(run.worker_pid, run.worker_identity)] if show_pid else []
         runs.add_row(
             str(run.run_id),
             escape(run.task_id),
             escape(run.profile) if run.profile else "—",
+            *pid_col,
             escape(run.status),
             escape(run.outcome) if run.outcome else "—",
-            escape(run.error[:80]) if run.error else "—",
+            escape(truncate_terminal_text(run.error, 80)) if run.error else "—",
         )
     return runs
 
@@ -344,6 +360,11 @@ def _task_table(tasks: list[KanbanTaskSummary], theme: Theme, *, now: float) -> 
             if task.breaker_tripped
             else str(task.consecutive_failures)
         )
+        title_cell = escape(task.title)
+        err_text = truncate_terminal_text(task.last_failure_error, 80)
+        if err_text:
+            err_markup = f"[{theme.ui_error}]{escape(err_text)}[/]"
+            title_cell = f"{title_cell}\n{err_markup}" if title_cell else err_markup
         table.add_row(
             escape(task.task_id),
             escape(task.status),
@@ -352,7 +373,7 @@ def _task_table(tasks: list[KanbanTaskSummary], theme: Theme, *, now: float) -> 
             _age_label(task.last_heartbeat_at, now),
             failures,
             escape(task.branch_name) if task.branch_name else "—",
-            escape(task.title),
+            title_cell,
         )
     return table
 
@@ -398,7 +419,9 @@ def _task_metadata_table(
             escape(task.workspace_path) if task.workspace_path else "—",
             escape(task.goal_mode) if task.goal_mode else "—",
             escape(task.current_step_key) if task.current_step_key else "—",
-            escape(task.completion_contract[:48]) if task.completion_contract else "—",
+            escape(truncate_terminal_text(task.completion_contract, 48))
+            if task.completion_contract
+            else "—",
         )
     return table
 

@@ -263,7 +263,7 @@ def test_disk_section_renders_in_operations_panel(hermes_home: Path, sample_db: 
     compact = render_to_str(render_panel(12, state, Theme()), width=100, no_color=True)
     detail = render_to_str(render_panel(12, state, Theme(), detail=True), width=180, no_color=True)
     assert "1 unrotated log > 10 MB" in compact
-    assert "WAL 53.5M (> 50 MB)" in compact
+    assert "WAL 51.0 MB (> 50 MB)" in compact
     assert "Disk & Retention" in detail
     assert "gateway.error.log" in detail
     assert "unrotated" in detail

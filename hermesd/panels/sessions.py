@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import TypedDict
 
 import rich.box
@@ -9,6 +10,7 @@ from rich.table import Table
 from rich.text import Text
 
 from hermesd.models import (
+    AUTHORITATIVE_COST_STATUSES,
     ActiveSurface,
     DashboardState,
     GatewayHygieneState,
@@ -29,6 +31,8 @@ from hermesd.panels.formatting import (
     sanitize_terminal_text,
     section_heading,
     sparkline,
+    tail_terminal_text,
+    truncate_terminal_text,
 )
 from hermesd.panels.formatting import (
     escape_terminal_text as escape,
@@ -87,6 +91,21 @@ _SURFACE_CAPACITY_NOTE = (
 # Message-search results arrive as a new set object, so identity tracks
 # content there too.
 _detail_sessions_memo: IdentityMemo[list[SessionInfo]] = IdentityMemo()
+# Compact summary rolls up all lifetime sessions; memoize across 2 Hz frames.
+_compact_summary_memo: IdentityMemo[tuple[int, int, int, int]] = IdentityMemo()
+
+
+def _compact_session_totals(sessions: list[SessionInfo], now: float) -> tuple[int, int, int, int]:
+    now_sec = int(now) if math.isfinite(now) else 0
+    return _compact_summary_memo.get(
+        (sessions, now_sec),
+        lambda: (
+            sum(1 for s in sessions if s.is_active),
+            sum(s.message_count for s in sessions),
+            sum(s.tool_call_count for s in sessions),
+            sum(1 for s in sessions if s.compression_recovery_active(now)),
+        ),
+    )
 
 
 def render_sessions(
@@ -103,11 +122,11 @@ def render_sessions(
 
 
 def _render_compact(state: DashboardState, theme: Theme) -> Panel:
-    active = [s for s in state.sessions if s.is_active]
-    total_msgs = sum(s.message_count for s in state.sessions)
-    total_tc = sum(s.tool_call_count for s in state.sessions)
+    active_count, total_msgs, total_tc, recovering = _compact_session_totals(
+        state.sessions, state.collected_at
+    )
     lines = Text()
-    lines.append(f"  {len(active)} active", style=f"bold {theme.ui_ok}")
+    lines.append(f"  {active_count} active", style=f"bold {theme.ui_ok}")
     lines.append(f" / {len(state.sessions)} total", style=theme.banner_dim)
     if state.active_surface_count > 0:
         # The registry count is entries, not running turns: only an identity check
@@ -136,7 +155,6 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
             lines.append(f"  cap {cap}", style=f"bold {theme.ui_warn}")
         else:
             lines.append(f"  cap {cap}", style=theme.banner_text)
-    recovering = sum(1 for s in state.sessions if s.compression_recovery_active(state.collected_at))
     if recovering:
         # A live cooldown or an armed anti-thrash deadline: the compressor is
         # backing off on these sessions right now.
@@ -171,8 +189,8 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
         lines.append(f"  {state.terminal_sessions.count} cli tty", style=theme.banner_dim)
     lines.append(f"   {total_msgs} msgs  {total_tc} tools\n", style=theme.banner_text)
     for s in state.sessions[:4]:
-        sid_short = s.session_id[-6:] if len(s.session_id) > 6 else s.session_id
-        lines.append(f"  #{sanitize_terminal_text(sid_short)}", style=theme.session_label)
+        sid_short = tail_terminal_text(s.session_id, 6)
+        lines.append(f"  #{sid_short}", style=theme.session_label)
         lines.append(f" {sanitize_terminal_text(s.source):<4}", style=theme.ui_label)
         if s.is_active:
             lines.append(" ● ", style=f"bold {theme.ui_ok}")
@@ -305,12 +323,16 @@ def _sessions_table(sessions: list[SessionInfo], theme: Theme) -> Table:
         sid.append_text(active)
         if s.pinned:
             sid.append(f"{_PIN_MARKER} ", style=theme.ui_accent)
-        sid.append(sanitize_terminal_text(s.session_id[-8:]))
+        sid.append(tail_terminal_text(s.session_id, 8))
+        cost_estimated = not _is_cost_authoritative(s)
+        cost_label = (
+            f"~{fmt_usd(_display_cost(s))}" if cost_estimated else fmt_usd(_display_cost(s))
+        )
         table.add_row(
             sid,
             escape(s.source),
             escape(s.model) if s.model else "—",
-            escape(s.parent_session_id[-8:]) if s.parent_session_id else "—",
+            escape(tail_terminal_text(s.parent_session_id, 8)) if s.parent_session_id else "—",
             escape(s.billing_provider) if s.billing_provider else "—",
             escape(s.cost_status) if s.cost_status else "—",
             escape(s.pricing_version) if s.pricing_version else "—",
@@ -318,7 +340,7 @@ def _sessions_table(sessions: list[SessionInfo], theme: Theme) -> Table:
             str(s.tool_call_count),
             fmt_tokens(s.input_tokens),
             fmt_tokens(s.output_tokens),
-            fmt_usd(_display_cost(s)),
+            cost_label,
         )
     return table
 
@@ -376,6 +398,11 @@ def _session_matches(
             session.handoff_state,
             session.handoff_platform,
             session.handoff_error,
+            session.display_name,
+            session.git_branch,
+            session.profile_name,
+            session.chat_type,
+            session.transport_profile,
             session.title or "",
         ]
     ).lower()
@@ -516,6 +543,11 @@ def _session_display_name(session: SessionInfo) -> str:
     return session.display_name or session.title or ""
 
 
+def _is_cost_authoritative(session: SessionInfo) -> bool:
+    """True when the session's displayed cost is provider-billed/authoritative."""
+    return session.actual_cost_usd > 0 or session.cost_status in AUTHORITATIVE_COST_STATUSES
+
+
 def _display_cost(session: SessionInfo) -> float:
     """Provider-billed cost when known, otherwise the resolved estimate."""
     if session.actual_cost_usd > 0:
@@ -528,13 +560,13 @@ def _activity_at(session: SessionInfo) -> float:
 
 
 def _age_label(timestamp: float, now: float) -> str:
-    if timestamp <= 0:
+    if not math.isfinite(timestamp) or timestamp <= 0:
         return "—"
     return fmt_age_seconds(now - timestamp)
 
 
 def _truncate(value: str, limit: int) -> str:
-    return value if len(value) <= limit else f"{value[: limit - 1]}…"
+    return truncate_terminal_text(value, limit, ellipsis="…")
 
 
 def _activity_table(sessions: list[SessionInfo], theme: Theme, *, now: float) -> Table | None:
@@ -572,7 +604,7 @@ def _activity_table(sessions: list[SessionInfo], theme: Theme, *, now: float) ->
         branch = session.git_branch
         via = [escape(session.transport_profile) if session.transport_profile else "—"]
         table.add_row(
-            escape(f"{pin}{session.session_id[-8:]}"),
+            escape(f"{pin}{tail_terminal_text(session.session_id, 8)}"),
             escape(_truncate(name, _MAX_NAME_CHARS)) if name else "—",
             escape(_truncate(branch, _MAX_BRANCH_CHARS)) if branch else "—",
             escape(session.profile_name) if session.profile_name else "—",
@@ -680,10 +712,12 @@ def _surfaces_table(surfaces: list[ActiveSurface], theme: Theme) -> Table | None
     table.add_column("State", style=theme.banner_dim)
     for surface in surfaces[:_DETAIL_MAX_SURFACE_ROWS]:
         table.add_row(
-            escape(surface.session_id[-8:]),
+            escape(tail_terminal_text(surface.session_id, 8)),
             escape(surface.surface) if surface.surface else "—",
             str(surface.pid),
-            escape(surface.lease_id[:_LEASE_ID_CHARS]) if surface.lease_id else "—",
+            escape(truncate_terminal_text(surface.lease_id, _LEASE_ID_CHARS))
+            if surface.lease_id
+            else "—",
             fmt_age_seconds(surface.started_at_age_seconds),
             _surface_state_label(surface, theme),
         )
@@ -734,22 +768,29 @@ def _compression_warnings(sessions: list[SessionInfo], theme: Theme, *, now: flo
     deadline that has already elapsed renders as nothing at all rather than as a
     warning about a timer that is no longer running.
     """
-    recent = sessions[:_COMPRESSION_WARNING_ROWS]
     lines = Text()
-    for session in recent:
+    error_shown = 0
+    for session in sessions:
         if not session.compression_failure_error:
             continue
         error = _truncate(session.compression_failure_error, _MAX_ERROR_CHARS)
-        lines.append(f"  {sanitize_terminal_text(session.session_id[-8:])}  ", style=theme.ui_label)
-        lines.append(f"{sanitize_terminal_text(error)}\n", style=theme.ui_warn)
-    for session in recent:
+        lines.append(f"  {tail_terminal_text(session.session_id, 8)}  ", style=theme.ui_label)
+        lines.append(f"{error}\n", style=theme.ui_warn)
+        error_shown += 1
+        if error_shown >= _COMPRESSION_WARNING_ROWS:
+            break
+    recovery_shown = 0
+    for session in sessions:
         if not session.compression_recovery_active(now):
             continue
-        lines.append(f"  {sanitize_terminal_text(session.session_id[-8:])}  ", style=theme.ui_label)
+        lines.append(f"  {tail_terminal_text(session.session_id, 8)}  ", style=theme.ui_label)
         lines.append("recovery — ", style=theme.ui_accent)
         lines.append(
             f"{sanitize_terminal_text(_recovery_detail(session, now))}\n", style=theme.ui_warn
         )
+        recovery_shown += 1
+        if recovery_shown >= _COMPRESSION_WARNING_ROWS:
+            break
     if not lines.plain:
         return None
     lines.append(f"  {_COMPRESSION_WARNING_NOTE}", style=theme.banner_dim)
@@ -784,6 +825,8 @@ def _recovery_detail(session: SessionInfo, now: float) -> str:
 
 def _duration_label(seconds: float) -> str:
     """A countdown window; sub-second values keep one decimal place."""
+    if not math.isfinite(seconds) or seconds < 0:
+        return "—"
     if seconds < 1.0:
         return f"{seconds:.1f}s"
     return fmt_age_seconds(seconds)
@@ -820,12 +863,12 @@ def _runtime_table(sessions: list[SessionInfo], theme: Theme) -> Table | None:
             for part in [
                 session.handoff_state,
                 session.handoff_platform,
-                session.handoff_error[:40],
+                truncate_terminal_text(session.handoff_error, 40),
             ]
             if part
         )
         table.add_row(
-            escape(session.session_id[-8:]),
+            escape(tail_terminal_text(session.session_id, 8)),
             str(session.api_call_count),
             escape(_cwd_label(session.cwd)),
             ", ".join(flags) if flags else "—",
@@ -854,7 +897,7 @@ def _billing_table(sessions: list[SessionInfo], theme: Theme) -> Table | None:
     table.add_column("Lifetime / Limit", justify="right", style=theme.banner_dim)
     for session in billing_sessions:
         table.add_row(
-            escape(session.session_id[-8:]),
+            escape(tail_terminal_text(session.session_id, 8)),
             escape(session.end_reason) if session.end_reason else "—",
             escape(session.billing_base_url) if session.billing_base_url else "—",
             escape(session.billing_mode) if session.billing_mode else "—",
@@ -948,7 +991,7 @@ _HYGIENE_NOTE = (
 
 def _ttl_label(lease: SessionLease) -> str:
     expires_in = lease.expires_in_seconds
-    if expires_in is None:
+    if expires_in is None or not math.isfinite(expires_in):
         return "—"
     if expires_in >= 0:
         return f"{fmt_age_seconds(expires_in)} left"
@@ -978,7 +1021,7 @@ def _leases_table(leases: list[SessionLease], theme: Theme) -> Table:
     for lease in leases:
         table.add_row(
             "turn lease" if lease.kind is SessionLeaseKind.TURN_LEASE else "compress lock",
-            escape(lease.key[-_COORDINATION_KEY_CHARS:]),
+            escape(tail_terminal_text(lease.key, _COORDINATION_KEY_CHARS)),
             str(lease.pid) if lease.pid else "—",
             fmt_age_seconds(lease.held_seconds),
             _ttl_label(lease),
@@ -1008,7 +1051,7 @@ def _hygiene_table(rows: list[GatewayHygieneState], theme: Theme) -> Table:
     table.add_column("Last error", style=theme.banner_dim)
     for row in rows:
         table.add_row(
-            escape(row.session_key[-_COORDINATION_KEY_CHARS:]),
+            escape(tail_terminal_text(row.session_key, _COORDINATION_KEY_CHARS)),
             str(row.failure_streak),
             escape(_hygiene_effect_label(row.suspended)),
             escape(_truncate(row.compression_failure_error, _MAX_COORDINATION_ERROR_CHARS))
@@ -1050,7 +1093,7 @@ def _routes_table(routes: list[GatewayRouteState], theme: Theme) -> Table:
     table.add_column("Flags", style=theme.ui_warn)
     for route in routes:
         table.add_row(
-            escape(route.session_key[-_COORDINATION_KEY_CHARS:]),
+            escape(tail_terminal_text(route.session_key, _COORDINATION_KEY_CHARS)),
             escape(route.platform) if route.platform else "—",
             escape(route.chat_type) if route.chat_type else "—",
             fmt_age_seconds(route.turn_age_seconds),
@@ -1099,7 +1142,7 @@ def _reset_churn_section(coord: SessionCoordinationState, theme: Theme) -> Rende
     table.add_column("Resets", justify="right", style=theme.ui_accent)
     for generation in coord.generations[:_RESET_CHURN_ROWS]:
         table.add_row(
-            escape(generation.session_key[-_COORDINATION_KEY_CHARS:]),
+            escape(tail_terminal_text(generation.session_key, _COORDINATION_KEY_CHARS)),
             escape(generation.source) if generation.source else "—",
             str(generation.generation),
         )
@@ -1137,7 +1180,7 @@ def _terminal_section(term: TerminalSessionReadout, theme: Theme) -> RenderableT
     for row in term.sessions[:_TERMINAL_ROWS]:
         table.add_row(
             escape(row.terminal),
-            escape(row.session_id[-8:]) if row.session_id else "—",
+            escape(tail_terminal_text(row.session_id, 8)) if row.session_id else "—",
             escape(_cwd_label(row.cwd)) if row.cwd else "—",
             fmt_age_seconds(row.age_seconds),
         )

@@ -127,8 +127,8 @@ def test_detail_renders_state_db_section():
     text = render_to_str(render_operations(state, Theme(), detail=True), width=160)
     assert "State DB" in text
     assert "Schema Version" in text
-    assert "467.0M db" in text
-    assert "4.1M wal" in text
+    assert "445.4 MB db" in text
+    assert "3.9 MB wal" in text
     assert "3d" in text
 
 
@@ -142,7 +142,7 @@ def test_detail_renders_snapshot_and_web_ui_summary_rows():
     )
     text = render_to_str(render_operations(state, Theme(), detail=True), width=160)
     assert "Snapshots" in text
-    assert "1.1G" in text
+    assert "1.0 GB" in text
     assert "newest 3d ago" in text
     assert "314422207985" in text
 
@@ -951,10 +951,10 @@ def test_verification_summary_shows_one_line_not_the_whole_output() -> None:
 
 
 def test_size_label_saturates_absurd_byte_counts() -> None:
-    """DB/JSON byte counts can be arbitrary-precision ints; dividing one into a
-    float raises OverflowError, so the label saturates at a bounded sentinel."""
+    """DB/JSON byte counts can be arbitrary-precision ints; _size_label delegates
+    to binary fmt_bytes and saturates at a bounded sentinel."""
     from hermesd.panels.operations import _size_label
 
-    assert _size_label(10**400) == ">=1000T"
-    assert _size_label(2 * 10**12) == "2000.0G"
-    assert _size_label(512) == "512"
+    assert _size_label(10**400) == ">=1024 TB"
+    assert _size_label(2 * 1024**4) == "2.0 TB"
+    assert _size_label(512) == "512 B"

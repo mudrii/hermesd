@@ -25,6 +25,7 @@ from hermesd.panels.formatting import (
     fmt_iso_timestamp,
     sanitize_terminal_text,
     section_heading,
+    truncate_terminal_text,
 )
 from hermesd.theme import Theme
 
@@ -173,7 +174,7 @@ def _platforms_table(gw: GatewayState, theme: Theme) -> Table:
         if p.needs_attention:
             status.append("  ! needs attention", style=f"bold {theme.ui_warn}")
         error_parts = [p.error_code, p.error_message]
-        error = " / ".join(escape(part) for part in error_parts if part) or "—"
+        error = escape(" / ".join(part for part in error_parts if part)) or "—"
         table.add_row(
             escape(p.name),
             _or_dash(p.profile),
@@ -296,10 +297,9 @@ def _status_header(state: DashboardState, theme: Theme) -> Text:
                 f"  ⚠ watchdog exit: {sanitize_terminal_text(gw.watchdog_exit_reason)}",
                 style=theme.ui_error,
             )
-            header.append(
-                f"\n    {_WATCHDOG_EXIT_WORDING.get(gw.watchdog_exit_reason, '')}",
-                style=theme.banner_dim,
-            )
+            wording = _WATCHDOG_EXIT_WORDING.get(gw.watchdog_exit_reason, "")
+            if wording:
+                header.append(f"\n    {wording}", style=theme.banner_dim)
     if gw.hermes_version:
         header.append(
             f"\n  Hermes v{sanitize_terminal_text(gw.hermes_version)}",
@@ -600,7 +600,7 @@ def _liveness_text(gw: GatewayState, theme: Theme) -> Text:
     text.append("\n  Code: ", style=theme.ui_label)
     text.append(_text_or_dash(gw.code_version), style=theme.banner_text)
     text.append(
-        f"  sha {_text_or_dash(gw.code_sha[:12])}"
+        f"  sha {_text_or_dash(truncate_terminal_text(gw.code_sha, 12))}"
         f"  config {_text_or_dash(gw.config_generation_short)}"
         f"  session store {_text_or_dash(gw.session_store_status)}",
         style=theme.banner_dim,
@@ -702,6 +702,8 @@ def _forensic_files_text(gw: GatewayState, theme: Theme) -> Text:
 def _updates_section(gw: GatewayState, theme: Theme) -> list[RenderableType]:
     if not (
         gw.last_update_outcome
+        or gw.update_receipt_unfinished
+        or gw.update_pending_manual_serve_count
         or gw.runtime_code_skew
         or gw.runtime_code_skew_source
         or gw.update_history_failed
@@ -714,10 +716,13 @@ def _updates_section(gw: GatewayState, theme: Theme) -> list[RenderableType]:
         _text_or_dash(gw.last_update_outcome),
         style=theme.ui_warn if gw.update_receipt_unfinished else theme.ui_ok,
     )
-    text.append(
-        f"  finished {fmt_age_seconds(gw.last_update_finished_age_seconds)} ago",
-        style=theme.banner_dim,
-    )
+    if gw.last_update_finished_age_seconds is not None:
+        text.append(
+            f"  finished {fmt_age_seconds(gw.last_update_finished_age_seconds)} ago",
+            style=theme.banner_dim,
+        )
+    elif gw.update_receipt_unfinished:
+        text.append("  unfinished", style=theme.ui_warn)
     if gw.update_post_swap_pid is not None:
         text.append(
             f"  finished by post-swap pid {gw.update_post_swap_pid}", style=theme.banner_dim

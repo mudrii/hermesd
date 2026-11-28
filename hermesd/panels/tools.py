@@ -195,12 +195,15 @@ def _pid_label(pid: int, alive: bool, identity: WorkerIdentity = WorkerIdentity.
     """PID cell, marked with ✗ when the recorded pid is gone.
 
     A live pid whose start time no longer matches the recorded ``create_time``
-    belongs to another process, so it is marked as reused rather than alive.
+    belongs to another process, so it is marked as reused rather than alive;
+    ``UNVERIFIED`` marks a live pid whose start time could not be confirmed.
     """
     if not pid:
         return "—"
     if identity is WorkerIdentity.REUSED:
         return f"{pid} ✗ pid reused"
+    if identity is WorkerIdentity.UNVERIFIED:
+        return f"{pid} ?" if alive else f"{pid} ✗"
     return str(pid) if alive else f"{pid} ✗"
 
 

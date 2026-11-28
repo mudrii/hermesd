@@ -8,7 +8,7 @@ from rich.text import Text
 
 from hermesd.models import DashboardState, MemoryOverview
 from hermesd.panels.formatting import escape_terminal_text as escape
-from hermesd.panels.formatting import sanitize_terminal_text, section_heading
+from hermesd.panels.formatting import fmt_bytes, sanitize_terminal_text, section_heading
 from hermesd.theme import Theme
 
 
@@ -115,6 +115,7 @@ def _soul_compact_label(memory: MemoryOverview) -> str:
 def _soul_summary(size_bytes: int, excerpt: str) -> str:
     if size_bytes <= 0:
         return "missing"
+    size_label = f"{size_bytes} bytes" if size_bytes < 1024 else fmt_bytes(size_bytes)
     if excerpt:
-        return f"{size_bytes} bytes"
-    return f"{size_bytes} bytes (empty)"
+        return size_label
+    return f"{size_label} (empty)"

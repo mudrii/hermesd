@@ -50,9 +50,11 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
 def _render_detail(state: DashboardState, theme: Theme, profile_view_index: int) -> Panel:
     profiles = state.profiles.profiles
     if not profiles:
-        empty = Text("  No profiles found", style=theme.banner_dim)
+        empty_sections: list[RenderableType] = [Text("  No profiles found", style=theme.banner_dim)]
+        if state.profiles.duplicate_platform_credentials:
+            empty_sections.append(_duplicate_credentials_text(state, theme))
         return Panel(
-            empty,
+            Group(*empty_sections),
             title=f"[{theme.panel_title_style}]\\[9] Profiles[/]",
             title_align="left",
             border_style=theme.panel_border_style,
@@ -87,7 +89,7 @@ def _render_detail(state: DashboardState, theme: Theme, profile_view_index: int)
             str(profile.session_count),
             str(profile.skill_count),
             fmt_bytes(profile.db_size_bytes),
-            _format_timestamp(profile.latest_log_mtime),
+            _format_timestamp(profile.latest_log_mtime, now=state.collected_at),
             _files_label(profile.config_present, profile.env_present),
         )
 
@@ -148,13 +150,14 @@ def _duplicate_credentials_text(state: DashboardState, theme: Theme) -> Text:
     return text
 
 
-def _format_timestamp(value: float | None) -> str:
+def _format_timestamp(value: float | None, *, now: float | None = None) -> str:
     if value is None or value <= 0:
         return "—"
     try:
         formatted = datetime.fromtimestamp(value).strftime("%Y-%m-%d %H:%M")
     except (OverflowError, OSError, ValueError):
         return "—"
-    if value > time.time() + 60:
+    reference = now if now is not None and now > 0 else time.time()
+    if value > reference + 60:
         return f"{formatted} (future)"
     return formatted

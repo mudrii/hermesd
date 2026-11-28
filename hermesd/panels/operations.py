@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import rich.box
 from rich.console import Group, RenderableType
 from rich.panel import Panel
@@ -32,7 +34,13 @@ from hermesd.models import (
     checkpoint_prune_overdue_after,
 )
 from hermesd.panels.formatting import escape_terminal_text as escape
-from hermesd.panels.formatting import fmt_age_seconds, sanitize_terminal_text
+from hermesd.panels.formatting import (
+    fmt_age_seconds,
+    fmt_bytes,
+    sanitize_single_line_text,
+    sanitize_terminal_text,
+    truncate_terminal_text,
+)
 from hermesd.panels.logs import log_health_summary
 from hermesd.theme import Theme
 
@@ -117,7 +125,7 @@ def estop_banner(runtime: RuntimeStatus) -> str:
     """One-line ESTOP banner, terminal-sanitized (plain text, never markup)."""
     label = "⏸ PAUSED (ESTOP)"
     if runtime.estop_reason:
-        label = f"{label}: {sanitize_terminal_text(runtime.estop_reason)}"
+        label = f"{label}: {sanitize_single_line_text(runtime.estop_reason)}"
     if runtime.estop_age_seconds is not None:
         label = f"{label}, since {fmt_age_seconds(runtime.estop_age_seconds)} ago"
     return label
@@ -182,7 +190,12 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
         lines.append(f"{ops.blocked_script_count}\n", style=theme.ui_warn)
     if ops.pending_action_total:
         oldest = max(
-            (entry.oldest_age_seconds or 0.0 for entry in ops.pending_actions), default=None
+            (
+                entry.oldest_age_seconds
+                for entry in ops.pending_actions
+                if entry.oldest_age_seconds is not None
+            ),
+            default=None,
         )
         lines.append("  Pending review: ", style=theme.ui_label)
         lines.append(
@@ -233,7 +246,7 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
 
 def _render_detail(state: DashboardState, theme: Theme) -> Panel:
     ops = state.operations
-    no_artifacts = _has_no_artifacts(ops)
+    no_artifacts = _has_no_artifacts(ops, state)
     sections: list[RenderableType] = []
     if state.runtime.estop_engaged:
         sections.append(Text(f"  {estop_banner(state.runtime)}", style=f"bold {theme.ui_error}"))
@@ -343,7 +356,7 @@ def _heading(label: str, theme: Theme) -> Text:
     return Text(f"\n{label}\n", style=f"bold {theme.ui_label}")
 
 
-def _has_no_artifacts(ops: OperationsState) -> bool:
+def _has_no_artifacts(ops: OperationsState, state: DashboardState | None = None) -> bool:
     """True when the detail view has nothing to read out but its own empty text.
 
     Mirrors the section gates in ``_render_detail``: every marker and summary
@@ -361,11 +374,13 @@ def _has_no_artifacts(ops: OperationsState) -> bool:
         and not ops.goal_count
         and not ops.delegation_count
         and not ops.delegation_live_manifests
+        and not ops.delegation_live_unparsed_count
         and not ops.process_receipts.receipt_count
         and not ops.snapshot_count
         and not ops.state_db_size_bytes
         and not ops.state_db_schema_version
         and not ops.web_ui_build_hash
+        and ops.web_ui_built_age_seconds is None
         and not ops.desktop_build_stamp
         and not ops.blocked_script_count
         and not ops.pending_action_total
@@ -374,6 +389,7 @@ def _has_no_artifacts(ops: OperationsState) -> bool:
         and not ops.db_recovery.artifacts_present
         and not ops.hosted_rooms.db_present
         and not ops.api_runs.db_present
+        and (state is None or (not state.logs.health and not _disk_has_readout(state.disk)))
     )
 
 
@@ -446,10 +462,10 @@ def _hosted_room_summary_table(hosted: HostedRoomState, theme: Theme) -> Table:
 def _hosted_event_kind_label(hosted: HostedRoomState) -> str:
     """The closed-vocabulary histogram; keys are escaped even though the reader
     allowlists them, because a panel never trusts what a model can hold."""
-    parts = [f"{escape(kind)} {count}" for kind, count in sorted(hosted.event_kind_counts.items())]
+    parts = [f"{kind} {count}" for kind, count in sorted(hosted.event_kind_counts.items())]
     if hosted.unknown_event_kind_count:
         parts.append(f"unknown {hosted.unknown_event_kind_count}")
-    return " · ".join(parts)
+    return escape(" · ".join(parts))
 
 
 def _hosted_rooms_table(hosted: HostedRoomState, theme: Theme) -> Table:
@@ -460,7 +476,7 @@ def _hosted_rooms_table(hosted: HostedRoomState, theme: Theme) -> Table:
     table.add_column("Epoch", justify="right", style=theme.banner_dim)
     table.add_column("Rev", justify="right", style=theme.banner_dim)
     table.add_column("Latest Seq", justify="right", style=theme.banner_text)
-    table.add_column("Events", justify="right", style=theme.banner_dim)
+    table.add_column("Event Bytes", justify="right", style=theme.banner_dim)
     table.add_column("Updated", style=theme.banner_dim)
     table.add_column("State", style=theme.banner_text)
     for room in hosted.rooms:
@@ -557,7 +573,7 @@ def _api_runs_table(api_runs: ApiRunReservationsState, theme: Theme) -> Table:
 
 def _retention_label(seconds: float | None) -> str:
     """Time until upstream may prune the row; None means no explicit deadline."""
-    if seconds is None:
+    if seconds is None or not math.isfinite(seconds):
         return "—"
     if seconds < 0:
         return f"{fmt_age_seconds(-seconds)} overdue"
@@ -675,21 +691,23 @@ def _pending_actions_label(ops: OperationsState) -> str:
     """Staged writes per subsystem: counts and oldest age, never the payload."""
     parts = []
     for entry in ops.pending_actions:
-        label = f"{escape(entry.subsystem)}: {entry.count} · oldest {fmt_age_seconds(entry.oldest_age_seconds)}"
+        label = (
+            f"{entry.subsystem}: {entry.count} · oldest {fmt_age_seconds(entry.oldest_age_seconds)}"
+        )
         if entry.unreadable_count:
             label += f" ({entry.unreadable_count} unreadable)"
         parts.append(label)
-    return "  ".join(parts) + "  — /<subsystem> approve|reject <id>"
+    return escape("  ".join(parts) + "  — /<subsystem> approve|reject <id>")
 
 
 def _blocked_scripts_label(ops: OperationsState) -> str:
     """Refused-shell-script count, newest age and names — never their contents."""
-    names = ", ".join(escape(name) for name in ops.blocked_script_names)
+    names = ", ".join(ops.blocked_script_names)
     label = (
         f"{ops.blocked_script_count} "
         f"(newest {fmt_age_seconds(ops.newest_blocked_script_age_seconds)} ago)"
     )
-    return f"{label}: {names}" if names else label
+    return escape(f"{label}: {names}") if names else label
 
 
 def _recovery_section(recovery: DbRecoveryState, theme: Theme) -> list[RenderableType]:
@@ -746,11 +764,11 @@ def _retired_wal_label(recovery: DbRecoveryState) -> str:
         parts.append("newest has no readable manifest.json")
         return " · ".join(parts)
     age = fmt_age_seconds(newest.captured_at_age_seconds)
-    parts.append(f"newest {escape(newest.captured_at) or '—'} ({age} ago)")
-    parts.append(f"trigger={escape(newest.trigger) or '—'}")
+    parts.append(f"newest {newest.captured_at or '—'} ({age} ago)")
+    parts.append(f"trigger={newest.trigger or '—'}")
     parts.append(f"wal {_size_label(newest.wal_bytes)}")
-    parts.append(f"main {escape(newest.main_mode) or '—'}")
-    return " · ".join(parts)
+    parts.append(f"main {newest.main_mode or '—'}")
+    return escape(" · ".join(parts))
 
 
 def _lock_files_label(recovery: DbRecoveryState) -> str:
@@ -875,6 +893,8 @@ def _live_tasks_text(manifest: DelegationLiveManifest, theme: Theme) -> Text:
         label = f"  task {task.index} · {status}"
         if task.exit_reason:
             label += f" · exit {sanitize_terminal_text(task.exit_reason)}"
+        if task.goal:
+            label += f" · {truncate_terminal_text(task.goal, 80, ellipsis='…')}"
         lines.append(label + "\n", style=theme.banner_text)
         for tail_line in task.log_tail:
             lines.append(f"    {sanitize_terminal_text(tail_line)}\n", style=theme.banner_dim)
@@ -926,8 +946,9 @@ def _receipts_table(receipts: ProcessReceiptsState, theme: Theme) -> Table:
 
 
 def _single_line(value: str) -> str:
-    """Collapse a multi-line tail to one table cell, keeping the newest text."""
-    collapsed = " ⏎ ".join(part for part in value.splitlines() if part.strip())
+    """Collapse a multi-line tail to one table cell, sanitizing before slicing."""
+    cleaned = sanitize_terminal_text(value)
+    collapsed = " ⏎ ".join(part for part in cleaned.splitlines() if part.strip())
     return collapsed[-120:] if len(collapsed) > 120 else collapsed
 
 
@@ -972,7 +993,10 @@ def _log_health_table(state: DashboardState, theme: Theme) -> Table:
         table.add_row(escape(health.path), escape(log_health_summary(health)))
         for top in health.top:
             count = f"{top.last_24h}/24h" + (f" (+{top.undated} undated)" if top.undated else "")
-            table.add_row("", f"[{theme.banner_dim}]{count}[/]  {escape(top.signature)}")
+            row_text = Text()
+            row_text.append(count, style=theme.banner_dim)
+            row_text.append(f"  {sanitize_terminal_text(top.signature)}")
+            table.add_row("", row_text)
     return table
 
 
@@ -1035,7 +1059,7 @@ def _disk_table(ops: OperationsState, disk: DiskUsageState, theme: Theme) -> Tab
     )
     for hog in disk.cache_hogs:
         table.add_row(
-            f"cache/{escape(hog.name)}",
+            escape(f"cache/{hog.name}"),
             f"[{theme.ui_warn}]⚠ {_approx_size(hog.size_bytes, hog.size_truncated)} "
             "outside every pruner[/]",
         )
@@ -1056,8 +1080,8 @@ def _journal_modes_label(databases: list[DatabaseJournal]) -> str:
     parts = []
     for db in databases:
         mode = db.journal_mode or f"? ({db.error})"
-        parts.append(f"{escape(db.name)}: {escape(mode)}")
-    return " · ".join(parts)
+        parts.append(f"{db.name}: {mode}")
+    return escape(" · ".join(parts))
 
 
 def _log_files_table(disk: DiskUsageState, theme: Theme) -> Table:
@@ -1069,7 +1093,7 @@ def _log_files_table(disk: DiskUsageState, theme: Theme) -> Table:
     for entry in disk.log_files:
         growth = (
             "—"
-            if entry.growth_bytes_per_hour is None
+            if entry.growth_bytes_per_hour is None or not math.isfinite(entry.growth_bytes_per_hour)
             else _size_label(max(0, int(entry.growth_bytes_per_hour)))
         )
         if entry.rotated_upstream:
@@ -1106,19 +1130,21 @@ def _snapshots_table(ops: OperationsState, theme: Theme) -> Table:
     return table
 
 
-def _snapshot_manifest_label(snap: StateSnapshotSummary, theme: Theme) -> str:
+def _snapshot_manifest_label(snap: StateSnapshotSummary, theme: Theme) -> Text:
     if snap.kind == "file":
-        return "loose db (no manifest)"
+        return Text("loose db (no manifest)")
     if not snap.manifest_present:
-        return f"[{theme.banner_dim}]no manifest[/]"
-    parts = [f"{snap.file_count} files"]
+        return Text("no manifest", style=theme.banner_dim)
+    label = Text(f"{snap.file_count} files")
     if snap.failed_dbs:
-        names = ", ".join(escape(name) for name in snap.failed_dbs)
-        parts.append(f"[{theme.ui_warn}]⚠ failed DBs: {names}[/]")
+        names = ", ".join(sanitize_terminal_text(name) for name in snap.failed_dbs)
+        label.append(" · ")
+        label.append(f"⚠ failed DBs: {names}", style=theme.ui_warn)
     if snap.oversized_skipped:
-        names = ", ".join(escape(name) for name in snap.oversized_skipped)
-        parts.append(f"[{theme.ui_warn}]oversized skipped: {names}[/]")
-    return " · ".join(parts)
+        names = ", ".join(sanitize_terminal_text(name) for name in snap.oversized_skipped)
+        label.append(" · ")
+        label.append(f"oversized skipped: {names}", style=theme.ui_warn)
+    return label
 
 
 def _state_db_table(ops: OperationsState, theme: Theme) -> Table:
@@ -1222,7 +1248,8 @@ _SUMMARY_CELL_CHARS = 120
 
 
 def _first_line(text: str) -> str:
-    line = next((part.strip() for part in text.splitlines() if part.strip()), "")
+    cleaned = sanitize_terminal_text(text)
+    line = next((part.strip() for part in cleaned.splitlines() if part.strip()), "")
     if len(line) > _SUMMARY_CELL_CHARS:
         return line[: _SUMMARY_CELL_CHARS - 1] + "…"
     return line
@@ -1256,13 +1283,20 @@ def _goals_table(ops: OperationsState, theme: Theme) -> Table:
         waiting = _goal_waiting_label(goal.waiting_on_pid, goal.waiting_on_session)
         if goal.waiting_reason:
             waiting = f"{waiting} {goal.waiting_reason}".strip()
+        goal_label = goal.goal
+        if goal.subgoal_count:
+            goal_label = (
+                f"{goal_label} ({goal.subgoal_count} subgoals)"
+                if goal_label
+                else f"{goal.subgoal_count} subgoals"
+            )
         goal_table.add_row(
             escape(goal.session_id),
             escape(goal.status),
             f"{goal.turns_used}/{goal.max_turns}" if goal.max_turns else str(goal.turns_used),
             "contract" if goal.has_contract else "—",
             escape(waiting) if waiting else "—",
-            escape(goal.goal),
+            escape(goal_label),
         )
     return goal_table
 
@@ -1337,22 +1371,12 @@ def _discovered_repos_table(ops: OperationsState, theme: Theme) -> Table:
 
 
 def _size_label(size_bytes: int) -> str:
-    # Untrusted byte counts can be arbitrary-precision ints (a TEXT value in a
-    # numeric SQLite column); past 10**15 the precise figure is noise and the
-    # float division would raise OverflowError, so the label saturates.
-    if size_bytes >= 10**15:
-        return ">=1000T"
-    if size_bytes >= 1_000_000_000:
-        return f"{size_bytes / 1_000_000_000:.1f}G"
-    if size_bytes >= 1_000_000:
-        return f"{size_bytes / 1_000_000:.1f}M"
-    if size_bytes >= 1_000:
-        return f"{size_bytes / 1_000:.1f}K"
-    return str(size_bytes)
+    """Binary-unit size label matching the collector's binary MiB/GiB thresholds."""
+    return fmt_bytes(size_bytes)
 
 
 def _age_label(timestamp: float | None, now: float) -> str:
-    if timestamp is None:
+    if timestamp is None or not math.isfinite(timestamp) or timestamp <= 0:
         return "—"
     return fmt_age_seconds(now - timestamp)
 

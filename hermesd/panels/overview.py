@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import rich.box
 from rich.console import Group, RenderableType
 from rich.panel import Panel
@@ -20,6 +22,7 @@ from hermesd.panels.formatting import (
     fmt_age_seconds,
     sanitize_terminal_text,
     section_heading,
+    truncate_terminal_text,
 )
 from hermesd.theme import Theme
 
@@ -136,7 +139,7 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
         sections.append(section_heading("Hooks", theme))
         sections.append(_hooks_table(sm, theme))
 
-    if sm.plugins:
+    if sm.plugins or sm.plugin_scan_truncated:
         sections.append(section_heading("Plugins", theme))
         sections.append(_plugins_table(sm, theme))
         sections.append(_plugins_note(sm, theme))
@@ -195,9 +198,11 @@ def _mcp_cache_section(state: DashboardState, theme: Theme) -> list[RenderableTy
     table.add_column("Key", style=theme.ui_label)
     table.add_column("Value", style=theme.ui_accent)
     names = ", ".join(cache.mcp_cached_server_names)
+    hidden = cache.mcp_cached_server_count - len(cache.mcp_cached_server_names)
+    suffix = f" (+{hidden} more)" if hidden > 0 else ""
     table.add_row(
         "Cached servers",
-        escape(f"{cache.mcp_cached_server_count} ({names})") if names else "—",
+        escape(f"{cache.mcp_cached_server_count} ({names}{suffix})") if names else "—",
     )
     table.add_row("Cache age", fmt_age_seconds(cache.mcp_schema_cache_age_seconds))
     table.add_row("Entry validity", _validity_summary(cache))
@@ -282,11 +287,17 @@ def _entry_detail(entry: MCPCacheEntry) -> str:
     """The TTL story behind an entry's state, in the entry's own numbers."""
     if entry.state is MCPCacheEntryState.UNASSESSABLE:
         return entry.reason or "entry could not be assessed"
-    ttl = _duration_label(entry.ttl_ms / 1000.0) if entry.ttl_ms is not None else ""
+    ttl_seconds = (
+        entry.ttl_ms / 1000.0 if entry.ttl_ms is not None and math.isfinite(entry.ttl_ms) else None
+    )
+    ttl = _duration_label(ttl_seconds) if ttl_seconds is not None else ""
     if entry.state is MCPCacheEntryState.EXPIRED:
         head = f"{ttl} ttl elapsed" if ttl else "ttl elapsed"
-        elapsed = fmt_age_seconds(entry.age_seconds) if entry.age_seconds is not None else ""
-        return f"{head} {elapsed} ago" if elapsed else head
+        if entry.age_seconds is not None and math.isfinite(entry.age_seconds):
+            since_expiry = max(0.0, entry.age_seconds - (ttl_seconds or 0.0))
+            elapsed = fmt_age_seconds(since_expiry)
+            return f"{head} {elapsed} ago"
+        return head
     if not ttl:
         return "no ttl recorded — never expires"
     if entry.remaining_seconds is None:
@@ -296,6 +307,8 @@ def _entry_detail(entry: MCPCacheEntry) -> str:
 
 def _duration_label(seconds: float) -> str:
     """A TTL or a remaining window; sub-second values keep their milliseconds."""
+    if not math.isfinite(seconds) or seconds < 0:
+        return "—"
     if seconds < 1.0:
         return f"{seconds * 1000:.0f}ms"
     return fmt_age_seconds(seconds)
@@ -444,7 +457,7 @@ def _desktop_plugins_table(sm: SkillsMemory, theme: Theme) -> Table:
     plugins_table.add_column("Entry", style=theme.banner_text)
     for plugin in sm.desktop_plugins:
         plugins_table.add_row(
-            escape(sanitize_terminal_text(plugin.name)),
+            escape(plugin.name),
             "plugin.js present",
         )
     return plugins_table
@@ -515,12 +528,11 @@ def _provenance_label(plugin: PluginInfo) -> str:
     tokens: list[str] = []
     if plugin.catalog_name or plugin.catalog_sha:
         tier = plugin.catalog_tier or "community"
-        tokens.append(
-            f"catalog:{tier}@{plugin.catalog_sha[:8]}" if plugin.catalog_sha else f"catalog:{tier}"
-        )
+        sha = truncate_terminal_text(plugin.catalog_sha, 8)
+        tokens.append(f"catalog:{tier}@{sha}" if sha else f"catalog:{tier}")
     if plugin.installed_revision and (plugin.provenance_drift or not tokens):
         verb = "git pinned@" if plugin.pinned else "git@"
-        tokens.append(f"{verb}{plugin.installed_revision[:8]}")
+        tokens.append(f"{verb}{truncate_terminal_text(plugin.installed_revision, 8)}")
     if plugin.provenance_drift:
         tokens.append("⚠ drift")
     return escape(" ".join(tokens)) if tokens else "—"

@@ -26,6 +26,7 @@ from hermesd.collector import Collector
 from hermesd.defaults import DEFAULT_LOG_TAIL_BYTES, DEFAULT_REFRESH_RATE
 from hermesd.models import DashboardState
 from hermesd.panels import PANEL_NAMES, render_panel
+from hermesd.panels.formatting import sanitize_single_line_text
 from hermesd.panels.operations import estop_banner
 from hermesd.theme import Theme, load_theme
 
@@ -166,6 +167,7 @@ class ViewState:
     def cycle_log_view_in(self, views: tuple[str, ...]) -> None:
         if not views:
             return
+        self.scroll_offset = 0
         if self.log_sub_view not in views:
             self.log_sub_view = views[0]
             return
@@ -183,9 +185,11 @@ class ViewState:
 
     def append_filter_char(self, char: str) -> None:
         self.filter_query += char
+        self.scroll_offset = 0
 
     def pop_filter_char(self) -> None:
         self.filter_query = self.filter_query[:-1]
+        self.scroll_offset = 0
 
     def cycle_session_sort(self) -> None:
         idx = _SESSION_SORTS.index(self.session_sort)
@@ -296,41 +300,51 @@ class DashboardApp:
         self._running.set()
 
         # Install handlers before the first collect so Ctrl+C during a slow
-        # initial collect is handled instead of raising a traceback.
-        signal.signal(signal.SIGINT, self._signal_handler)
-        signal.signal(signal.SIGTERM, self._signal_handler)
-
-        self._set_state(self._collector.collect())
-
-        self._collector_thread = threading.Thread(target=self._collector_loop, daemon=True)
-        self._collector_thread.start()
-
-        self._input_thread = threading.Thread(target=self._input_loop, daemon=True)
-        self._input_thread.start()
+        # initial collect is handled instead of raising a traceback, and always
+        # restore the prior handlers on exit.
+        previous_sigint = signal.signal(signal.SIGINT, self._signal_handler)
+        previous_sigterm = signal.signal(signal.SIGTERM, self._signal_handler)
 
         try:
-            with Live(
-                self._build_layout(), console=self._console, refresh_per_second=2, screen=True
-            ) as live:
-                while self._running.is_set():
-                    if self._stop_requested.wait(0.5):
-                        break
-                    if not self._running.is_set():
-                        break
-                    self._spinner_idx = (self._spinner_idx + 1) % len(_DOTS_FRAMES)
-                    live.update(self._build_layout())
-        except KeyboardInterrupt:
-            pass
-        except Exception as exc:
-            # Top-level render boundary: a panel or Live failure must not reach
-            # the user as a traceback. Report one line and exit non-zero;
-            # SystemExit passes through main() untouched, so the process ends
-            # with status 1 after the finally block has closed everything.
-            print(f"hermesd: render failed: {type(exc).__name__}: {exc}", file=sys.stderr)
-            raise SystemExit(1) from exc
+            try:
+                self._set_state(self._collector.collect())
+            except KeyboardInterrupt:
+                return
+            if self._stop_requested.is_set() or not self._running.is_set():
+                return
+
+            self._collector_thread = threading.Thread(target=self._collector_loop, daemon=True)
+            self._collector_thread.start()
+
+            self._input_thread = threading.Thread(target=self._input_loop, daemon=True)
+            self._input_thread.start()
+
+            try:
+                with Live(
+                    self._build_layout(), console=self._console, refresh_per_second=2, screen=True
+                ) as live:
+                    while self._running.is_set():
+                        if self._stop_requested.wait(0.5):
+                            break
+                        if not self._running.is_set():
+                            break
+                        self._spinner_idx = (self._spinner_idx + 1) % len(_DOTS_FRAMES)
+                        live.update(self._build_layout())
+            except KeyboardInterrupt:
+                pass
+            except Exception as exc:
+                # Top-level render boundary: a panel or Live failure must not reach
+                # the user as a traceback. Report one line and exit non-zero;
+                # SystemExit passes through main() untouched, so the process ends
+                # with status 1 after the finally block has closed everything.
+                print(f"hermesd: render failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+                raise SystemExit(1) from exc
         finally:
             self._running.clear()
             self.close()
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(signal.SIGINT, previous_sigint)
+                signal.signal(signal.SIGTERM, previous_sigterm)
 
     def _capture_layout_text(self, panel_num: int | None = None, refresh: bool = False) -> str:
         if refresh:
@@ -427,6 +441,10 @@ class DashboardApp:
         self._force_refresh.set()
         with self._lock:
             self._message_search_inflight = ""
+        # Abort any in-flight SQLite query (search worker or collector thread)
+        # so background threads exit promptly before the DB closes underneath.
+        with contextlib.suppress(Exception):
+            self._collector.interrupt_searches()
         current_thread = threading.current_thread()
         search_thread = self._message_search_thread
         if (
@@ -434,9 +452,6 @@ class DashboardApp:
             and search_thread is not current_thread
             and search_thread.is_alive()
         ):
-            # Abort any in-flight SQLite search so the worker exits promptly,
-            # then join it before the connection is closed underneath it.
-            self._collector.interrupt_searches()
             search_thread.join(timeout=5.0)
         for thread in (self._collector_thread, self._input_thread):
             if thread is not None and thread is not current_thread and thread.is_alive():
@@ -447,6 +462,10 @@ class DashboardApp:
         self._running.clear()
         self._stop_requested.set()
         self._force_refresh.set()
+        with contextlib.suppress(Exception):
+            self._collector.interrupt_searches()
+        with contextlib.suppress(OSError, ValueError):
+            signal.signal(sig, signal.SIG_DFL)
 
     def _collector_loop(self) -> None:
         while self._running.is_set():
@@ -484,17 +503,31 @@ class DashboardApp:
                             # lone ESC O is Alt+O (ignored like other Alt keys).
                             self.handle_key(pending.decode("ascii"))
                             pending = b""
-                        failures = 0
+                        elif pending:
+                            # Discard a stale incomplete CSI prefix so it can
+                            # never wedge subsequent keypresses.
+                            pending = b""
+                        if failures > 0:
+                            failures = 0
+                            with self._lock:
+                                if self._input_error and self._input_error.startswith(
+                                    "input error:"
+                                ):
+                                    self._input_error = None
                         continue
                     data = _os.read(fd, 64)
                     if not data:
                         break
                     action, pending = self._handle_input_data(data, pending)
-                    failures = 0
                     if action == "quit":
                         self._running.clear()
                         self._stop_requested.set()
                         break
+                    if failures > 0:
+                        failures = 0
+                        with self._lock:
+                            if self._input_error and self._input_error.startswith("input error:"):
+                                self._input_error = None
                 except Exception as exc:
                     # Transient termios/select/read errors must not kill the
                     # app: restore the terminal and keep polling. Only a run
@@ -863,17 +896,17 @@ class DashboardApp:
         t.append(f" ⚕ hermesd {__version__}", style=f"bold {active_theme.banner_title} on {bg}")
         if state.runtime.estop_engaged:
             t.append(
-                f"  {estop_banner(state.runtime)}",
+                f"  {sanitize_single_line_text(estop_banner(state.runtime))}",
                 style=f"bold {active_theme.ui_error} on {bg}",
             )
         if state.runtime.banner:
             t.append(
-                f"  {state.runtime.banner}",
+                f"  {sanitize_single_line_text(state.runtime.banner)}",
                 style=f"bold {active_theme.ui_warn} on {bg}",
             )
-        right_labels = [state.profile_mode_label]
+        right_labels = [sanitize_single_line_text(state.profile_mode_label)]
         if state.active_skin != "default":
-            right_labels.insert(0, f"{state.active_skin} skin")
+            right_labels.insert(0, f"{sanitize_single_line_text(state.active_skin)} skin")
         right_text = "   ".join(right_labels)
         right_segment = f"{right_text}   {now} "
         padding_width = max(1, active_console.width - cell_len(t.plain) - cell_len(right_segment))
@@ -967,7 +1000,10 @@ class DashboardApp:
         if editing:
             self._append_footer_action(text, theme, "[Enter]", " Apply  ")
         if query:
-            text.append(f"filter={query}  ", style=f"{theme.banner_dim} on {theme.status_bar_bg}")
+            text.append(
+                f"filter={sanitize_single_line_text(query)}  ",
+                style=f"{theme.banner_dim} on {theme.status_bar_bg}",
+            )
         self._append_footer_action(text, theme, "[q]", " Quit")
 
     def _append_footer_status(
@@ -997,10 +1033,16 @@ class DashboardApp:
         )
         if footer_error:
             text.append("  ", style=f"{theme.session_border} on {bg}")
-            text.append(footer_error, style=f"{theme.ui_error} on {bg}")
+            text.append(
+                sanitize_single_line_text(footer_error),
+                style=f"{theme.ui_error} on {bg}",
+            )
         elif state.runtime.banner:
             text.append("  ", style=f"{theme.session_border} on {bg}")
-            text.append(state.runtime.banner.lower(), style=f"{theme.ui_warn} on {bg}")
+            text.append(
+                sanitize_single_line_text(state.runtime.banner.lower()),
+                style=f"{theme.ui_warn} on {bg}",
+            )
 
     def _build_overview(
         self,
@@ -1136,14 +1178,28 @@ def _decode_input_keys_with_remainder(data: bytes) -> tuple[list[str], bytes]:
             continue
 
         end = next_index + 1
-        while end < len(text) and not ("@" <= text[end] <= "~"):
+        while end < len(text) and " " <= text[end] <= "?":
             end += 1
+        if end - next_index > 32:
+            # Malformed oversized CSI parameter run: consume the optional
+            # terminator byte too and drop the entire sequence rather than
+            # holding an unbounded remainder or leaking trailing parameter bytes.
+            if end < len(text) and "@" <= text[end] <= "~":
+                end += 1
+            index = end
+            continue
         if end >= len(text):
             # Incomplete CSI sequence: hold it back for the next read.
             return keys, text[index:].encode("utf-8", errors="replace")
-        end += 1
-        keys.append(text[index:end])
-        index = end
+        if "@" <= text[end] <= "~":
+            end += 1
+            keys.append(text[index:end])
+            index = end
+        else:
+            # Malformed CSI interrupted by a control char (e.g. ESC/Enter):
+            # abort the bad prefix and resume at `end` so subsequent keypresses
+            # are never swallowed.
+            index = end
     return keys, b""
 
 

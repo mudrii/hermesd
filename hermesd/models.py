@@ -974,6 +974,7 @@ class TokenWindowSummary(BaseModel):
     cache_read_tokens: int = 0
     total_cost_usd: float = 0.0
     cache_ratio: float = 0.0
+    cost_is_estimated: bool | None = None
 
 
 class TokenBreakdown(BaseModel):
@@ -983,6 +984,7 @@ class TokenBreakdown(BaseModel):
     output_tokens: int = 0
     cache_read_tokens: int = 0
     total_cost_usd: float = 0.0
+    cost_is_estimated: bool | None = None
 
 
 class TokenAnalytics(BaseModel):

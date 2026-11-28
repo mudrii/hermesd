@@ -14,7 +14,11 @@ from hermesd.models import (
     LogStreamHealth,
     SourceScope,
 )
-from hermesd.panels.formatting import sanitize_terminal_text
+from hermesd.panels.formatting import (
+    IdentityMemo,
+    sanitize_single_line_text,
+    sanitize_terminal_text,
+)
 from hermesd.theme import Theme
 
 
@@ -34,8 +38,15 @@ _LOG_LEVEL_RANK = {
 _DETAIL_VISIBLE_LOG_LINES = 10
 _MIN_DETAIL_VISIBLE_LOG_LINES = 3
 # Rows the detail spends around its log lines: panel borders and padding (4),
-# tab bar, scope line, position line and the blank row below it (4).
-_DETAIL_CHROME_ROWS = 8
+# plus the blank row between the header block and log lines (1). The header
+# lines themselves (tab bar, scope, optional health/filter, position) are
+# measured for wrapping at detail_width.
+_DETAIL_FIXED_CHROME_ROWS = 5
+# Reusable console for Text.wrap() width measurements (avoids constructing new
+# Console instances twice per 0.5s render tick).
+_MEASURE_CONSOLE = Console(width=120, no_color=True)
+_filtered_logs_memo: IdentityMemo[list[LogLine]] = IdentityMemo()
+_wrapped_heights_memo: IdentityMemo[tuple[int, ...]] = IdentityMemo()
 
 
 def _resolve_log_view(
@@ -46,7 +57,11 @@ def _resolve_log_view(
     if sub_view not in log_map:
         sub_view = next(iter(log_map), "agent")
     unfiltered = log_map.get(sub_view, state.logs.agent_lines)
-    return log_map, sub_view, unfiltered, _filter_log_lines(unfiltered, filter_query)
+    filtered = _filtered_logs_memo.get(
+        (unfiltered, filter_query),
+        lambda: _filter_log_lines(unfiltered, filter_query),
+    )
+    return log_map, sub_view, unfiltered, filtered
 
 
 # Columns the detail panel spends outside its text: the two box edges plus
@@ -57,31 +72,112 @@ _DETAIL_CHROME_COLUMNS = 6
 def _tab_bar(log_map: dict[str, list[LogLine]], sub_view: str, theme: Theme) -> Text:
     tab_bar = Text()
     for name in log_map:
+        safe_name = sanitize_single_line_text(name)
         if name == sub_view:
-            tab_bar.append(f" [{name}] ", style=f"bold {theme.ui_accent}")
+            tab_bar.append(f" [{safe_name}] ", style=f"bold {theme.ui_accent}")
         else:
-            tab_bar.append(f"  {name}  ", style=theme.banner_dim)
+            tab_bar.append(f"  {safe_name}  ", style=theme.banner_dim)
     return tab_bar
 
 
-def _tab_bar_extra_rows(tab_bar: Text, detail_width: int | None) -> int:
-    """Rows the tab bar wraps onto beyond its first, at ``detail_width`` columns.
-
-    Measured with Rich's own wrapping, so the log window matches what renders.
-    Unknown width keeps the historical one-row assumption.
-    """
-    if detail_width is None:
-        return 0
-    inner = max(1, detail_width - _DETAIL_CHROME_COLUMNS)
-    return max(0, len(tab_bar.wrap(Console(width=inner), inner)) - 1)
+def _wrapped_rows(text: Text, inner_width: int | None) -> int:
+    if inner_width is None:
+        return 1
+    return max(1, len(text.wrap(_MEASURE_CONSOLE, inner_width)))
 
 
-def _visible_line_count(detail_height: int | None, filter_query: str, extra_rows: int = 0) -> int:
-    """Log lines that fit in ``detail_height`` rows (fixed default when unknown)."""
-    if detail_height is None:
-        return _DETAIL_VISIBLE_LOG_LINES
-    chrome = _DETAIL_CHROME_ROWS + (1 if filter_query else 0) + extra_rows
+def _log_line_plain_text(line: LogLine) -> Text:
+    parts: list[str] = []
+    if line.timestamp:
+        parts.append(f"  {sanitize_terminal_text(line.timestamp)} ")
+    if line.component:
+        parts.append(f"{sanitize_terminal_text(line.component)} ")
+    if line.level:
+        parts.append(f"{sanitize_terminal_text(line.level):<5} ")
+    if line.session_id:
+        parts.append(f"[{sanitize_terminal_text(line.session_id)}] ")
+    parts.append(sanitize_terminal_text(line.message))
+    return Text("".join(parts))
+
+
+def _line_row_heights(log_lines: list[LogLine], inner_width: int | None) -> tuple[int, ...]:
+    if inner_width is None:
+        return (1,) * len(log_lines)
+    return _wrapped_heights_memo.get(
+        (log_lines, inner_width),
+        lambda: tuple(_wrapped_rows(_log_line_plain_text(line), inner_width) for line in log_lines),
+    )
+
+
+def _detail_available_rows(
+    state: DashboardState,
+    log_map: dict[str, list[LogLine]],
+    sub_view: str,
+    unfiltered_count: int,
+    filtered_count: int,
+    filter_query: str,
+    health: LogStreamHealth | None,
+    detail_height: int,
+    detail_width: int | None,
+) -> int:
+    inner = max(1, detail_width - _DETAIL_CHROME_COLUMNS) if detail_width is not None else None
+    tab_bar = _tab_bar(log_map, sub_view, Theme())
+    chrome = _DETAIL_FIXED_CHROME_ROWS + _wrapped_rows(tab_bar, inner)
+    scope_line = Text(f" Scope: {_scope_label(state, sub_view)}")
+    chrome += _wrapped_rows(scope_line, inner)
+    if health is not None:
+        health_line = Text(f" Health: {sanitize_terminal_text(log_health_summary(health))}")
+        chrome += _wrapped_rows(health_line, inner)
+    if filter_query:
+        filter_line = Text(
+            f" Filter: {sanitize_terminal_text(filter_query)}  "
+            f"({filtered_count}/{unfiltered_count} matches)"
+        )
+        chrome += _wrapped_rows(filter_line, inner)
+    if filtered_count:
+        # Position indicator row: [a-b/total] ↑ ↓ j/k scroll
+        pos_line = Text(f" [{filtered_count}-{filtered_count}/{filtered_count}] ↑ ↓ j/k scroll")
+        chrome += _wrapped_rows(pos_line, inner)
     return max(_MIN_DETAIL_VISIBLE_LOG_LINES, detail_height - chrome)
+
+
+def _compute_log_window(
+    log_lines: list[LogLine],
+    scroll_offset: int,
+    avail_rows: int | None,
+    inner_width: int | None,
+) -> tuple[int, int, int]:
+    """Return ``(clamped_offset, visible_end, max_offset)`` respecting wrapped row heights."""
+    total = len(log_lines)
+    if total == 0:
+        return 0, 0, 0
+    if avail_rows is None:
+        window = _DETAIL_VISIBLE_LOG_LINES
+        max_offset = max(0, total - window)
+        offset = max(0, min(scroll_offset, max_offset))
+        return offset, min(total, offset + window), max_offset
+    heights = _line_row_heights(log_lines, inner_width)
+    # Walk backwards from the newest line so jumping to bottom (G) always fits
+    # the newest lines within avail_rows without Rich clipping the tail.
+    used = 0
+    max_offset = total - 1
+    for idx in range(total - 1, -1, -1):
+        h = heights[idx]
+        if used + h > avail_rows and idx < total - 1:
+            break
+        used += h
+        max_offset = idx
+    offset = max(0, min(scroll_offset, max_offset))
+    # Fill forward from offset without overflowing avail_rows (always show >= 1 line).
+    used = 0
+    end = offset
+    for idx in range(offset, total):
+        h = heights[idx]
+        if used + h > avail_rows and idx > offset:
+            break
+        used += h
+        end = idx + 1
+    return offset, end, max_offset
 
 
 def max_detail_scroll_offset(
@@ -92,10 +188,24 @@ def max_detail_scroll_offset(
     detail_width: int | None = None,
 ) -> int:
     """Effective max scroll offset for the logs detail view."""
-    log_map, sub_view, _, lines = _resolve_log_view(state, sub_view, filter_query)
-    extra = 1 if _stream_health(state, sub_view) is not None else 0
-    extra += _tab_bar_extra_rows(_tab_bar(log_map, sub_view, Theme()), detail_width)
-    return max(0, len(lines) - _visible_line_count(detail_height, filter_query, extra))
+    log_map, sub_view, unfiltered, lines = _resolve_log_view(state, sub_view, filter_query)
+    if detail_height is None:
+        return max(0, len(lines) - _DETAIL_VISIBLE_LOG_LINES)
+    health = _stream_health(state, sub_view)
+    avail_rows = _detail_available_rows(
+        state,
+        log_map,
+        sub_view,
+        len(unfiltered),
+        len(lines),
+        filter_query,
+        health,
+        detail_height,
+        detail_width,
+    )
+    inner = max(1, detail_width - _DETAIL_CHROME_COLUMNS) if detail_width is not None else None
+    _, _, max_offset = _compute_log_window(lines, 0, avail_rows, inner)
+    return max_offset
 
 
 def _stream_health(state: DashboardState, sub_view: str) -> LogStreamHealth | None:
@@ -142,9 +252,11 @@ def _log_line_text(line: LogLine, theme: Theme) -> Text:
     level_colors = {
         "INFO": theme.ui_ok,
         "WARNING": theme.ui_warn,
+        "WARN": theme.ui_warn,
         "ERROR": theme.ui_error,
+        "CRITICAL": theme.ui_error,
     }
-    color = level_colors.get(line.level, theme.banner_text)
+    color = level_colors.get(line.level.upper(), theme.banner_text)
     if line.component:
         t.append(f"{sanitize_terminal_text(line.component)} ", style=theme.ui_label)
     if line.level:
@@ -198,13 +310,26 @@ def _render_detail(
     health = _stream_health(state, sub_view)
     total = len(log_lines)
     tab_bar = _tab_bar(log_map, sub_view, theme)
-    extra = (1 if health is not None else 0) + _tab_bar_extra_rows(tab_bar, detail_width)
-    window = _visible_line_count(detail_height, filter_query, extra)
-    max_offset = max(0, total - window)
-    # Clamp both ends: a negative offset would slice from the end of the list
-    # and render an empty page with a negative line counter.
-    offset = max(0, min(scroll_offset, max_offset))
-    visible_lines = log_lines[offset : offset + window]
+    inner = max(1, detail_width - _DETAIL_CHROME_COLUMNS) if detail_width is not None else None
+    avail_rows = (
+        _detail_available_rows(
+            state,
+            log_map,
+            sub_view,
+            len(unfiltered_lines),
+            total,
+            filter_query,
+            health,
+            detail_height,
+            detail_width,
+        )
+        if detail_height is not None
+        else None
+    )
+    offset, visible_end, max_offset = _compute_log_window(
+        log_lines, scroll_offset, avail_rows, inner
+    )
+    visible_lines = log_lines[offset:visible_end]
 
     lines = Text()
     lines.append_text(tab_bar)
@@ -224,12 +349,13 @@ def _render_detail(
             style=theme.banner_dim,
         )
     if total:
-        visible_end = min(total, offset + len(visible_lines))
         lines.append("\n")
         lines.append(f" [{offset + 1}-{visible_end}/{total}] ", style=theme.ui_label)
         if offset > 0:
             lines.append("↑ ", style=theme.ui_accent)
-        if total > 1:
+        if visible_end < total:
+            lines.append("↓ ", style=theme.ui_accent)
+        if max_offset > 0:
             lines.append("j/k scroll", style=theme.banner_dim)
         lines.append("\n\n")
     else:

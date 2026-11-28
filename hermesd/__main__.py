@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import signal
 import sys
@@ -225,6 +226,8 @@ def main(argv: list[str] | None = None) -> None:
 
         def _snapshot_signal_handler(sig: int, frame: FrameType | None) -> None:
             interrupted_signal.append(sig)
+            with contextlib.suppress(Exception):
+                app._collector.interrupt_searches()
             signal.signal(sig, signal.SIG_DFL)
 
         previous_sigint = signal.signal(signal.SIGINT, _snapshot_signal_handler)

@@ -114,6 +114,7 @@ def _summarize_window(
         cache_read_tokens=totals.cache_read_tokens,
         total_cost_usd=totals.total_cost_usd,
         cache_ratio=cache_ratio,
+        cost_is_estimated=totals.cost_is_estimated,
     )
 
 
@@ -144,6 +145,7 @@ def _summarize_breakdown(rows: list[dict[str, Any]], key_name: str) -> list[Toke
                 output_tokens=totals.output_tokens,
                 cache_read_tokens=totals.cache_read_tokens,
                 total_cost_usd=totals.total_cost_usd,
+                cost_is_estimated=totals.cost_is_estimated,
             )
         )
     return sorted(
