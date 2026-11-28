@@ -31,7 +31,7 @@ from hermesd.collect.common import (
     _safe_capped_file,
     _safe_child_path,
 )
-from hermesd.collect.redaction import _redact_secret_url
+from hermesd.collect.redaction import _redact_url_capped
 from hermesd.file_cache import JsonMapping
 from hermesd.models import LocalRuntimePresetDecision, LocalRuntimeState, PackageManagerState
 
@@ -132,16 +132,20 @@ def _read_local_runtime(
 
     if dir_ok:
         server_path = rt_dir / "server.json"
-        if _exists_strict(server_path) and _safe_capped_file(server_path, root_home):
-            raw_srv = read_json(server_path)
-            # Explicitly drop api_key immediately — never retained.
+        if _safe_capped_file(server_path, root_home) and _exists_strict(server_path):
+            # Parse directly (never via LastGoodFileCache) so api_key is dropped immediately.
+            raw_srv: dict[str, Any] = {}
+            with contextlib.suppress(json.JSONDecodeError, ValueError, RecursionError):
+                loaded = json.loads(_read_text_capped(server_path, root_home))
+                if isinstance(loaded, dict):
+                    raw_srv = loaded
             server_pid = _coerce_pid(raw_srv.get("pid"))
             server_running = server_pid > 0 and pid_exists(server_pid)
             server_port = max(0, _coerce_int(raw_srv.get("port")))
-            server_base_url = _redact_secret_url(str(raw_srv.get("base_url") or "")[:1024])[:200]
+            server_base_url = _redact_url_capped(raw_srv.get("base_url"), 200)
 
         presets_path = rt_dir / "presets.ini"
-        if _exists_strict(presets_path) and _safe_capped_file(presets_path, root_home):
+        if _safe_capped_file(presets_path, root_home) and _exists_strict(presets_path):
             text = _read_text_capped(presets_path, root_home)
             for line in text.splitlines():
                 if not line.startswith("# hermes-decision: "):
@@ -161,7 +165,7 @@ def _read_local_runtime(
                         )
 
         overrides_path = rt_dir / "window_overrides.json"
-        if _exists_strict(overrides_path) and _safe_capped_file(overrides_path, root_home):
+        if _safe_capped_file(overrides_path, root_home) and _exists_strict(overrides_path):
             window_override_count = len(read_json(overrides_path))
 
         gguf_count, gguf_bytes = _read_gguf_totals(rt_dir / "models", root_home)
@@ -203,10 +207,10 @@ def _read_package_manager(
     """Read ROOT ``tools/facts*``, ``installs/``, ``cache/partials/`` and PROFILE
     ``sandboxes/``, ``pastes/``, ``cache/scratch/.prune_stuck.json``, ``backups/*.incomplete.zip``."""
     facts_path = root_home / "tools" / "facts.json"
-    facts_present = _exists_strict(facts_path) and _safe_capped_file(facts_path, root_home)
+    facts_present = _safe_capped_file(facts_path, root_home) and _exists_strict(facts_path)
     facts_count = len(read_json(facts_path)) if facts_present else 0
     corrupt_path = root_home / "tools" / "facts.corrupt"
-    facts_corrupt = _exists_strict(corrupt_path) and _safe_child_path(corrupt_path, root_home)
+    facts_corrupt = _safe_child_path(corrupt_path, root_home) and _exists_strict(corrupt_path)
 
     install_count = 0
     env_count = 0
@@ -272,7 +276,7 @@ def _read_package_manager(
                     pastes_bytes += entry.stat(follow_symlinks=False).st_size
                     pastes_count += 1
         pending_path = pastes_dir / "pending.json"
-        if _exists_strict(pending_path) and _safe_capped_file(pending_path, profile_home):
+        if _safe_capped_file(pending_path, profile_home) and _exists_strict(pending_path):
             pdata = read_json(pending_path)
             pastes_pending = len(pdata)
             for item in pdata.values():
@@ -281,8 +285,8 @@ def _read_package_manager(
                     pastes_expired += 1
 
     prune_stuck_path = profile_home / "cache" / "scratch" / ".prune_stuck.json"
-    prune_stuck = _exists_strict(prune_stuck_path) and _safe_capped_file(
-        prune_stuck_path, profile_home
+    prune_stuck = _safe_capped_file(prune_stuck_path, profile_home) and _exists_strict(
+        prune_stuck_path
     )
     prune_stuck_age: float | None = None
     if prune_stuck:

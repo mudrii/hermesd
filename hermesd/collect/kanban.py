@@ -170,8 +170,8 @@ def _read_kanban_state(
                 "SELECT event_type, COUNT(*) FROM task_events "
                 "WHERE event_type IN ('worker_lost', 'pr_acceptance') GROUP BY event_type",
             )
-            worker_lost_count = event_counts.get("worker_lost", 0)
-            pr_accepted_count = event_counts.get("pr_acceptance", 0)
+            worker_lost_count = int(event_counts.get("worker_lost") or 0)
+            pr_accepted_count = int(event_counts.get("pr_acceptance") or 0)
         return base_state.model_copy(
             update={
                 "db_present": True,

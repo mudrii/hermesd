@@ -177,8 +177,7 @@ def _security_posture_rows(c: ConfigSummary) -> list[tuple[str, str]]:
         rows.append(
             (
                 "Outbound Webhooks",
-                f"{c.outbound_webhook_count} configured "
-                f"({c.outbound_webhook_secret_configured_count} signed)",
+                f"{c.outbound_webhook_count} configured ({c.outbound_webhook_signed_count} signed)",
             )
         )
     if c.webapp_enabled or c.webapp_sign_in_registered:

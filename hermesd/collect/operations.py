@@ -225,6 +225,18 @@ def _read_state_db(conn: sqlite3.Connection) -> StateDbRead:
     )
 
 
+def _parse_optional_nonneg_int(raw: str | None) -> int | None:
+    """Parse an integer metadata value, returning None on absent/empty/non-integer text."""
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if not stripped or not stripped.isascii() or not stripped.isdigit():
+        return None
+    if len(stripped) > 18:
+        return None
+    return int(stripped)
+
+
 def _state_db_update(
     read: StateDbRead,
     *,
@@ -240,20 +252,17 @@ def _state_db_update(
     update["state_db_schema_version"] = read.schema_version
     update["state_db_file_generation"] = read.meta.get("db_file_generation", "")
     update["state_db_fts_storage_version"] = read.meta.get("fts_storage_version", "")
-    update["state_db_fts_stale"] = "fts_stale" in read.meta and read.meta.get(
-        "fts_stale", ""
-    ) not in {
-        "0",
-        "false",
-        "False",
-    }
-    update["state_db_fts_rebuild_progress"] = _optional_int(read.meta.get("fts_rebuild_progress"))
-    update["state_db_fts_rebuild_high_water"] = _optional_int(
+    raw_stale = read.meta.get("fts_stale", "").strip().lower()
+    update["state_db_fts_stale"] = raw_stale in {"1", "true", "yes"}
+    update["state_db_fts_rebuild_progress"] = _parse_optional_nonneg_int(
+        read.meta.get("fts_rebuild_progress")
+    )
+    update["state_db_fts_rebuild_high_water"] = _parse_optional_nonneg_int(
         read.meta.get("fts_rebuild_high_water")
     )
-    update["state_db_fts_rebuild_deferral"] = _redact_secret_text(
-        read.meta.get("fts_rebuild_deferral", "")[:256]
-    )[:120]
+    update["state_db_fts_rebuild_deferral"] = _excerpt(
+        _redact_secret_text(read.meta.get("fts_rebuild_deferral", "")[:256]), 120
+    )
     update["state_db_fts_trash_count"] = read.fts_trash_count
     update["last_auto_prune_age_seconds"] = _epoch_age_seconds(
         read.meta.get("last_auto_prune", ""), now

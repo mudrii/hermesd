@@ -36,7 +36,7 @@ from hermesd.collect.common import (
     _safe_capped_file,
     _safe_child_path,
 )
-from hermesd.collect.redaction import _redact_secret_text, _redact_secret_url
+from hermesd.collect.redaction import _redact_secret_text, _redact_url_capped
 from hermesd.file_cache import JsonMapping, JsonObjectList
 from hermesd.models import FleetRelayState, GatewayConnectionSummary
 
@@ -60,24 +60,40 @@ def _token_is_set(raw: object) -> bool:
     return False
 
 
+def _read_ephemeral_json(path: Path, confinement_root: Path) -> JsonMapping:
+    """Parse a confined JSON object directly without caching raw secrets/bodies."""
+    if not _safe_capped_file(path, confinement_root):
+        return {}
+    raw = _read_text_capped(path, confinement_root)
+    if not raw:
+        return {}
+    with contextlib.suppress(json.JSONDecodeError, RecursionError, ValueError):
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return parsed
+    return {}
+
+
 def _read_fleet_connections(
     root_home: Path,
     read_json: Callable[[Path], JsonMapping],
 ) -> dict[str, Any]:
     """Public metadata from ROOT ``gateway-connections.json`` + ``.corrupt-*`` count."""
     corrupt_count = 0
-    if not root_home.is_symlink() and root_home.is_dir():
+    if root_home.is_dir():
         with contextlib.suppress(OSError), os.scandir(root_home) as entries:
             for entry in islice(entries, _SCAN_LIMIT):
                 if (
                     entry.name.startswith("gateway-connections.json.corrupt-")
                     and not entry.is_symlink()
+                    and _path_resolves_under(Path(entry.path), root_home)
                 ):
                     corrupt_count += 1
     path = root_home / "gateway-connections.json"
-    if not _exists_strict(path) or not _safe_child_path(path, root_home):
+    if not _safe_child_path(path, root_home) or not _exists_strict(path):
         return {"corrupt_connections_backup_count": corrupt_count}
-    data = read_json(path)
+    # Parse directly (never via LastGoodFileCache) so raw tokens/headers are never retained in memory.
+    data = _read_ephemeral_json(path, root_home)
     if not data:
         return {"connections_present": True, "corrupt_connections_backup_count": corrupt_count}
     raw_conns = _as_list(data.get("connections"))
@@ -101,7 +117,7 @@ def _read_fleet_connections(
                     label=_excerpt(conn_entry.get("label") or "", 80),
                     kind=kind,
                     auth_mode=_printable_capped(conn_entry.get("authMode"), 32),
-                    url=_redact_secret_url(str(conn_entry.get("url") or "")[:1024])[:200],
+                    url=_redact_url_capped(conn_entry.get("url"), 200),
                     token_set=_token_is_set(conn_entry.get("token")),
                     header_names=header_names,
                 )
@@ -164,7 +180,7 @@ def _read_bot_relay(
     roster_online = 0
     roster_age: float | None = None
     roster_path = relay_dir / "roster.json"
-    if _exists_strict(roster_path) and _safe_child_path(roster_path, root_home):
+    if _safe_child_path(roster_path, root_home) and _exists_strict(roster_path):
         data = read_json(roster_path)
         agents = _as_list(data.get("agents"))
         roster_total = len(agents)
@@ -214,7 +230,8 @@ def _read_bot_live_delivery(
             path = Path(entry.path)
             if not _safe_capped_file(path, profile_home):
                 continue
-            data = read_json(path)
+            # Parse directly so ephemeral message bodies never enter LastGoodFileCache.
+            data = _read_ephemeral_json(path, profile_home)
             status = _printable_capped(data.get("status") or "unknown", 32).lower() or "unknown"
             status_counts[status] = status_counts.get(status, 0) + 1
             if status in _LIVE_PENDING_STATUSES:
@@ -304,7 +321,7 @@ def _read_backend_migration(
     read_json: Callable[[Path], JsonMapping],
 ) -> dict[str, str]:
     """Read PROFILE ``backend_migration.json`` (never touches ``backend_migration/`` secrets)."""
-    if not _exists_strict(path) or not _safe_child_path(path, profile_home):
+    if not _safe_child_path(path, profile_home) or not _exists_strict(path):
         return {
             "backend_migration_state": "",
             "backend_migration_old_address": "",
@@ -321,15 +338,11 @@ def _read_backend_migration(
         }
     return {
         "backend_migration_state": _printable_capped(data.get("state") or "unknown", 32),
-        "backend_migration_old_address": _redact_secret_url(
-            str(data.get("old_address") or "")[:1024]
-        )[:200],
-        "backend_migration_new_address": _redact_secret_url(
-            str(data.get("new_address") or "")[:1024]
-        )[:200],
-        "backend_migration_message": _redact_secret_text(str(data.get("message") or "")[:2048])[
-            :300
-        ],
+        "backend_migration_old_address": _redact_url_capped(data.get("old_address"), 200),
+        "backend_migration_new_address": _redact_url_capped(data.get("new_address"), 200),
+        "backend_migration_message": _printable_capped(
+            _redact_secret_text(str(data.get("message") or "")[:2048]), 300
+        ),
     }
 
 
@@ -347,7 +360,7 @@ def _read_update_runtime_markers(
     in_progress_live = False
     in_progress_age: float | None = None
     marker = root_home / ".hermes-update-in-progress"
-    if _exists_strict(marker) and _safe_capped_file(marker, root_home):
+    if _safe_capped_file(marker, root_home) and _exists_strict(marker):
         in_progress = True
         lines = _read_text_capped(marker, root_home).splitlines()
         if lines:
@@ -358,7 +371,7 @@ def _read_update_runtime_markers(
 
     paused_total = 0
     paused_orphaned = 0
-    if not root_home.is_symlink() and root_home.is_dir():
+    if root_home.is_dir():
         with contextlib.suppress(OSError), os.scandir(root_home) as entries:
             for entry in islice(entries, _SCAN_LIMIT):
                 if (
@@ -422,13 +435,13 @@ def _read_plugin_update_checks(
     checks_dir = profile_home / "plugin-update-checks"
     last_run = checks_dir / "last-run"
     check_age: float | None = None
-    if _exists_strict(last_run) and _safe_capped_file(last_run, profile_home):
+    if _safe_capped_file(last_run, profile_home) and _exists_strict(last_run):
         epoch = _coerce_float(_read_text_capped(last_run, profile_home).strip())
         check_age = _age_seconds(epoch if epoch > 0 else _mtime(last_run), now)
 
     available: list[str] = []
     results_path = checks_dir / "results.json"
-    if _exists_strict(results_path) and _safe_capped_file(results_path, profile_home):
+    if _safe_capped_file(results_path, profile_home) and _exists_strict(results_path):
         for row in read_json_list(results_path):
             if row.get("update_available") is True:
                 name = _printable_capped(row.get("name"), 80)
@@ -500,7 +513,7 @@ def _read_desktop_installed_app_count(
 ) -> int:
     """Count entries in ROOT ``desktop-installed-apps.json`` (never reads secrets)."""
     path = root_home / "desktop-installed-apps.json"
-    if not _exists_strict(path) or not _safe_capped_file(path, root_home):
+    if not _safe_capped_file(path, root_home) or not _exists_strict(path):
         return 0
     data = read_json(path)
     if not data:

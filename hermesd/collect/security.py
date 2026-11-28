@@ -28,6 +28,7 @@ from hermesd.collect.common import (
     _iso_to_epoch,
     _open_regular_file,
     _path_resolves_under,
+    _printable_capped,
     _read_text_capped,
     _safe_capped_file,
     _safe_child_path,
@@ -116,7 +117,7 @@ def _read_shell_hooks_allowlist(path: Path, profile_home: Path) -> tuple[bool, i
             continue
         try:
             st = os.lstat(script_path_raw)
-        except OSError:
+        except (OSError, ValueError):
             drift += 1
             continue
         if abs(st.st_mtime - recorded_mtime) > 1e-3:
@@ -239,7 +240,9 @@ def _read_lsp_installed_servers(lsp_bin_dir: Path, profile_home: Path) -> list[s
                 if entry.is_symlink() and not _path_resolves_under(entry, profile_home):
                     continue
                 if entry.is_file():
-                    names.append(entry.name[:64])
+                    clean_name = _printable_capped(entry.name, 64)
+                    if clean_name:
+                        names.append(clean_name)
             except OSError:
                 continue
     return sorted(set(names))[:_MAX_LSP_SERVERS]
@@ -272,16 +275,3 @@ def _read_advisory_banner_seen(path: Path, profile_home: Path) -> bool:
         and not path.is_symlink()
         and path.is_file()
     )
-
-
-def _session_yolo_mode(raw: object) -> bool:
-    """Extract ``yolo_mode`` boolean from ``sessions.model_config`` JSON column."""
-    if not isinstance(raw, str) or not raw.strip():
-        return False
-    if len(raw.encode("utf-8", errors="replace")) > 65_536:
-        return False
-    with contextlib.suppress(json.JSONDecodeError, RecursionError):
-        parsed = json.loads(raw)
-        if isinstance(parsed, dict):
-            return parsed.get("yolo_mode") is True
-    return False

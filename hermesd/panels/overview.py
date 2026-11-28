@@ -742,7 +742,7 @@ def _integrations_section(state: DashboardState, theme: Theme) -> list[Renderabl
         )
         table.add_row("Shell hooks", f"{integrations.shell_hook_allowlist_count} allowed{drift}")
     if integrations.vault_present:
-        storage = integrations.vault_key_storage or "unknown"
+        storage = escape(integrations.vault_key_storage or "unknown")
         mode_note = (
             " · ⚠ key permissions too open" if integrations.vault_key_mode_safe is False else ""
         )

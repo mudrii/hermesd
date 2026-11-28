@@ -209,6 +209,48 @@ def _redact_secret_url(value: str, *, _depth: int = 0) -> str:
     return urlunsplit(parts._replace(netloc=netloc, query=redacted_query))
 
 
+_SCP_USERINFO_RE = re.compile(r"^([^/@:\s]+):([^/@\s]+)@([A-Za-z0-9._-]+:)")
+_REDACT_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+
+
+def _redact_url_capped(raw: object, max_chars: int = 200) -> str:
+    """Strip control chars, redact URL/SCP/query/bare secrets, then cap length.
+
+    Handles scheme-with-empty-netloc URIs (``sqlite:///a.db?api_key=...``),
+    SCP-style Git remotes (``user:pass@github.com:org/repo.git``), bare
+    credentials, and embedded ANSI escape sequences.
+    """
+    if raw is None or isinstance(raw, bool):
+        return ""
+    text = str(raw).strip()[:4096]
+    if not text:
+        return ""
+    text = _REDACT_CONTROL_RE.sub("", text)
+    text = _SCP_USERINFO_RE.sub(r"[REDACTED]@\3", text)
+    text = _redact_secret_url(text)
+    # Handle scheme-with-empty-netloc query strings (e.g. sqlite:///db?api_key=x)
+    # where _redact_secret_url short-circuits on empty netloc.
+    if "?" in text or "#" in text:
+        try:
+            parts = urlsplit(text)
+        except ValueError:
+            parts = None
+        if parts is not None and parts.scheme and not parts.netloc:
+            q_pairs = parse_qsl(parts.query, keep_blank_values=True)
+            redacted_q = (
+                "&".join(
+                    f"{k}={'[REDACTED]' if _is_secret_url_query_key(k) else _redact_url_value(v)}"
+                    for k, v in q_pairs
+                )
+                if q_pairs
+                else ""
+            )
+            redacted_f = _redact_url_fragment(parts.fragment) if parts.fragment else ""
+            text = urlunsplit(parts._replace(query=redacted_q, fragment=redacted_f))
+    text = _redact_secret_text(text)
+    return text[:max_chars]
+
+
 def _redact_malformed_query_pair(pair: str, *, _depth: int = 0) -> str:
     key, sep, item_value = pair.partition("=")
     if sep and _is_secret_url_query_key(unquote_plus(key)):

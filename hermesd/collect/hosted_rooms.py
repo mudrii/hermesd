@@ -292,14 +292,14 @@ def _read_hosted_rooms(
     exclude_handoffs: bool = False,
 ) -> HostedRoomState:
     """Every hosted-room number hermesd is allowed to know, from one open."""
-    excluded_where, excluded_ids = (
-        _handoff_exclusion(conn) if exclude_handoffs else ("", frozenset())
+    room_excluded_where, event_excluded_where = (
+        _handoff_exclusion(conn) if exclude_handoffs else ("", "")
     )
     return HostedRoomState(
         db_present=True,
         db_size_bytes=db_size_bytes,
-        **_room_fields(conn, now=now, excluded_where=excluded_where),
-        **_event_fields(conn, now=now, excluded_ids=excluded_ids),
+        **_room_fields(conn, now=now, excluded_where=room_excluded_where),
+        **_event_fields(conn, now=now, excluded_where=event_excluded_where),
         **_side_table_fields(conn, now=now),
         **_peer_reservation_fields(conn, now=now),
         **_deep_hosted_room_fields(conn, now=now),
@@ -325,7 +325,9 @@ def _deep_hosted_room_raw_fields(conn: sqlite3.Connection) -> dict[str, Any]:
     ``target_url``, ``name``, or ``catalog_name``.
     """
     driver_tasks: dict[str, int] = {}
-    if _table_exists(conn, "hosted_room_driver_tasks"):
+    if _table_exists(conn, "hosted_room_driver_tasks") and "status" in _table_columns(
+        conn, "hosted_room_driver_tasks"
+    ):
         ph = ", ".join("?" * len(_DRIVER_TASK_STATUSES))
         driver_tasks = _count_by(
             conn,
@@ -334,14 +336,16 @@ def _deep_hosted_room_raw_fields(conn: sqlite3.Connection) -> dict[str, Any]:
         )
     lease_expiries: list[float] = []
     if _table_exists(conn, "hosted_room_driver_leases"):
-        for row in _query_rows(
-            conn,
-            "SELECT expires_at FROM hosted_room_driver_leases "
-            "WHERE released_at IS NULL AND typeof(expires_at) IN ('integer', 'real') LIMIT 1000",
-        ):
-            exp = _optional_epoch(row.get("expires_at"))
-            if exp is not None:
-                lease_expiries.append(exp)
+        lease_cols = _table_columns(conn, "hosted_room_driver_leases")
+        if {"expires_at", "released_at"}.issubset(lease_cols):
+            for row in _query_rows(
+                conn,
+                "SELECT expires_at FROM hosted_room_driver_leases "
+                "WHERE released_at IS NULL AND typeof(expires_at) IN ('integer', 'real') LIMIT 1000",
+            ):
+                exp = _optional_epoch(row.get("expires_at"))
+                if exp is not None:
+                    lease_expiries.append(exp)
     owed_revoke_count = _table_count_or_zero(conn, "hosted_room_owed_revokes")
     owed_revoke_held_count = 0
     if owed_revoke_count > 0 and "held" in _table_columns(conn, "hosted_room_owed_revokes"):
@@ -350,7 +354,9 @@ def _deep_hosted_room_raw_fields(conn: sqlite3.Connection) -> dict[str, Any]:
         )
     attachment_count = _table_count_or_zero(conn, "hosted_room_attachments")
     attachment_blob_bytes = 0
-    if _table_exists(conn, "hosted_room_attachment_blobs"):
+    if _table_exists(conn, "hosted_room_attachment_blobs") and "size" in _table_columns(
+        conn, "hosted_room_attachment_blobs"
+    ):
         attachment_blob_bytes = _count_rows(
             conn, "SELECT COALESCE(SUM(size), 0) FROM hosted_room_attachment_blobs"
         )
@@ -383,29 +389,28 @@ def _deep_hosted_room_fields(conn: sqlite3.Connection, *, now: float) -> dict[st
     return raw
 
 
-def _handoff_exclusion(conn: sqlite3.Connection) -> tuple[str, frozenset[str]]:
-    """Build SQL filter + excluded room IDs for WA-19 handed-off / fenced standalone rooms."""
+def _handoff_exclusion(conn: sqlite3.Connection) -> tuple[str, str]:
+    """Build SQL WHERE clauses for WA-19 handed-off / fenced standalone rooms.
+
+    Uses pure SQL subqueries (0 bound variables) so large handoff sets can never
+    trip ``SQLITE_MAX_VARIABLE_NUMBER``.
+    """
     if not _table_exists(conn, "hosted_rooms"):
-        return "", frozenset()
+        return "", ""
     columns = _table_columns(conn, "hosted_rooms")
-    clauses: list[str] = []
-    excluded_ids: set[str] = set()
+    room_clauses: list[str] = []
+    event_clauses: list[str] = []
     if _table_exists(conn, "hosted_room_gateway_handoffs"):
-        clauses.append("room_id NOT IN (SELECT room_id FROM hosted_room_gateway_handoffs)")
-        for row in _query_rows(conn, "SELECT room_id FROM hosted_room_gateway_handoffs"):
-            rid = str(row.get("room_id") or "")
-            if rid:
-                excluded_ids.add(rid)
+        handoff_clause = "room_id NOT IN (SELECT room_id FROM hosted_room_gateway_handoffs)"
+        room_clauses.append(handoff_clause)
+        event_clauses.append(handoff_clause)
     if "authority_gateway_id" in columns:
-        clauses.append("COALESCE(authority_gateway_id, '') NOT LIKE '%:gateway-store'")
-        for row in _query_rows(
-            conn,
-            "SELECT room_id FROM hosted_rooms WHERE COALESCE(authority_gateway_id, '') LIKE '%:gateway-store'",
-        ):
-            rid = str(row.get("room_id") or "")
-            if rid:
-                excluded_ids.add(rid)
-    return " AND ".join(clauses), frozenset(excluded_ids)
+        room_clauses.append("COALESCE(authority_gateway_id, '') NOT LIKE '%:gateway-store'")
+        event_clauses.append(
+            "room_id NOT IN (SELECT room_id FROM hosted_rooms "
+            "WHERE COALESCE(authority_gateway_id, '') LIKE '%:gateway-store')"
+        )
+    return " AND ".join(room_clauses), " AND ".join(event_clauses)
 
 
 def _room_fields(
@@ -475,31 +480,26 @@ def _event_fields(
     conn: sqlite3.Connection,
     *,
     now: float,
-    excluded_ids: frozenset[str] = frozenset(),
+    excluded_where: str = "",
 ) -> dict[str, Any]:
     if not _table_exists(conn, "hosted_room_events"):
         return {}
     placeholders = ", ".join("?" * len(KNOWN_HOSTED_ROOM_EVENT_KINDS))
-    if excluded_ids:
-        sorted_ex = tuple(sorted(excluded_ids))
-        ex_ph = ", ".join("?" * len(sorted_ex))
+    if excluded_where:
         event_count = _count_rows(
             conn,
-            f"SELECT COUNT(*) FROM hosted_room_events WHERE room_id NOT IN ({ex_ph})",
-            sorted_ex,
+            f"SELECT COUNT(*) FROM hosted_room_events WHERE {excluded_where}",
         )
         kind_counts = _count_by(
             conn,
             "SELECT kind, COUNT(*) FROM hosted_room_events "
-            f"WHERE kind IN ({placeholders}) AND room_id NOT IN ({ex_ph}) GROUP BY kind",
-            KNOWN_HOSTED_ROOM_EVENT_KINDS + sorted_ex,
+            f"WHERE kind IN ({placeholders}) AND {excluded_where} GROUP BY kind",
+            KNOWN_HOSTED_ROOM_EVENT_KINDS,
         )
-        cur = conn.execute(
-            f"SELECT MAX(created_at) FROM hosted_room_events WHERE room_id NOT IN ({ex_ph})",
-            sorted_ex,
+        newest_epoch = _scalar_epoch(
+            conn,
+            f"SELECT MAX(created_at) FROM hosted_room_events WHERE {excluded_where}",
         )
-        row = cur.fetchone()
-        newest_epoch = _optional_epoch(row[0]) if row is not None else None
     else:
         event_count = _table_count(conn, "hosted_room_events")
         kind_counts = _count_by(

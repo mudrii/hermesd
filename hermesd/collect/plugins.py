@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from hermesd.collect.common import _as_list
-from hermesd.collect.redaction import _redact_secret_text, _redact_secret_url
+from hermesd.collect.redaction import _redact_secret_text, _redact_secret_url, _redact_url_capped
 from hermesd.models import _FULL_REVISION_PATTERN, MANIFEST_NAMES, PluginActivation
 
 # Relay lifecycle is owned by Hermes core; an out-of-tree copy would compete for
@@ -571,8 +571,8 @@ def catalog_provenance_from_install(entry: object) -> CatalogProvenance | None:
         name = block.get("name") or block.get("catalog_name")
         if isinstance(name, str) and name.strip():
             return CatalogProvenance(
-                name=name.strip()[:_MAX_PROVENANCE_CHARS],
-                repo=_redact_secret_url(str(block.get("repo") or ""))[:_MAX_PROVENANCE_CHARS],
+                name=_bounded(name, _MAX_PROVENANCE_CHARS),
+                repo=_redact_url_capped(block.get("repo"), _MAX_PROVENANCE_CHARS),
                 sha=_revision(block.get("sha") or block.get("pin")),
                 tier=_bounded(block.get("tier") or "community", _MAX_TIER_CHARS),
                 installed_at=_bounded(block.get("installed_at"), _MAX_PROVENANCE_CHARS),
@@ -581,8 +581,8 @@ def catalog_provenance_from_install(entry: object) -> CatalogProvenance | None:
     if isinstance(legacy_name, str) and legacy_name.strip():
         source = str(entry.get("source") or "").split("#", 1)[0]
         return CatalogProvenance(
-            name=legacy_name.strip()[:_MAX_PROVENANCE_CHARS],
-            repo=_redact_secret_url(source)[:_MAX_PROVENANCE_CHARS],
+            name=_bounded(legacy_name, _MAX_PROVENANCE_CHARS),
+            repo=_redact_url_capped(source, _MAX_PROVENANCE_CHARS),
             sha=_revision(entry.get("revision")),
             tier=_bounded(entry.get("catalog_tier") or "community", _MAX_TIER_CHARS),
         )

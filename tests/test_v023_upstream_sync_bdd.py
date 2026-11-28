@@ -2556,7 +2556,7 @@ def test_bdd_p2_3_security_posture_managed_scope_shell_hooks_vault_yolo_webapp_a
     assert cfg.approvals_deny_count == 2
     assert cfg.approvals_smart_policy == "conservative"
     assert cfg.outbound_webhook_count == 2
-    assert cfg.outbound_webhook_secret_configured_count == 1
+    assert cfg.outbound_webhook_signed_count == 1
     assert cfg.webapp_enabled is True
     assert cfg.webapp_host == "0.0.0.0"
     assert cfg.webapp_public_bind is True
@@ -2990,3 +2990,121 @@ def test_bdd_p2_5_lsp_fts_health_model_caches_idle_tasks_logs_and_doctor_parity(
         ),
     ):
         assert needle in render_text.lower()
+
+
+# ---------------------------------------------------------------------------
+# Independent Audit Regression Guards (H1-H4, M1-M7, L1-L4)
+# ---------------------------------------------------------------------------
+
+
+def test_bdd_audit_hardening_markup_redaction_cache_hygiene_and_edge_coercions(
+    hermes_home: Path,
+) -> None:
+    """Pin audit fixes: Rich markup escape in authority panel, URL/SCP/SQLite redaction,
+    zero secret retention in LastGoodFileCache, NUL/NaN/Overflow safety, FTS empty-string
+    coercion, and Operations _has_no_artifacts completeness."""
+    from hermesd.collect.redaction import _redact_url_capped
+    from hermesd.collect.sessions import _finite_number
+    from hermesd.models import (
+        AuthorityState,
+        DashboardState,
+        OperationsState,
+        SessionCoordinationState,
+    )
+    from hermesd.panels import operations as ops_panel
+
+    # H1: Malicious closing markup tag in runtime_epoch.instance_id must not crash rendering.
+    malicious_state = DashboardState(
+        session_coordination=SessionCoordinationState(
+            authority=AuthorityState(
+                present=True,
+                runtime_epoch=3,
+                instance_id="gw[/red][bold]PWNED",
+                workers_active=1,
+            )
+        )
+    )
+    rendered_sess = render_to_str(
+        sessions.render_sessions(malicious_state, Theme(), detail=True), width=160, no_color=True
+    )
+    assert "gw[/red][bold]PWNED" in rendered_sess
+    # M4: Operations detail must not print "No operations artifacts found" when workers exist.
+    rendered_ops = render_to_str(
+        ops_panel.render_operations(malicious_state, Theme(), detail=True), width=160, no_color=True
+    )
+    assert "No operations artifacts found" not in rendered_ops
+    assert ops_panel._has_no_artifacts(OperationsState(state_db_fts_rebuild_progress=0)) is False
+    assert (
+        ops_panel._has_no_artifacts(OperationsState(state_db_fts_rebuild_deferral="busy")) is False
+    )
+
+    # H2: URL redaction handles sqlite:/// query secrets, SCP userinfo, bare tokens, and ANSI escapes.
+    for raw, forbidden in (
+        ("sqlite:///tmp/a.db?api_key=SQLITE_SECRET_123", "SQLITE_SECRET_123"),
+        ("alice:SCP_PASS_999@github.com:org/repo.git", "SCP_PASS_999"),
+        ("https://example.com/hook\x1b[31mINJECT", "\x1b"),
+        ("sk-ant-api03-SECRETTOKENVALUE1234567890", "SECRETTOKENVALUE1234567890"),
+    ):
+        redacted = _redact_url_capped(raw, 200)
+        assert forbidden not in redacted
+
+    # H4: Huge int overflow & NaN/inf never raise or leak.
+    assert _finite_number(10**400) is None
+    assert _finite_number(float("nan")) is None
+    assert _finite_number(float("inf")) is None
+
+    # M1 + H4 + M6: End-to-end collector run with secrets, NUL bytes, NaN, and empty FTS meta.
+    now = 1_800_000_000.0
+    rt_dir = hermes_home / "runtimes" / "llamacpp"
+    rt_dir.mkdir(parents=True, exist_ok=True)
+    (rt_dir / "server.json").write_text(
+        json.dumps({"pid": 4321, "port": 8080, "api_key": "LLAMA_CACHE_SECRET_DO_NOT_RETAIN"}),
+        encoding="utf-8",
+    )
+    (hermes_home / "gateway-connections.json").write_text(
+        json.dumps(
+            {
+                "connections": [
+                    {
+                        "id": "r1",
+                        "kind": "remote",
+                        "url": "https://gw.example.com",
+                        "token": "CONN_CACHE_SECRET_DO_NOT_RETAIN",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (hermes_home / "shell-hooks-allowlist.json").write_text(
+        json.dumps({"entries": [{"script_path": "/tmp/bad\x00path", "script_mtime": 1.0}]}),
+        encoding="utf-8",
+    )
+    (hermes_home / "config.yaml").write_text(
+        "memory:\n  provider: 'bad\\0prov'\n"
+        "plugins:\n  auto_update_check_hours: .inf\n"
+        "update:\n  installs:\n    abc:\n      path: '/tmp/bad\\0install'\n",
+        encoding="utf-8",
+    )
+    conn = sqlite3.connect(hermes_home / "state.db")
+    try:
+        conn.execute("CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute("INSERT INTO state_meta VALUES ('fts_stale', '')")
+        conn.execute("INSERT INTO state_meta VALUES ('fts_rebuild_progress', '')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    c = Collector(hermes_home, clock=lambda: now, pid_exists=lambda p: p == 4321)
+    try:
+        state = c.collect()
+        cache_dump = repr(c._file_cache._json_values)
+    finally:
+        c.close()
+
+    assert "LLAMA_CACHE_SECRET_DO_NOT_RETAIN" not in cache_dump
+    assert "CONN_CACHE_SECRET_DO_NOT_RETAIN" not in cache_dump
+    assert state.integrations.shell_hook_mtime_drift_count == 1
+    assert state.skills_memory.plugin_auto_update_check_hours is None
+    assert state.operations.state_db_fts_stale is False
+    assert state.operations.state_db_fts_rebuild_progress is None

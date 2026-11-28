@@ -6,6 +6,7 @@ import math
 import re
 from collections.abc import Iterable
 from datetime import datetime
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ from hermesd.collect.redaction import (
     _OAUTH_FIELD_NAMES,
     _redact_secret_text,
     _redact_secret_url,
+    _redact_url_capped,
 )
 from hermesd.models import (
     ConfigBackupGroup,
@@ -276,7 +278,7 @@ def _security_and_webapp_config(cfg: dict[str, Any]) -> dict[str, Any]:
         1 for item in outbound if bool(str(item.get("secret") or "").strip())
     )
     outbound_urls = [
-        _redact_secret_url(str(item.get("url") or "").strip()[:4096])[:160]
+        _redact_url_capped(item.get("url"), 160)
         for item in outbound
         if str(item.get("url") or "").strip()
     ][:_MAX_LISTED_NAMES]
@@ -307,7 +309,7 @@ def _security_and_webapp_config(cfg: dict[str, Any]) -> dict[str, Any]:
         "approvals_smart_policy": _plain_str(approvals.get("smart_policy"))[:64],
         "security_acked_advisory_count": acked_count,
         "outbound_webhook_count": len(outbound),
-        "outbound_webhook_secret_configured_count": outbound_secret_count,
+        "outbound_webhook_signed_count": outbound_secret_count,
         "outbound_webhook_urls": outbound_urls,
         "webapp_enabled": webapp_enabled,
         "webapp_host": webapp_host,
@@ -368,21 +370,22 @@ def _doctor_config_findings(cfg: dict[str, Any]) -> dict[str, Any]:
     )
     plugins_enabled = plugin_name_set(_as_dict(cfg.get("plugins")).get("enabled"))
     retired_reset = ""
-    if reset_mode in {"idle", "daily", "both"} and "session_reset" not in plugins_enabled:
+    if reset_mode in {"idle", "daily", "both"} and not (
+        {"session_reset", "hermes-session-reset-policy"} & plugins_enabled
+    ):
         retired_reset = f"session_reset.mode={reset_mode} is retired without session_reset plugin"
     stale_installs = 0
     update_installs = _as_dict(_as_dict(cfg.get("update")).get("installs"))
-    for entry in update_installs.values():
+    for entry in islice(update_installs.values(), _MAX_LISTED_NAMES):
         rec_path = str(_as_dict(entry).get("path") or "").strip()
-        if not rec_path:
+        if not rec_path or "\x00" in rec_path:
             continue
-        candidate = Path(rec_path).expanduser()
-        if candidate.is_absolute():
-            try:
-                if not candidate.exists():
-                    stale_installs += 1
-            except OSError:
-                continue
+        try:
+            candidate = Path(rec_path).expanduser()
+            if candidate.is_absolute() and not candidate.exists():
+                stale_installs += 1
+        except (OSError, ValueError, RuntimeError):
+            continue
     return {
         "stale_root_keys": stale,
         "legacy_custom_provider_labels": labels[:_MAX_LISTED_NAMES],

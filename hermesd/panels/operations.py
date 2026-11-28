@@ -63,8 +63,8 @@ _HOSTED_ROOM_NOTE_LINES = (
     "actors, revoked-grant scope keys and the hosted_room_policy_transcript* tables are never",
     "selected. Only counts, ids, names, timestamps, epochs, revisions, event bytes and the",
     "closed event-kind vocabulary leave the file.",
-    "ROOT-scoped: <root>/shared-state.db is authoritative even under --profile; hermesd",
-    "never reads the legacy hosted_room* tables in state.db for this section.",
+    "Dual-store (WA-19): reads live gateway-hosted rooms from <profile>/state.db and",
+    "standalone/RoomLink rooms from <root>/shared-state.db (excluding handed-off/fenced rows).",
     f"Upstream ceilings: {MAX_ACTIVE_HOSTED_ROOMS} active rooms, "
     f"{MAX_DISBANDED_HOSTED_ROOM_TOMBSTONES} disbanded tombstones retained "
     f"{HOSTED_ROOM_DISBANDED_RETENTION_SECONDS // 86400} days, "
@@ -539,9 +539,26 @@ def _has_no_artifacts(ops: OperationsState, state: DashboardState | None = None)
         and not ops.local_runtime.present
         and not ops.package_manager.present
         and not ops.state_db_fts_stale
+        and ops.state_db_fts_rebuild_progress is None
+        and not ops.state_db_fts_rebuild_deferral
         and not ops.state_db_fts_trash_count
         and not ops.subagent_timeout_log_count
-        and (state is None or (not state.logs.health and not _disk_has_readout(state.disk)))
+        and (
+            state is None
+            or (
+                not state.logs.health
+                and not _disk_has_readout(state.disk)
+                and not (
+                    state.session_coordination.authority.present
+                    and (
+                        state.session_coordination.authority.workers_active
+                        or state.session_coordination.authority.workers_unknown
+                        or state.session_coordination.authority.worker_outbox_count
+                        or state.session_coordination.authority.subagent_total
+                    )
+                )
+            )
+        )
     )
 
 
@@ -1203,7 +1220,9 @@ def _disk_has_readout(disk: DiskUsageState) -> bool:
         or disk.checkpoints_bytes
         or disk.scratch_bytes
         or disk.pruned_cache_files
+        or disk.pruned_cache_bytes
         or disk.spillover_cache_files
+        or disk.spillover_cache_bytes
         or disk.plugin_data_bytes
         or disk.gguf_models_bytes
         or disk.cache_hogs

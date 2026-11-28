@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import rich.box
 from rich.console import Group, RenderableType
 from rich.panel import Panel
@@ -346,8 +348,9 @@ def _status_header(state: DashboardState, theme: Theme) -> Text:
         header.append(f"  active work: {gw.active_work_count}", style=theme.ui_warn)
         if kinds:
             header.append(f" ({sanitize_terminal_text(kinds)})", style=theme.banner_dim)
-    if gw.api_requests_total or gw.api_errors_total or gw.api_p95_ms is not None:
-        p95 = f"  p95 {gw.api_p95_ms:.1f}ms" if gw.api_p95_ms is not None else ""
+    finite_p95 = gw.api_p95_ms is not None and math.isfinite(gw.api_p95_ms)
+    if gw.api_requests_total or gw.api_errors_total or finite_p95:
+        p95 = f"  p95 {gw.api_p95_ms:.1f}ms" if finite_p95 and gw.api_p95_ms is not None else ""
         header.append(
             f"\n  API Server: {gw.api_requests_total} req · {gw.api_errors_total} err{p95}",
             style=theme.banner_text,

@@ -20,6 +20,7 @@ from hermesd.collect.common import (
     _as_dict,
     _as_list,
     _coerce_bool,
+    _coerce_finite_float_or_none,
     _coerce_float,
     _coerce_int,
     _excerpt,
@@ -35,6 +36,7 @@ from hermesd.collect.redaction import (
     _redact_secret_text,
     _redact_secret_url,
     _redact_text_fields,
+    _redact_url_capped,
 )
 from hermesd.collect.sqlite_util import (
     _count_by,
@@ -799,10 +801,14 @@ def _read_authority_rows(conn: Any) -> dict[str, Any]:
         subagent_total = _table_count_or_zero(conn, "resumable_subagents")
         if subagent_total > 0:
             present = True
-            subagent_by_state = _count_by(
+            raw_sub_states = _count_by(
                 conn,
-                "SELECT COALESCE(state, 'unknown'), COUNT(*) FROM resumable_subagents GROUP BY state",
+                "SELECT COALESCE(state, 'unknown'), COUNT(*) "
+                "FROM resumable_subagents GROUP BY state ORDER BY 2 DESC LIMIT 16",
             )
+            subagent_by_state = {
+                _printable_capped(k, 32) or "unknown": v for k, v in raw_sub_states.items()
+            }
             subagent_pinned_count = _count_rows(
                 conn, "SELECT COUNT(*) FROM resumable_subagents WHERE COALESCE(pinned, 0) != 0"
             )
@@ -1042,13 +1048,13 @@ def _authority_fields(
             instance_id=rows.instance_id,
             admissions_by_status=admissions,
             admissions_by_intent=dict(rows.admissions_by_intent),
-            admissions_queued=admissions.get("queued", 0),
-            admissions_started=admissions.get("started", 0),
-            admissions_unknown=admissions.get("unknown", 0),
+            admissions_queued=int(admissions.get("queued") or 0),
+            admissions_started=int(admissions.get("started") or 0),
+            admissions_unknown=int(admissions.get("unknown") or 0),
             workers_by_kind=dict(rows.workers_by_kind),
             workers_by_status=workers,
-            workers_active=workers.get("registered", 0) + workers.get("running", 0),
-            workers_unknown=workers.get("unknown", 0),
+            workers_active=int(workers.get("registered") or 0) + int(workers.get("running") or 0),
+            workers_unknown=int(workers.get("unknown") or 0),
             worker_receipt_count=rows.worker_receipt_count,
             worker_outbox_count=max(0, worker_outbox_count),
             subagent_total=rows.subagent_total,
@@ -1100,10 +1106,7 @@ def _parse_prompt_cache_clock(raw: object) -> dict[str, Any]:
 
 
 def _finite_number(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return None
-    fval = float(value)
-    return fval if math.isfinite(fval) else None
+    return _coerce_finite_float_or_none(value)
 
 
 def _distinct_sample_sessions(
@@ -1176,7 +1179,7 @@ def _parse_prompt_cache_routes(
             continue
         parts = str(raw_key).split("|", 3)
         provider = _printable_capped(parts[0] if len(parts) > 0 else "", 40)
-        endpoint = _redact_secret_url(parts[1][:1024] if len(parts) > 1 else "")[:160]
+        endpoint = _redact_url_capped(parts[1] if len(parts) > 1 else "", 160)
         model = _printable_capped(parts[2] if len(parts) > 2 else "", 80)
         mode = _printable_capped(parts[3] if len(parts) > 3 else "", 16)
         rule = _classify_prompt_cache_route(entry)

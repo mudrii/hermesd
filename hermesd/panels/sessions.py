@@ -1187,7 +1187,7 @@ def _authority_section(coord: SessionCoordinationState, theme: Theme) -> Rendera
     table.add_column("Key", style=theme.ui_label)
     table.add_column("Value", style=theme.banner_text)
     if auth.runtime_epoch or auth.instance_id:
-        inst = f" ({sanitize_terminal_text(auth.instance_id)})" if auth.instance_id else ""
+        inst = f" ({escape(auth.instance_id)})" if auth.instance_id else ""
         table.add_row("Authority", f"epoch {auth.runtime_epoch}{inst}")
     if auth.admissions_by_status:
         parts = [f"{k} {v}" for k, v in sorted(auth.admissions_by_status.items())]

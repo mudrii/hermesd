@@ -44,7 +44,7 @@ def _confined_regular_file(path: Path, root: Path) -> bool:
 
 
 def _read_sidecar_json(path: Path, root: Path) -> dict[str, object]:
-    if not _exists_strict(path) or not _safe_capped_file(path, root):
+    if not _safe_capped_file(path, root) or not _exists_strict(path):
         return {}
     with contextlib.suppress(json.JSONDecodeError, RecursionError, ValueError):
         data = json.loads(_read_text_capped(path, root))

@@ -34,6 +34,7 @@ from hermesd.collect.common import (
     _as_dict,
     _as_list,
     _coerce_bool,
+    _coerce_finite_float_or_none,
     _coerce_float,
     _coerce_int,
     _coerce_pid,
@@ -302,7 +303,6 @@ from hermesd.collect.security import (
     _read_telegram_flood_cooldowns,
     _read_vault_status,
     _read_webapp_sign_in_registered,
-    _session_yolo_mode,
 )
 from hermesd.collect.sessions import (
     _authority_fields,
@@ -1078,6 +1078,7 @@ class Collector:
         self._host_rendezvous_path = host_rendezvous_path
         self._managed_config_path = managed_config_path
         self._hosted_rooms_saw_shared = False
+        self._hosted_rooms_saw_primary = False
         self._file_cache = file_cache if file_cache is not None else LastGoodFileCache()
         self._log_cache: dict[str, list[LogLine]] = {}
         self._pid_exists = pid_exists or _pid_exists
@@ -2299,13 +2300,13 @@ class Collector:
         try:
             if self._paths.root_home.resolve() != default_hermes_home().resolve():
                 return None
-        except OSError:
+        except (OSError, RuntimeError):
             return None
         override = (self._env.get("HERMES_GATEWAY_LOCK_DIR") or "").strip()
-        if override:
+        if override and "\x00" not in override and Path(override).is_absolute():
             return Path(override) / "host-gateway.json"
         state_home = (self._env.get("XDG_STATE_HOME") or "").strip()
-        if state_home and Path(state_home).is_absolute():
+        if state_home and "\x00" not in state_home and Path(state_home).is_absolute():
             base = Path(state_home)
         else:
             base = Path.home() / ".local" / "state"
@@ -2318,10 +2319,10 @@ class Collector:
         try:
             if self._paths.root_home.resolve() != default_hermes_home().resolve():
                 return None
-        except OSError:
+        except (OSError, RuntimeError):
             return None
         override = (self._env.get("HERMES_MANAGED_DIR") or "").strip()
-        if override:
+        if override and "\x00" not in override and Path(override).is_absolute():
             return Path(override) / "config.yaml"
         if self._env.get("PYTEST_CURRENT_TEST"):
             return None
@@ -2337,7 +2338,12 @@ class Collector:
         """
         default_root = self._paths.shared_path()
         rendezvous = self._host_rendezvous_file()
-        if rendezvous is None or rendezvous.is_symlink() or not _exists_strict(rendezvous):
+        if rendezvous is None:
+            return default_root, ""
+        try:
+            if rendezvous.is_symlink() or not _exists_strict(rendezvous):
+                return default_root, ""
+        except (OSError, ValueError):
             return default_root, ""
         data = self._read_json_cached(rendezvous)
         if not data or data.get("role") != "gateway":
@@ -2346,15 +2352,19 @@ class Collector:
         if pid <= 0 or not self._pid_exists(pid):
             return default_root, ""
         raw_home = data.get("home")
-        if not isinstance(raw_home, str) or not raw_home.strip():
+        if not isinstance(raw_home, str) or not raw_home.strip() or "\x00" in raw_home:
             return default_root, ""
         candidate = Path(raw_home.strip())
-        if not candidate.is_dir() or not _path_resolves_under(candidate, self._paths.root_home):
+        if not candidate.is_absolute() or candidate.is_symlink():
+            return default_root, ""
+        if not _path_resolves_under(candidate, self._paths.root_home):
             return default_root, ""
         try:
+            if not candidate.is_dir():
+                return default_root, ""
             resolved_cand = candidate.resolve()
             resolved_root = self._paths.root_home.resolve()
-        except OSError:
+        except (OSError, ValueError, RuntimeError):
             return default_root, ""
         if resolved_cand == resolved_root:
             return default_root, ""
@@ -2448,20 +2458,29 @@ class Collector:
         gateway_cfg = _as_dict(cfg.get("gateway"))
         scale_cfg = _as_dict(cfg.get("scale_to_zero")) or _as_dict(gateway_cfg.get("scale_to_zero"))
         active_agents = _coerce_int(data.get("active_agents"))
-        drain_path = self._paths.shared_path(".drain_request.json")
+        drain_path = launch_home / ".drain_request.json"
         drain_present = _safe_child_path(drain_path, self._paths.root_home) and _exists_strict(
             drain_path
         )
+        if not drain_present and launch_home != self._paths.root_home:
+            drain_path = self._paths.shared_path(".drain_request.json")
+            drain_present = _safe_child_path(drain_path, self._paths.root_home) and _exists_strict(
+                drain_path
+            )
         drain_request = self._read_json_confined(drain_path) if drain_present else {}
+        current_boot_epoch = str(data.get("boot_epoch") or data.get("epoch") or "")
         drain_active, drain_stale = _drain_request_status(
-            drain_request, present=drain_present, now=now
+            drain_request,
+            present=drain_present,
+            now=now,
+            current_epoch=current_boot_epoch,
         )
         config_generation = _config_generation(data)
         raw_parked = _as_dict(data.get("parked_profiles"))
         parked_profiles = {
-            _printable_capped(k, 64): _redact_secret_text(_redact_secret_url(str(v or "")[:1024]))[
-                :200
-            ]
+            _printable_capped(k, 64): _printable_capped(
+                _redact_secret_text(_redact_secret_url(str(v or "")[:1024])), 200
+            )
             for k, v in list(raw_parked.items())[:32]
             if str(k).strip()
         }
@@ -2473,12 +2492,7 @@ class Collector:
         api_metrics = _as_dict(
             _as_dict(_as_dict(data.get("platforms")).get("api_server")).get("metrics")
         )
-        raw_p95 = api_metrics.get("p95_ms")
-        api_p95_ms = (
-            float(raw_p95)
-            if isinstance(raw_p95, int | float) and not isinstance(raw_p95, bool)
-            else None
-        )
+        api_p95_ms = _coerce_finite_float_or_none(api_metrics.get("p95_ms"))
         update_markers = _read_update_runtime_markers(
             self._paths.shared_path(),
             now=now,
@@ -2596,7 +2610,8 @@ class Collector:
         )
 
     def _probed_loop_tick(self, pid: int, tcp_port: int | None) -> bool | None:
-        return _default_loop_tick_probe(pid, tcp_port, self._paths.root_home)
+        launch_home, _ = self._gateway_launch_home()
+        return _default_loop_tick_probe(pid, tcp_port, launch_home)
 
     def _with_loop_tick(self, gateway: GatewayState) -> GatewayState:
         """Refine the loop verdict with one loop-tick witness probe.
@@ -2610,7 +2625,8 @@ class Collector:
         strike count, and so does a change of witness pid: the node is named after
         the gateway process, so a restart starts a fresh count.
         """
-        path = self._paths.shared_path("state", "gateway.heartbeat")
+        launch_home, _ = self._gateway_launch_home()
+        path = launch_home / "state" / "gateway.heartbeat"
         last_hb = self._last_good_by_source.get("gateway_heartbeat")
         had_hb = last_hb is not None and last_hb.loop_health is not GatewayLoopHealth.UNKNOWN
         if not _safe_child_path(path, self._paths.root_home):
@@ -3152,7 +3168,7 @@ class Collector:
                     r.get("compression_recovery_deadline")
                 ),
                 **_parse_prompt_cache_clock(r.get("prompt_cache_clock")),
-                yolo_mode=_session_yolo_mode(r.get("model_config")),
+                yolo_mode=_coerce_bool(r.get("yolo_mode")),
             )
             for r in rows
         ]
@@ -3374,10 +3390,10 @@ class Collector:
     def _with_prompt_cache_routes(self, analytics: TokenAnalytics) -> TokenAnalytics:
         """Learned prompt-cache routes from PROFILE ``cache/prompt_cache_routes.json``."""
         path = self._paths.profile_path("cache", "prompt_cache_routes.json")
+        if not _safe_or_absent_child_path(path, self._paths.profile_home):
+            raise RuntimeError(f"unsafe prompt cache routes file: {path.name}")
         if not _exists_strict(path):
             return analytics
-        if not _safe_child_path(path, self._paths.profile_home):
-            raise RuntimeError(f"unsafe prompt cache routes file: {path.name}")
         raw = self._read_json_reporting_stale(path)
         return analytics.model_copy(
             update={
@@ -4041,7 +4057,7 @@ class Collector:
         statvfs = getattr(os, "statvfs", None)
         if statvfs is not None:
             stat_target = (
-                cron_dir if _exists_strict(cron_dir) and _safe_child_path(cron_dir, root) else root
+                cron_dir if _safe_child_path(cron_dir, root) and _exists_strict(cron_dir) else root
             )
             if _exists_strict(stat_target):
                 with contextlib.suppress(OSError):
@@ -4393,8 +4409,8 @@ class Collector:
                     continue
                 board_meta_path = board_dir / "board.json"
                 if (
-                    _exists_strict(board_meta_path)
-                    and _safe_child_path(board_meta_path, self._paths.root_home)
+                    _safe_child_path(board_meta_path, self._paths.root_home)
+                    and _exists_strict(board_meta_path)
                     and _coerce_bool(self._read_json_cached(board_meta_path).get("archived"))
                 ):
                     archived_board_count += 1
@@ -4998,15 +5014,29 @@ class Collector:
         now = self._clock()
         primary = None
         profile_db = self._paths.profile_path("state.db")
-        if _exists_strict(profile_db):
-            with contextlib.suppress(OSError, sqlite3.Error):
+        if self._present_or_confirmed_absent(
+            profile_db.name,
+            _exists_strict(profile_db),
+            had_last_good=self._hosted_rooms_saw_primary,
+        ):
+            try:
                 readout = self._read_state_db()
-                if readout is not None and readout.hosted_rooms is not None:
-                    primary = _hosted_rooms_from_raw(
-                        readout.hosted_rooms,
-                        now=now,
-                        db_size_bytes=_file_size(profile_db),
-                    )
+                if readout is not None:
+                    readout.raise_for("hosted_rooms_state_db")
+                    if readout.hosted_rooms is not None:
+                        primary = _hosted_rooms_from_raw(
+                            readout.hosted_rooms,
+                            now=now,
+                            db_size_bytes=_file_size(profile_db),
+                        )
+                        self._hosted_rooms_saw_primary = True
+                    else:
+                        self._hosted_rooms_saw_primary = False
+            except (OSError, sqlite3.Error):
+                if self._hosted_rooms_saw_primary:
+                    raise
+        else:
+            self._hosted_rooms_saw_primary = False
 
         shared_db = self._paths.shared_path("shared-state.db")
         shared_present = _exists_strict(shared_db)
@@ -5458,12 +5488,7 @@ class Collector:
         providers = self._collect_providers(auth_data)
         plugins, plugin_scan_truncated = self._collect_plugins(cfg)
         plugins_cfg = _as_dict(cfg.get("plugins"))
-        raw_check_hours = plugins_cfg.get("auto_update_check_hours")
-        check_hours = (
-            float(raw_check_hours)
-            if isinstance(raw_check_hours, int | float) and not isinstance(raw_check_hours, bool)
-            else None
-        )
+        check_hours = _coerce_finite_float_or_none(plugins_cfg.get("auto_update_check_hours"))
         plugin_idle_task_count = 0
         plugin_data_dir = self._paths.profile_path("plugin-data")
         if _safe_child_path(plugin_data_dir, profile_home) and plugin_data_dir.is_dir():
@@ -5559,7 +5584,12 @@ class Collector:
             provider and (provider in disabled_plugins or f"memory/{provider}" in disabled_plugins)
         )
         provider_migration_failures = 0
-        if provider and PurePath(provider).name == provider and provider not in {".", ".."}:
+        if (
+            provider
+            and "\x00" not in provider
+            and PurePath(provider).name == provider
+            and provider not in {".", ".."}
+        ):
             failed_marker = self._paths.profile_path("cache", f"left-core-{provider}.failed")
             if _safe_child_path(failed_marker, root) and failed_marker.is_file():
                 provider_migration_failures = max(
@@ -6349,6 +6379,11 @@ class Collector:
         head_path = store_dir / "HEAD"
         if head_path.is_symlink():
             raise OSError(f"Refusing to inspect symlinked checkpoint store HEAD: {head_path}")
+        ref_path = store_dir / "refs" / "hermes" / hash_id
+        if ref_path.is_symlink() or (
+            _exists_strict(ref_path) and not _path_resolves_under(ref_path, store_dir)
+        ):
+            raise OSError(f"Refusing to inspect unsafe checkpoint ref: {ref_path}")
         if not _exists_strict(head_path):
             return 0, None, ""
         signature = _git_v2_ref_signature(store_dir, hash_id)
@@ -6657,7 +6692,9 @@ class Collector:
                     deleted_names.add(entry.name)
                     marker = _read_text_capped(entry, deleted_dir).strip().lower()
                     if "incomplete" in marker:
-                        incomplete_deletes.append(entry.name)
+                        clean = _printable_capped(entry.name, 120)
+                        if clean:
+                            incomplete_deletes.append(clean)
         profiles = [
             self._summarize_profile(profile_dir.name, profile_dir)
             for profile_dir in sorted(islice(profiles_dir.iterdir(), _BOUNDED_SCAN_LIMIT))

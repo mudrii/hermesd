@@ -25,6 +25,7 @@ from hermesd.collect.common import (
     _mtime,
     _mtime_ns,
     _optional_epoch,
+    _path_resolves_under,
     _read_text_capped,
 )
 from hermesd.models import ProcessLiveness, WorkerIdentity
@@ -307,7 +308,11 @@ def _git_v2_project_refs(store_dir: Path) -> list[str]:
     """Project hash ids present under refs/hermes/* or packed-refs in a v2 store."""
     found: set[str] = set()
     hermes_refs = store_dir / "refs" / "hermes"
-    if not hermes_refs.is_symlink() and hermes_refs.is_dir():
+    if (
+        not hermes_refs.is_symlink()
+        and _path_resolves_under(hermes_refs, store_dir)
+        and hermes_refs.is_dir()
+    ):
         with contextlib.suppress(OSError):
             for idx, entry in enumerate(hermes_refs.iterdir()):
                 if idx >= _GIT_REF_SCAN_LIMIT:

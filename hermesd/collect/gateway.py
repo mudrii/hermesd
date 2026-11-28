@@ -38,6 +38,7 @@ from hermesd.collect.common import (
     _iso_to_epoch,
     _mtime,
     _optional_int,
+    _printable_capped,
     _read_tail_text,
     _read_text_capped,
     _safe_child_path,
@@ -1319,7 +1320,9 @@ def _read_exit_diag(path: Path, root: Path, now: float, tail_bytes: int) -> _Exi
             unclean_24h += 1
         raw_integrity = record.get("state_db_integrity")
         if isinstance(raw_integrity, str) and raw_integrity.strip():
-            state_db_integrity = _redact_secret_text(raw_integrity.strip()[:512])[:120]
+            state_db_integrity = _printable_capped(
+                _redact_secret_text(raw_integrity.strip()[:512]), 120
+            )
     return _ExitDiag(
         recorded=True,
         # Redact before capping so a credential spanning the cap boundary cannot

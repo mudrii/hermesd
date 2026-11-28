@@ -1854,7 +1854,7 @@ class ConfigSummary(BaseModel):
     security_acked_advisory_count: int = 0
     security_advisory_banner_seen: bool = False
     outbound_webhook_count: int = 0
-    outbound_webhook_secret_configured_count: int = 0
+    outbound_webhook_signed_count: int = 0
     outbound_webhook_urls: list[str] = Field(default_factory=list)
     webapp_enabled: bool = False
     webapp_host: str = ""

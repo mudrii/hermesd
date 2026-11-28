@@ -311,7 +311,16 @@ class HermesDB:
             return self._last_message_search_stale
 
     def _read_all_sessions(self, conn: sqlite3.Connection) -> list[dict[str, Any]]:
-        columns = ", ".join(self._session_columns(conn))
+        select_cols = list(self._session_columns(conn))
+        # Extract only the boolean yolo_mode flag from model_config in SQL so the
+        # private model_config JSON column itself never leaves SQLite.
+        if "model_config" in self._session_column_set(conn):
+            select_cols.append(
+                "CASE WHEN json_valid(model_config) "
+                "AND json_extract(model_config, '$.yolo_mode') = 1 "
+                "THEN 1 ELSE 0 END AS yolo_mode"
+            )
+        columns = ", ".join(select_cols)
         # last_activity_at only exists on newer hermes-agent schemas; older
         # databases must keep the original started_at ordering.
         order_by = (
@@ -394,7 +403,6 @@ class HermesDB:
             "git_repo_root",
             "transport_profile",
             "prompt_cache_clock",
-            "model_config",
         ]
         available = self._session_column_set(conn)
         return [column for column in wanted_columns if column in available]

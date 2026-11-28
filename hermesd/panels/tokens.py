@@ -385,7 +385,9 @@ def _prompt_cache_health_sections(state: DashboardState, theme: Theme) -> list[R
         if pcr.expired_route_count:
             bits.append(f"{pcr.expired_route_count} expired")
         if pcr.rule_counts:
-            rules = ", ".join(f"{k}:{v}" for k, v in sorted(pcr.rule_counts.items()))
+            rules = ", ".join(
+                f"{sanitize_terminal_text(k)}:{v}" for k, v in sorted(pcr.rule_counts.items())
+            )
             bits.append(f"[{rules}]")
     summary.append(" · ".join(bits), style=theme.banner_text)
     sections.append(summary)

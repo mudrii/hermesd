@@ -56,7 +56,7 @@ def _render_detail(state: DashboardState, theme: Theme, profile_view_index: int)
     profiles = state.profiles.profiles
     if not profiles:
         empty_sections: list[RenderableType] = [Text("  No profiles found", style=theme.banner_dim)]
-        if state.profiles.incomplete_delete_profiles:
+        if state.profiles.incomplete_delete_profiles or state.profiles.deleted_tombstone_count:
             empty_sections.append(_incomplete_deletes_text(state, theme))
         if state.profiles.duplicate_platform_credentials:
             empty_sections.append(_duplicate_credentials_text(state, theme))
