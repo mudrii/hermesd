@@ -683,6 +683,8 @@ class SessionInfo(BaseModel):
     prompt_cache_route: str = ""
     prompt_cache_guaranteed_until: float | None = None
     prompt_cache_estimated_until: float | None = None
+    # v0.23 /yolo session flag from sessions.model_config JSON.
+    yolo_mode: bool = False
 
     def prompt_cache_warm_remaining(self, now: float) -> float | None:
         """Seconds remaining until the guaranteed prompt-cache deadline, else None."""
@@ -1344,6 +1346,11 @@ class CronJob(BaseModel):
     # ``preflight_alerted`` (``cron/jobs.py:2190-2198``): upstream's alert-once
     # dedup marker for a config-blocked job.
     preflight_alerted: bool = False
+    # v0.23 sticky failure, unreachable retry & unverified delivery fields.
+    last_failure_detail: str = ""
+    last_failure_age_seconds: float | None = None
+    unreachable_retry_count: int = 0
+    last_delivery_unverified: bool = False
 
 
 class CronTickerHealth(StrEnum):
@@ -1521,6 +1528,8 @@ class CronDeliveryQueueState(BaseModel):
     pending_count: int = 0
     oldest_pending_age_seconds: float | None = None
     failed_24h: int = 0
+    suppressed_count: int = 0
+    tombstone_count: int = 0
     recent_failures: list[CronDeliveryFailure] = Field(default_factory=list)
 
 
@@ -1624,6 +1633,20 @@ class CronState(BaseModel):
     # Read-only os.statvfs free-space check on cron/ (never writes probe files).
     disk_free_bytes: int | None = None
     disk_low_space: bool = False
+    # v0.23 cron depth: notepad.db (counts/bytes only, zero values), admissions/
+    # (status/age only, zero prompts), cancels/, and dispatch_held.json.
+    notepad_present: bool = False
+    notepad_job_count: int = 0
+    notepad_key_count: int = 0
+    notepad_bytes: int = 0
+    notepad_over_cap_count: int = 0
+    admission_count: int = 0
+    admission_paused_count: int = 0
+    admission_refused_count: int = 0
+    admission_oldest_age_seconds: float | None = None
+    cancel_pending_count: int = 0
+    dispatch_held: bool = False
+    dispatch_held_age_seconds: float | None = None
     jobs: list[CronJob] = Field(default_factory=list)
 
     @computed_field  # type: ignore[prop-decorator]
@@ -1819,6 +1842,28 @@ class ConfigSummary(BaseModel):
     # legacy custom_providers list entries with no providers: twin.
     stale_root_keys: list[str] = Field(default_factory=list)
     legacy_custom_provider_labels: list[str] = Field(default_factory=list)
+    shadowed_builtin_providers: list[str] = Field(default_factory=list)
+    retired_session_reset_warning: str = ""
+    stale_update_installs_count: int = 0
+    # v0.23 security posture, IT-managed scope, webapp bind, paid MCP & LSP.
+    managed_config_present: bool = False
+    managed_locked_key_count: int = 0
+    config_backend_remote: bool = False
+    approvals_deny_count: int = 0
+    approvals_smart_policy: str = ""
+    security_acked_advisory_count: int = 0
+    security_advisory_banner_seen: bool = False
+    outbound_webhook_count: int = 0
+    outbound_webhook_secret_configured_count: int = 0
+    outbound_webhook_urls: list[str] = Field(default_factory=list)
+    webapp_enabled: bool = False
+    webapp_host: str = ""
+    webapp_public_bind: bool = False
+    webapp_sign_in_registered: bool = False
+    mcp_paid_server_count: int = 0
+    mcp_spend_limit_configured: bool = False
+    lsp_enabled: bool = False
+    lsp_installed_servers: list[str] = Field(default_factory=list)
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -2089,6 +2134,8 @@ class SkillsMemory(BaseModel):
     hub_lock_present: bool = False
     hub_installed_count: int = 0
     hub_quarantine_count: int = 0
+    # v0.23 plugin-data/*/idle-tasks/ stat-only count.
+    plugin_idle_task_count: int = 0
 
 
 class PairingPlatformSummary(BaseModel):
@@ -2130,8 +2177,21 @@ class IntegrationsState(BaseModel):
     shared_metrics_outbox_error_count: int = 0
     # consent_marks name -> stamp ("obs", "data").
     shared_metrics_consent_marks: dict[str, str] = Field(default_factory=dict)
+    shared_metrics_consent_windows: int = 0
     # `rate_limits`: active provider rate-limit holds.
     rate_limit_holds: list[RateLimitHold] = Field(default_factory=list)
+    # `security_integrations`: shell-hooks allowlist, vault stat posture,
+    # MCP event subscriptions, and Telegram 429 flood cooldown aggregates.
+    shell_hook_allowlist_present: bool = False
+    shell_hook_allowlist_count: int = 0
+    shell_hook_mtime_drift_count: int = 0
+    vault_present: bool = False
+    vault_key_storage: str = ""
+    vault_key_mode_safe: bool | None = None
+    mcp_event_subscription_count: int = 0
+    mcp_event_subscription_expired_count: int = 0
+    telegram_flood_active_count: int = 0
+    telegram_flood_max_remaining_seconds: float | None = None
 
 
 class ToolsetAvailability(BaseModel):
@@ -2547,6 +2607,12 @@ class KanbanState(BaseModel):
     notify_backlog_subs: list[KanbanNotifySubSummary] = Field(default_factory=list)
     notify_orphan_profile_count: int = 0
     notify_orphan_profiles: list[str] = Field(default_factory=list)
+    # v0.23 kanban depth: worker logs, dispatcher lock, and task_events counts.
+    task_log_count: int = 0
+    task_log_bytes: int = 0
+    dispatcher_lock_present: bool = False
+    worker_lost_event_count: int = 0
+    pr_accepted_event_count: int = 0
 
 
 class ModelCacheSummary(BaseModel):
@@ -2777,6 +2843,8 @@ class DbRecoveryState(BaseModel):
     # a file on disk is not proof anything currently holds the lock.
     repair_lock_file_present: bool = False
     auto_maintenance_lock_file_present: bool = False
+    fts_rebuild_lock_present: bool = False
+    pre_update_emergency_backup_count: int = 0
     # True when the bounded directory listing was cut short, so every count above
     # is a floor and not an inventory.
     scan_truncated: bool = False
@@ -2806,6 +2874,8 @@ class DbRecoveryState(BaseModel):
             or self.retired_wal_staging_count
             or self.repair_lock_file_present
             or self.auto_maintenance_lock_file_present
+            or self.fts_rebuild_lock_present
+            or self.pre_update_emergency_backup_count
         )
 
 
@@ -3417,6 +3487,12 @@ class OperationsState(BaseModel):
     state_db_wal_size_bytes: int = 0
     state_db_file_generation: str = ""
     state_db_fts_storage_version: str = ""
+    state_db_fts_stale: bool = False
+    state_db_fts_rebuild_progress: int | None = None
+    state_db_fts_rebuild_high_water: int | None = None
+    state_db_fts_rebuild_deferral: str = ""
+    state_db_fts_trash_count: int = 0
+    subagent_timeout_log_count: int = 0
     last_auto_prune_age_seconds: float | None = None
     last_auto_archive_age_seconds: float | None = None
     snapshot_count: int = 0

@@ -160,6 +160,11 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     if c.disk_low_space:
         free_str = fmt_bytes(c.disk_free_bytes) if c.disk_free_bytes is not None else "low"
         lines.append(f"  ⚠ Low cron disk space ({free_str} free)\n", style=theme.ui_error)
+    if c.dispatch_held:
+        lines.append(
+            f"  ⚠ Dispatch held ({fmt_age_seconds(c.dispatch_held_age_seconds)})\n",
+            style=theme.ui_warn,
+        )
     if c.ticker_error_recorded:
         lines.append(
             f"  ⚠ Tick error {_fmt_error_age(c.ticker_last_error_age_seconds)}\n",
@@ -320,6 +325,29 @@ def _cron_header(c: CronState, theme: Theme) -> Text:
         header.append(
             f"\n⚠ Low disk space on cron filesystem: {free_str} free", style=theme.ui_error
         )
+    if c.dispatch_held:
+        header.append(
+            f"\n⚠ Dispatch held ({fmt_age_seconds(c.dispatch_held_age_seconds)} ago)",
+            style=theme.ui_warn,
+        )
+    if c.notepad_present or c.admission_count or c.cancel_pending_count:
+        depth_parts = []
+        if c.notepad_present:
+            over = (
+                f" ⚠ {c.notepad_over_cap_count} over 64 KiB cap" if c.notepad_over_cap_count else ""
+            )
+            depth_parts.append(
+                f"notepad {c.notepad_job_count} job(s) / {c.notepad_key_count} key(s) "
+                f"({fmt_bytes(c.notepad_bytes)}){over}"
+            )
+        if c.admission_count:
+            depth_parts.append(
+                f"admissions {c.admission_count} ({c.admission_paused_count} paused, "
+                f"{c.admission_refused_count} refused, oldest {fmt_age_seconds(c.admission_oldest_age_seconds)})"
+            )
+        if c.cancel_pending_count:
+            depth_parts.append(f"cancels {c.cancel_pending_count}")
+        header.append("\nScheduler depth: " + " · ".join(depth_parts), style=theme.banner_text)
     header.append("\n\n")
     return header
 
@@ -807,6 +835,13 @@ def _delivery_queue_sections(queue: CronDeliveryQueueState, theme: Theme) -> lis
     body = Text("  ")
     counts = "  ".join(f"{status} {count}" for status, count in queue.status_counts.items())
     body.append(sanitize_terminal_text(counts) or "empty", style=theme.banner_text)
+    if queue.suppressed_count or queue.tombstone_count:
+        extra = []
+        if queue.suppressed_count:
+            extra.append(f"{queue.suppressed_count} suppressed")
+        if queue.tombstone_count:
+            extra.append(f"{queue.tombstone_count} tombstones")
+        body.append(f"  ({' · '.join(extra)})", style=theme.banner_dim)
     if queue.pending_count:
         body.append(
             f"\n  ⚠ {queue.pending_count} waiting for a gateway, oldest "

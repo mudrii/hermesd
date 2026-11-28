@@ -68,6 +68,7 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
         *_background_processes_section(state, theme),
         Text("\n"),
         *_pm_tools_section(state, theme),
+        *_lsp_section(state, theme),
         *_checkpoints_section(state, theme),
     ]
 
@@ -160,6 +161,17 @@ def _pm_tools_section(state: DashboardState, theme: Theme) -> list[RenderableTyp
         line.append("  ⚠ tools/facts.corrupt present", style=theme.ui_warn)
     line.append("\n")
     return [header, line]
+
+
+def _lsp_section(state: DashboardState, theme: Theme) -> list[RenderableType]:
+    cfg = state.config
+    if not (cfg.lsp_enabled or cfg.lsp_installed_servers):
+        return []
+    header = section_heading("LSP Servers", theme, leading_blank=False)
+    status = "enabled" if cfg.lsp_enabled else "disabled"
+    names = ", ".join(sanitize_terminal_text(s) for s in cfg.lsp_installed_servers)
+    text = f"  {status}" + (f" · installed: {names}" if names else "") + "\n"
+    return [header, Text(text, style=theme.banner_text)]
 
 
 def _background_processes_section(state: DashboardState, theme: Theme) -> list[RenderableType]:

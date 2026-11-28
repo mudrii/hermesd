@@ -538,6 +538,9 @@ def _has_no_artifacts(ops: OperationsState, state: DashboardState | None = None)
         and not ops.fleet_relay.live_delivery_present
         and not ops.local_runtime.present
         and not ops.package_manager.present
+        and not ops.state_db_fts_stale
+        and not ops.state_db_fts_trash_count
+        and not ops.subagent_timeout_log_count
         and (state is None or (not state.logs.health and not _disk_has_readout(state.disk)))
     )
 
@@ -807,6 +810,29 @@ def _summary_table(ops: OperationsState, theme: Theme) -> Table:
         summary.add_row("Checkpoint Prune", _checkpoint_prune_label(ops))
     if ops.spawn_ledger_corrupt_present:
         summary.add_row("Spawn Ledger", _spawn_ledger_corrupt_label(ops))
+    if (
+        ops.state_db_fts_stale
+        or ops.state_db_fts_rebuild_progress is not None
+        or ops.state_db_fts_rebuild_deferral
+        or ops.state_db_fts_trash_count
+    ):
+        fts_parts = []
+        if ops.state_db_fts_stale:
+            fts_parts.append("⚠ stale")
+        if ops.state_db_fts_rebuild_progress is not None:
+            hw = (
+                f"/{ops.state_db_fts_rebuild_high_water}"
+                if ops.state_db_fts_rebuild_high_water is not None
+                else ""
+            )
+            fts_parts.append(f"rebuild {ops.state_db_fts_rebuild_progress}{hw}")
+        if ops.state_db_fts_rebuild_deferral:
+            fts_parts.append(f"deferred={ops.state_db_fts_rebuild_deferral}")
+        if ops.state_db_fts_trash_count:
+            fts_parts.append(f"{ops.state_db_fts_trash_count} trash table(s)")
+        summary.add_row("State DB FTS", escape(" · ".join(fts_parts)))
+    if ops.subagent_timeout_log_count:
+        summary.add_row("Subagent Timeouts", f"{ops.subagent_timeout_log_count} log file(s)")
     return summary
 
 
@@ -874,6 +900,11 @@ def _recovery_section(recovery: DbRecoveryState, theme: Theme) -> list[Renderabl
         table.add_row("Malformed Backups", _malformed_backup_label(recovery))
     if recovery.retired_wal_count:
         table.add_row("Retired WAL", _retired_wal_label(recovery))
+    if recovery.pre_update_emergency_backup_count:
+        table.add_row(
+            "Pre-Update Backups",
+            f"{recovery.pre_update_emergency_backup_count} emergency backup(s)",
+        )
     table.add_row("Lock Files", _lock_files_label(recovery))
     if recovery.malformed_backup_staging_count or recovery.retired_wal_staging_count:
         table.add_row("In Progress", _staging_label(recovery))
@@ -924,7 +955,8 @@ def _lock_files_label(recovery: DbRecoveryState) -> str:
     """File presence, which is not the same as a held lock."""
     repair = "✓" if recovery.repair_lock_file_present else "✗"
     maintenance = "✓" if recovery.auto_maintenance_lock_file_present else "✗"
-    return f"repair {repair} · auto-maintenance {maintenance} (file present, not held)"
+    fts = " · fts_rebuild ✓" if recovery.fts_rebuild_lock_present else ""
+    return f"repair {repair} · auto-maintenance {maintenance}{fts} (file present, not held)"
 
 
 def _staging_label(recovery: DbRecoveryState) -> str:

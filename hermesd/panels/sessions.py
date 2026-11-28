@@ -331,6 +331,8 @@ def _sessions_table(sessions: list[SessionInfo], theme: Theme) -> Table:
         if s.pinned:
             sid.append(f"{_PIN_MARKER} ", style=theme.ui_accent)
         sid.append(tail_terminal_text(s.session_id, 8))
+        if s.yolo_mode:
+            sid.append(" [yolo]", style=theme.ui_warn)
         cost_estimated = not _is_cost_authoritative(s)
         rendered_cost = fmt_usd(_display_cost(s))
         cost_label = (

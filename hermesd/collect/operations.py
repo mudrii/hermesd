@@ -183,6 +183,10 @@ _STATE_META_MAINTENANCE_KEYS = (
     "last_auto_archive",
     "db_file_generation",
     "fts_storage_version",
+    "fts_stale",
+    "fts_rebuild_progress",
+    "fts_rebuild_high_water",
+    "fts_rebuild_deferral",
 )
 
 
@@ -199,6 +203,15 @@ class StateDbRead(NamedTuple):
     delegation_counts: dict[str, int]
     meta: dict[str, str]
     schema_version: int
+    fts_trash_count: int = 0
+
+
+def _read_fts_trash_count(conn: sqlite3.Connection) -> int:
+    """Count leftover ``fts_v22_trash_*`` tables in ``state.db``."""
+    row = conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name LIKE 'fts_v22_trash_%'"
+    ).fetchone()
+    return int(row[0] or 0) if row is not None else 0
 
 
 def _read_state_db(conn: sqlite3.Connection) -> StateDbRead:
@@ -208,6 +221,7 @@ def _read_state_db(conn: sqlite3.Connection) -> StateDbRead:
         delegation_counts=_delegation_counts(conn),
         meta=_state_meta_entries(conn),
         schema_version=_read_schema_version(conn),
+        fts_trash_count=_read_fts_trash_count(conn),
     )
 
 
@@ -226,6 +240,21 @@ def _state_db_update(
     update["state_db_schema_version"] = read.schema_version
     update["state_db_file_generation"] = read.meta.get("db_file_generation", "")
     update["state_db_fts_storage_version"] = read.meta.get("fts_storage_version", "")
+    update["state_db_fts_stale"] = "fts_stale" in read.meta and read.meta.get(
+        "fts_stale", ""
+    ) not in {
+        "0",
+        "false",
+        "False",
+    }
+    update["state_db_fts_rebuild_progress"] = _optional_int(read.meta.get("fts_rebuild_progress"))
+    update["state_db_fts_rebuild_high_water"] = _optional_int(
+        read.meta.get("fts_rebuild_high_water")
+    )
+    update["state_db_fts_rebuild_deferral"] = _redact_secret_text(
+        read.meta.get("fts_rebuild_deferral", "")[:256]
+    )[:120]
+    update["state_db_fts_trash_count"] = read.fts_trash_count
     update["last_auto_prune_age_seconds"] = _epoch_age_seconds(
         read.meta.get("last_auto_prune", ""), now
     )
@@ -377,7 +406,7 @@ def _state_meta_entries(conn: sqlite3.Connection) -> dict[str, str]:
     keys = ", ".join(f"'{key}'" for key in _STATE_META_MAINTENANCE_KEYS)
     rows = _query_rows(
         conn,
-        f"SELECT key, value FROM state_meta WHERE key IN ({keys}) LIMIT 8",
+        f"SELECT key, value FROM state_meta WHERE key IN ({keys}) LIMIT 16",
     )
     return {str(row.get("key") or ""): str(row.get("value") or "") for row in rows}
 

@@ -207,9 +207,11 @@ _KNOWN_TABLES = frozenset(
         "conversations",
         "counter_aggregates",
         "cron_incidents",
+        "cron_notepad",
         # cron/deliveries.db (cron/delivery_queue.py:108-122).
         "deliveries",
         "delivery_obligations",
+        "delivery_tombstones",
         "discovered_repos",
         "executions",
         "gateway_heartbeats",
@@ -243,6 +245,7 @@ _KNOWN_TABLES = frozenset(
         # runs_idempotency.db (api_server_run_idempotency.py:86-99).
         "run_idempotency",
         "runtime_epoch",
+        "send_consent_windows",
         "session_admissions",
         "session_turn_leases",
         "task_attachments",

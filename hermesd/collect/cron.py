@@ -42,6 +42,7 @@ from hermesd.collect.sqlite_util import (
     _connect_readonly_sqlite,
     _count_rows,
     _query_rows,
+    _table_count_or_zero,
     _table_exists,
 )
 from hermesd.models import (
@@ -1349,12 +1350,18 @@ def _read_cron_delivery_queue(
             "ORDER BY hermes_epoch(finished_at) DESC, execution_id DESC "
             f"LIMIT {_DELIVERY_FAILURES_LIMIT}",
         )
+        suppressed_count = _count_rows(
+            conn, "SELECT COUNT(*) FROM deliveries WHERE status = 'suppressed'"
+        )
+        tombstone_count = _table_count_or_zero(conn, "delivery_tombstones")
     return CronDeliveryQueueState(
         db_present=True,
         status_counts=dict(sorted(counts.items())),
         pending_count=pending_count,
         oldest_pending_age_seconds=_age_seconds(oldest, now),
         failed_24h=failed_24h,
+        suppressed_count=suppressed_count,
+        tombstone_count=tombstone_count,
         recent_failures=[
             CronDeliveryFailure(
                 execution_id=str(row.get("execution_id") or "")[:_EXCERPT_MAX_CHARS],
@@ -1568,3 +1575,168 @@ def _recovery_ledger(
         newest_detail="" if newest is None else newest.detail,
         window_truncated=read.cut and (oldest is None or oldest > week_start),
     )
+
+
+_CRON_NOTEPAD_JOB_CAP_BYTES = 64 * 1024
+_CRON_DEPTH_SCAN_LIMIT = 500
+
+
+def _cron_job_last_failure(job: dict[str, Any], *, now: float) -> tuple[str, float | None]:
+    """Redacted sticky ``last_failure`` detail and age from ``jobs.json``."""
+    raw = job.get("last_failure")
+    if isinstance(raw, dict):
+        detail = _cron_error_excerpt(
+            str(raw.get("detail") or raw.get("error") or raw.get("message") or "")
+        )
+        if not detail:
+            return "", None
+        return detail, _age_seconds(_iso_to_epoch(str(raw.get("at") or raw.get("ts") or "")), now)
+    if isinstance(raw, str) and raw.strip():
+        return _cron_error_excerpt(raw), None
+    return "", None
+
+
+def _cron_job_unreachable_retry(job: dict[str, Any]) -> int:
+    """Retry attempt count from ``jobs.json`` ``unreachable_retry``."""
+    raw = job.get("unreachable_retry")
+    if isinstance(raw, dict):
+        count = _coerce_int(raw.get("attempts") or raw.get("count") or raw.get("retry_count"))
+        return max(1, count) if raw else 0
+    if isinstance(raw, bool):
+        return 1 if raw else 0
+    if isinstance(raw, int):
+        return max(0, raw)
+    return 0
+
+
+def _read_cron_notepad(cron_dir: Path, root: Path) -> dict[str, Any]:
+    """Aggregate counts and byte totals from ``cron/notepad.db`` — NEVER selects ``value``."""
+    db_path = cron_dir / "notepad.db"
+    if not _safe_child_path(db_path, root) or not _exists_strict(db_path) or not db_path.is_file():
+        return {
+            "notepad_present": False,
+            "notepad_job_count": 0,
+            "notepad_key_count": 0,
+            "notepad_bytes": 0,
+            "notepad_over_cap_count": 0,
+        }
+    try:
+        with _connect_readonly_sqlite(db_path, protected_home=root) as conn:
+            conn.row_factory = sqlite3.Row
+            if not _table_exists(conn, "cron_notepad"):
+                return {
+                    "notepad_present": True,
+                    "notepad_job_count": 0,
+                    "notepad_key_count": 0,
+                    "notepad_bytes": 0,
+                    "notepad_over_cap_count": 0,
+                }
+            totals = _query_rows(
+                conn,
+                "SELECT COUNT(DISTINCT job_id) AS jobs, COUNT(*) AS keys, "
+                "COALESCE(SUM(LENGTH(CAST(key AS BLOB)) + LENGTH(CAST(value AS BLOB))), 0) AS total_bytes "
+                "FROM cron_notepad",
+            )
+            over_cap = _count_rows(
+                conn,
+                "SELECT COUNT(*) FROM ("
+                "SELECT job_id FROM cron_notepad GROUP BY job_id "
+                f"HAVING COALESCE(SUM(LENGTH(CAST(key AS BLOB)) + LENGTH(CAST(value AS BLOB))), 0) > {_CRON_NOTEPAD_JOB_CAP_BYTES}"
+                ")",
+            )
+            row = totals[0] if totals else {}
+            return {
+                "notepad_present": True,
+                "notepad_job_count": _coerce_int(row.get("jobs")),
+                "notepad_key_count": _coerce_int(row.get("keys")),
+                "notepad_bytes": _coerce_int(row.get("total_bytes")),
+                "notepad_over_cap_count": over_cap,
+            }
+    except (sqlite3.Error, OSError):
+        return {
+            "notepad_present": False,
+            "notepad_job_count": 0,
+            "notepad_key_count": 0,
+            "notepad_bytes": 0,
+            "notepad_over_cap_count": 0,
+        }
+
+
+def _read_cron_admissions(cron_dir: Path, root: Path, *, now: float) -> dict[str, Any]:
+    """Summarize ``cron/admissions/*.json`` by status & age — NEVER retains ``params.job`` or ``extra_prompt``."""
+    adm_dir = cron_dir / "admissions"
+    if not _safe_child_path(adm_dir, root) or not adm_dir.is_dir():
+        return {
+            "admission_count": 0,
+            "admission_paused_count": 0,
+            "admission_refused_count": 0,
+            "admission_oldest_age_seconds": None,
+        }
+    total = 0
+    paused = 0
+    refused = 0
+    oldest_mtime: float | None = None
+    with contextlib.suppress(OSError):
+        for entry in islice(adm_dir.iterdir(), _CRON_DEPTH_SCAN_LIMIT):
+            if not entry.name.endswith(".json") or entry.is_symlink():
+                continue
+            if not _path_resolves_under(entry, adm_dir) or not entry.is_file():
+                continue
+            total += 1
+            mtime = _mtime(entry)
+            if mtime is not None and (oldest_mtime is None or mtime < oldest_mtime):
+                oldest_mtime = mtime
+            raw = _read_text_capped(entry, root)
+            if not raw:
+                continue
+            with contextlib.suppress(json.JSONDecodeError, RecursionError):
+                data = json.loads(raw)
+                if not isinstance(data, dict):
+                    continue
+                if data.get("pause_recorded"):
+                    paused += 1
+                status = str(data.get("status") or "").strip().lower()
+                receipt = _as_dict(data.get("receipt"))
+                outcome = str(receipt.get("outcome") or "").strip().lower()
+                if status in {"refused", "rejected"} or outcome in {"refused", "rejected"}:
+                    refused += 1
+    return {
+        "admission_count": total,
+        "admission_paused_count": paused,
+        "admission_refused_count": refused,
+        "admission_oldest_age_seconds": _age_seconds(oldest_mtime, now),
+    }
+
+
+def _read_cron_cancels(cron_dir: Path, root: Path) -> int:
+    """Stat-only count of pending cancellation markers in ``cron/cancels/``."""
+    cancels_dir = cron_dir / "cancels"
+    if not _safe_child_path(cancels_dir, root) or not cancels_dir.is_dir():
+        return 0
+    count = 0
+    with contextlib.suppress(OSError):
+        for entry in islice(cancels_dir.iterdir(), _CRON_DEPTH_SCAN_LIMIT):
+            if entry.is_symlink() or not _path_resolves_under(entry, cancels_dir):
+                continue
+            if entry.is_file():
+                count += 1
+    return count
+
+
+def _read_cron_dispatch_held(
+    cron_dir: Path, root: Path, *, now: float
+) -> tuple[bool, float | None]:
+    """Read ``cron/dispatch_held.json`` (written while a draining gateway holds dispatch)."""
+    path = cron_dir / "dispatch_held.json"
+    if not _safe_child_path(path, root) or not _exists_strict(path) or not path.is_file():
+        return False, None
+    raw = _read_text_capped(path, root)
+    if not raw:
+        return True, _age_seconds(_mtime(path), now)
+    with contextlib.suppress(json.JSONDecodeError, RecursionError):
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            since = _coerce_float(data.get("since"))
+            if since > 0:
+                return True, _age_seconds(since, now)
+    return True, _age_seconds(_mtime(path), now)

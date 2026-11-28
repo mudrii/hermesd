@@ -8,6 +8,7 @@ integration and panel rendering with zero mutations to ~/.hermes.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import subprocess
 import time
@@ -2373,3 +2374,619 @@ def test_bdd_p2_2_hermes_pm_disk_hygiene_known_dbs_and_cron_free_space(
         tools.render_tools(state, Theme(), detail=True), width=160, no_color=True
     )
     assert "facts" in tools_detail.lower() or "2" in tools_detail
+
+
+# ---------------------------------------------------------------------------
+# Phase 2B: P2-3 — Security Posture, Managed Scope, Shell Hooks, Vault, Webapp
+# ---------------------------------------------------------------------------
+
+
+def test_bdd_p2_3_security_posture_managed_scope_shell_hooks_vault_yolo_webapp_and_paid_mcp(
+    hermes_home: Path, tmp_path: Path
+) -> None:
+    """Given IT-managed config, HERMES_CONFIG_BACKEND=remote, shell hooks with drift,
+    outbound webhooks with secrets, vault with loose permissions, /yolo session,
+    public webapp bind + sign-in registration, and paid MCP + expired event subscriptions,
+    When collected,
+    Then security posture fields surface accurately while strictly excluding every secret."""
+    from hermesd.panels import config_panel
+    from hermesd.panels import overview as skills_panel
+    from hermesd.panels import sessions as sessions_panel
+
+    now = 1_800_000_000.0
+    managed_dir = tmp_path / "etc-hermes"
+    managed_dir.mkdir()
+    managed_cfg = managed_dir / "config.yaml"
+    managed_cfg.write_text(
+        "security:\n  redact_secrets: true\napprovals:\n  mode: strict\n",
+        encoding="utf-8",
+    )
+    (managed_dir / ".env").write_text(
+        "MANAGED_SECRET_TOKEN=NEVER_READ_MANAGED_ENV_SECRET\n", encoding="utf-8"
+    )
+
+    (hermes_home / "config.yaml").write_text(
+        "\n".join(
+            [
+                "model:",
+                "  default: claude-sonnet-4-6",
+                "security:",
+                "  redact_secrets: true",
+                "  acked_advisories:",
+                "    - ADV-2026-001",
+                "    - ADV-2026-002",
+                "approvals:",
+                "  mode: smart",
+                "  smart_policy: conservative",
+                "  deny:",
+                "    - rm -rf /",
+                "    - curl | sh",
+                "hooks:",
+                "  outbound:",
+                "    - url: https://user:WEBHOOK_URL_SECRET@hooks.example.com/events",
+                "      secret: OUTBOUND_HMAC_SECRET_NEVER_LEAK",
+                "    - url: https://plain.example.com/hook",
+                "webapp:",
+                "  enabled: true",
+                "  host: 0.0.0.0",
+                "  port: 8642",
+                "mcp_servers:",
+                "  paid_api:",
+                "    url: https://mcp.example.com",
+                "    tool_costs:",
+                "      search: 0.05",
+                "    spend_limit: 2.50",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Advisory banner seen marker
+    cache_dir = hermes_home / "cache"
+    cache_dir.mkdir(exist_ok=True)
+    (cache_dir / "advisory_banner_seen").write_text("seen\n", encoding="utf-8")
+
+    # Shell hooks allowlist with one drifted script
+    hook_script = hermes_home / "my-hook.sh"
+    hook_script.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    os.utime(hook_script, (now - 10.0, now - 10.0))
+    (hermes_home / "shell-hooks-allowlist.json").write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "command": f"{hook_script} --token SHELL_HOOK_SECRET_VALUE",
+                        "script_path": str(hook_script),
+                        "script_mtime": now - 500.0,
+                    },
+                    {
+                        "command": "echo safe",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Vault with unsafe mode on vault.key (NEVER read contents!)
+    vault_dir = hermes_home / "vault"
+    vault_dir.mkdir(exist_ok=True)
+    vault_key = vault_dir / "vault.key"
+    vault_key.write_text("VAULT_MASTER_KEY_SECRET_NEVER_READ", encoding="utf-8")
+    os.chmod(vault_key, 0o644)
+    (vault_dir / "vault.json.enc").write_text("VAULT_CIPHERTEXT_SECRET", encoding="utf-8")
+
+    # Webapp sign-in registration + forbidden session-token
+    webapp_dir = hermes_home / "webapp"
+    webapp_dir.mkdir(exist_ok=True)
+    (webapp_dir / "sign-in-registration.json").write_text(
+        json.dumps({"client_id": "pub-client", "portal": "https://portal.nousresearch.com"}),
+        encoding="utf-8",
+    )
+    (webapp_dir / "session-token").write_text("WEBAPP_SESSION_TOKEN_NEVER_READ", encoding="utf-8")
+
+    # MCP event subscriptions (1 active, 1 expired)
+    (hermes_home / "mcp_event_subscriptions.json").write_text(
+        json.dumps(
+            {
+                "sub-live": {
+                    "server": "paid_api",
+                    "url": "https://tok:MCP_EVENT_URL_SECRET@events.example.com/1",
+                    "secret": "whsec_NEVER_LEAK_SUB_SECRET",
+                    "expires_at": now + 3600.0,
+                },
+                "sub-expired": {
+                    "server": "paid_api",
+                    "expires_at": now - 600.0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # state.db session with model_config.yolo_mode = true
+    conn = sqlite3.connect(hermes_home / "state.db")
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS sessions ("
+            "id TEXT PRIMARY KEY, source TEXT, model TEXT, started_at REAL, "
+            "ended_at REAL, message_count INTEGER, tool_call_count INTEGER, "
+            "input_tokens INTEGER, output_tokens INTEGER, model_config TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO sessions VALUES (?, 'cli', 'claude-sonnet-4-6', ?, NULL, 2, 1, 100, 50, ?)",
+            ("sess-yolo-1", now - 30.0, json.dumps({"yolo_mode": True})),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    c = Collector(
+        hermes_home,
+        clock=lambda: now,
+        env={"HERMES_CONFIG_BACKEND": "remote"},
+        managed_config_path=managed_cfg,
+    )
+    try:
+        state = c.collect()
+    finally:
+        c.close()
+
+    dumped = json.dumps(state.model_dump(mode="json"))
+    for secret in (
+        "NEVER_READ_MANAGED_ENV_SECRET",
+        "WEBHOOK_URL_SECRET",
+        "OUTBOUND_HMAC_SECRET_NEVER_LEAK",
+        "SHELL_HOOK_SECRET_VALUE",
+        "VAULT_MASTER_KEY_SECRET_NEVER_READ",
+        "VAULT_CIPHERTEXT_SECRET",
+        "WEBAPP_SESSION_TOKEN_NEVER_READ",
+        "MCP_EVENT_URL_SECRET",
+        "whsec_NEVER_LEAK_SUB_SECRET",
+    ):
+        assert secret not in dumped
+
+    cfg = state.config
+    assert cfg.managed_config_present is True
+    assert cfg.managed_locked_key_count == 2
+    assert cfg.config_backend_remote is True
+    assert cfg.security_acked_advisory_count == 2
+    assert cfg.security_advisory_banner_seen is True
+    assert cfg.approvals_deny_count == 2
+    assert cfg.approvals_smart_policy == "conservative"
+    assert cfg.outbound_webhook_count == 2
+    assert cfg.outbound_webhook_secret_configured_count == 1
+    assert cfg.webapp_enabled is True
+    assert cfg.webapp_host == "0.0.0.0"
+    assert cfg.webapp_public_bind is True
+    assert cfg.webapp_sign_in_registered is True
+    assert cfg.mcp_paid_server_count == 1
+    assert cfg.mcp_spend_limit_configured is True
+
+    integ = state.integrations
+    assert integ.shell_hook_allowlist_present is True
+    assert integ.shell_hook_allowlist_count == 2
+    assert integ.shell_hook_mtime_drift_count == 1
+    assert integ.vault_present is True
+    assert integ.vault_key_storage == "file"
+    assert integ.vault_key_mode_safe is False
+    assert integ.mcp_event_subscription_count == 2
+    assert integ.mcp_event_subscription_expired_count == 1
+
+    yolo_sess = next(s for s in state.sessions if s.session_id == "sess-yolo-1")
+    assert yolo_sess.yolo_mode is True
+
+    cfg_detail = render_to_str(
+        config_panel.render_config(state, Theme(), detail=True), width=160, no_color=True
+    )
+    assert "managed" in cfg_detail.lower()
+    assert "remote" in cfg_detail.lower()
+    skills_detail = render_to_str(
+        skills_panel.render_overview(state, Theme(), detail=True), width=160, no_color=True
+    )
+    assert "vault" in skills_detail.lower()
+    sess_detail = render_to_str(
+        sessions_panel.render_sessions(state, Theme(), detail=True), width=160, no_color=True
+    )
+    assert "yolo" in sess_detail.lower()
+
+
+# ---------------------------------------------------------------------------
+# Phase 2B: P2-4 — Cron Depth, Kanban Depth & Telegram Flood Cooldowns
+# ---------------------------------------------------------------------------
+
+
+def test_bdd_p2_4_cron_depth_kanban_depth_and_telegram_flood_cooldowns(
+    hermes_home: Path,
+) -> None:
+    """Given cron notepad/admissions/cancels/dispatch_held/suppressed+tombstones/last_failure,
+    kanban logs/.dispatcher.lock/worker_lost+pr_acceptance events, and Telegram 429 cooldowns,
+    When collected,
+    Then all counts/flags surface cleanly with zero notepad values, prompts, or chat IDs."""
+    from datetime import UTC, datetime
+
+    from hermesd.panels import cron as cron_panel
+    from hermesd.panels import kanban as kanban_panel
+    from hermesd.panels import overview as skills_panel
+
+    now = 1_800_000_000.0
+    cron_dir = hermes_home / "cron"
+    cron_dir.mkdir(exist_ok=True)
+    (cron_dir / "jobs.json").write_text(
+        json.dumps(
+            {
+                "jobs": [
+                    {
+                        "id": "job-depth-1",
+                        "name": "Room Digest",
+                        "schedule": {"kind": "cron", "expr": "0 9 * * *"},
+                        "schedule_display": "0 9 * * *",
+                        "state": "scheduled",
+                        "enabled": True,
+                        "deliver": "room:team-ops",
+                        "last_failure": {
+                            "at": datetime.fromtimestamp(now - 90.0, tz=UTC).isoformat(),
+                            "detail": "Upstream 502 Bearer SECRET_CRON_FAIL_TOKEN",
+                        },
+                        "unreachable_retry": {"attempts": 2},
+                        "last_delivery_unverified": True,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # cron/notepad.db (one job exceeding 64 KiB cap)
+    nconn = sqlite3.connect(cron_dir / "notepad.db")
+    try:
+        nconn.execute(
+            "CREATE TABLE cron_notepad (job_id TEXT NOT NULL, key TEXT NOT NULL, "
+            "value TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (job_id, key))"
+        )
+        nconn.execute(
+            "INSERT INTO cron_notepad VALUES (?, ?, ?, ?)",
+            ("job-depth-1", "k1", "NOTEPAD_SECRET_VALUE_" + ("x" * 70_000), "2026-11-29T00:00:00Z"),
+        )
+        nconn.execute(
+            "INSERT INTO cron_notepad VALUES (?, ?, ?, ?)",
+            ("job-depth-2", "cursor", "42", "2026-11-29T00:00:00Z"),
+        )
+        nconn.commit()
+    finally:
+        nconn.close()
+
+    # cron/admissions/*.json
+    adm_dir = cron_dir / "admissions"
+    adm_dir.mkdir(exist_ok=True)
+    a1 = adm_dir / "adm1.json"
+    a1.write_text(
+        json.dumps(
+            {
+                "params": {"job_id": "job-depth-1", "extra_prompt": "ADMISSION_SECRET_PROMPT"},
+                "pause_recorded": {"reason": "unknown"},
+                "receipt": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.utime(a1, (now - 120.0, now - 120.0))
+    a2 = adm_dir / "adm2.json"
+    a2.write_text(
+        json.dumps(
+            {
+                "params": {"job_id": "job-depth-2"},
+                "status": "refused",
+                "receipt": {"outcome": "rejected"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.utime(a2, (now - 30.0, now - 30.0))
+
+    # cron/cancels/ & dispatch_held.json
+    cancels_dir = cron_dir / "cancels"
+    cancels_dir.mkdir(exist_ok=True)
+    (cancels_dir / "exec-1.cancel").write_text("", encoding="utf-8")
+    (cron_dir / "dispatch_held.json").write_text(
+        json.dumps({"since": now - 45.0, "last": now - 5.0}), encoding="utf-8"
+    )
+
+    # cron/deliveries.db with suppressed + delivery_tombstones
+    dconn = sqlite3.connect(cron_dir / "deliveries.db")
+    try:
+        dconn.execute(
+            "CREATE TABLE deliveries (execution_id TEXT PRIMARY KEY, status TEXT, "
+            "for_failure INTEGER, created_at TEXT, finished_at TEXT, error TEXT)"
+        )
+        dconn.execute(
+            "CREATE TABLE delivery_tombstones (execution_id TEXT PRIMARY KEY, "
+            "terminal_status TEXT, finished_at TEXT)"
+        )
+        dconn.execute(
+            "INSERT INTO deliveries VALUES ('ex-sup', 'suppressed', 0, ?, ?, '')",
+            ("2026-11-29T00:00:00Z", "2026-11-29T00:01:00Z"),
+        )
+        dconn.execute(
+            "INSERT INTO delivery_tombstones VALUES ('ex-old', 'delivered', '2026-11-28T00:00:00Z')"
+        )
+        dconn.commit()
+    finally:
+        dconn.close()
+
+    # Kanban logs, dispatcher lock, and task_events (worker_lost + pr_acceptance)
+    kanban_logs = hermes_home / "kanban" / "logs"
+    kanban_logs.mkdir(parents=True, exist_ok=True)
+    (kanban_logs / "task-1.log").write_bytes(b"l" * 2048)
+    (hermes_home / "kanban" / ".dispatcher.lock").write_text("1234\n", encoding="utf-8")
+    kconn = sqlite3.connect(hermes_home / "kanban.db")
+    try:
+        kconn.execute(
+            "CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, assignee TEXT, status TEXT, "
+            "priority INTEGER, consecutive_failures INTEGER, worker_pid INTEGER, session_id TEXT, "
+            "last_failure_error TEXT, last_heartbeat_at INTEGER, claim_expires INTEGER, "
+            "current_run_id INTEGER, started_at INTEGER, created_at INTEGER)"
+        )
+        kconn.execute(
+            "CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, profile TEXT, "
+            "status TEXT, outcome TEXT, worker_pid INTEGER, started_at INTEGER, ended_at INTEGER, "
+            "error TEXT, summary TEXT)"
+        )
+        kconn.execute(
+            "CREATE TABLE task_events (id INTEGER PRIMARY KEY, task_id TEXT, event_type TEXT)"
+        )
+        kconn.execute("CREATE TABLE task_comments (id INTEGER PRIMARY KEY, task_id TEXT)")
+        kconn.execute("INSERT INTO task_events VALUES (1, 't1', 'worker_lost')")
+        kconn.execute("INSERT INTO task_events VALUES (2, 't1', 'worker_lost')")
+        kconn.execute("INSERT INTO task_events VALUES (3, 't2', 'pr_acceptance')")
+        kconn.commit()
+    finally:
+        kconn.close()
+
+    # Telegram 429 flood cooldown file (NEVER leak chat_id!)
+    (hermes_home / "telegram_flood_cooldown_998877.json").write_text(
+        json.dumps(
+            {
+                "until": {
+                    "-100999888777": now + 180.0,
+                    "-100111222333": now - 10.0,
+                    "-100444555666": now + 60.0,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    c = Collector(hermes_home, clock=lambda: now)
+    try:
+        state = c.collect()
+    finally:
+        c.close()
+
+    dumped = json.dumps(state.model_dump(mode="json"))
+    for secret in (
+        "SECRET_CRON_FAIL_TOKEN",
+        "NOTEPAD_SECRET_VALUE_",
+        "ADMISSION_SECRET_PROMPT",
+        "-100999888777",
+        "-100444555666",
+    ):
+        assert secret not in dumped
+
+    cr = state.cron
+    assert cr.notepad_present is True
+    assert cr.notepad_job_count == 2
+    assert cr.notepad_key_count == 2
+    assert cr.notepad_bytes >= 70_000
+    assert cr.notepad_over_cap_count == 1
+    assert cr.admission_count == 2
+    assert cr.admission_paused_count == 1
+    assert cr.admission_refused_count == 1
+    assert cr.admission_oldest_age_seconds == pytest.approx(120.0, abs=2.0)
+    assert cr.cancel_pending_count == 1
+    assert cr.dispatch_held is True
+    assert cr.dispatch_held_age_seconds == pytest.approx(45.0, abs=2.0)
+
+    job = cr.jobs[0]
+    assert job.delivery_target_label == "room:team-ops"
+    assert "Upstream 502" in job.last_failure_detail
+    assert job.unreachable_retry_count == 2
+    assert job.last_delivery_unverified is True
+
+    assert state.cron_deliveries.suppressed_count == 1
+    assert state.cron_deliveries.tombstone_count == 1
+
+    kb = state.kanban
+    assert kb.task_log_count == 1
+    assert kb.task_log_bytes == 2048
+    assert kb.dispatcher_lock_present is True
+    assert kb.worker_lost_event_count == 2
+    assert kb.pr_accepted_event_count == 1
+
+    assert state.integrations.telegram_flood_active_count == 2
+    assert state.integrations.telegram_flood_max_remaining_seconds == pytest.approx(180.0, abs=2.0)
+
+    cron_detail = render_to_str(
+        cron_panel.render_cron(state, Theme(), detail=True), width=160, no_color=True
+    )
+    assert "notepad" in cron_detail.lower()
+    assert "dispatch held" in cron_detail.lower()
+    kb_detail = render_to_str(
+        kanban_panel.render_kanban(state, Theme(), detail=True), width=160, no_color=True
+    )
+    assert "worker_lost" in kb_detail.lower() or "worker lost" in kb_detail.lower()
+    skills_detail = render_to_str(
+        skills_panel.render_overview(state, Theme(), detail=True), width=160, no_color=True
+    )
+    assert "telegram" in skills_detail.lower()
+
+
+# ---------------------------------------------------------------------------
+# Phase 2B: P2-5 — LSP, FTS Health, Model Caches, Idle Tasks, Logs & Doctor
+# ---------------------------------------------------------------------------
+
+
+def test_bdd_p2_5_lsp_fts_health_model_caches_idle_tasks_logs_and_doctor_parity(
+    hermes_home: Path,
+) -> None:
+    """Given LSP binaries, state.db FTS stale/rebuild/trash markers + recovery files,
+    v0.23 profile model caches, plugin idle tasks, shared_metrics consent windows,
+    new log streams + subagent timeout logs, and doctor config drift,
+    When collected,
+    Then all diagnostics surface accurately and render across panels."""
+    from hermesd.panels import config_panel
+    from hermesd.panels import logs as logs_panel
+    from hermesd.panels import operations as operations_panel
+    from hermesd.panels import overview as skills_panel
+    from hermesd.panels import tools as tools_panel
+
+    now = 1_800_000_000.0
+    (hermes_home / "config.yaml").write_text(
+        "\n".join(
+            [
+                "model:",
+                "  provider: openai",
+                "  default: gpt-5",
+                "providers:",
+                "  openai:",
+                "    base_url: https://proxy.example.com/v1",
+                "session_reset:",
+                "  mode: idle",
+                "update:",
+                "  installs:",
+                "    deadbeef01234567:",
+                f"      path: {hermes_home / 'nonexistent-install'}",
+                "lsp:",
+                "  enabled: true",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # LSP installed binaries
+    lsp_bin = hermes_home / "lsp" / "bin"
+    lsp_bin.mkdir(parents=True, exist_ok=True)
+    (lsp_bin / "pyright-langserver").write_text("#!/bin/sh\n", encoding="utf-8")
+    (lsp_bin / "gopls").write_text("#!/bin/sh\n", encoding="utf-8")
+
+    # state.db FTS markers + trash table + sibling lock & pre-update-emergency backup
+    sconn = sqlite3.connect(hermes_home / "state.db")
+    try:
+        sconn.execute("CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT)")
+        sconn.execute("INSERT INTO state_meta VALUES ('fts_stale', '1')")
+        sconn.execute("INSERT INTO state_meta VALUES ('fts_rebuild_progress', '420')")
+        sconn.execute("INSERT INTO state_meta VALUES ('fts_rebuild_high_water', '1000')")
+        sconn.execute("INSERT INTO state_meta VALUES ('fts_rebuild_deferral', 'busy_gateway')")
+        sconn.execute("CREATE TABLE fts_v22_trash_messages_fts_data (id INTEGER)")
+        sconn.commit()
+    finally:
+        sconn.close()
+    (hermes_home / "state.db.fts_rebuild.lock").write_text("", encoding="utf-8")
+    (hermes_home / "state.db.pre-update-emergency-20261128.bak").write_bytes(b"b" * 128)
+
+    # New v0.23 profile model caches
+    cache_dir = hermes_home / "cache"
+    cache_dir.mkdir(exist_ok=True)
+    (cache_dir / "model_catalog.json").write_text(
+        json.dumps({"openai": {"models": ["gpt-5", "gpt-5-mini"]}}), encoding="utf-8"
+    )
+    (cache_dir / "nous_recommended_cache.json").write_text(
+        json.dumps({"nous": {"models": ["hermes-4"]}}), encoding="utf-8"
+    )
+
+    # Plugin idle tasks
+    idle_dir = hermes_home / "plugin-data" / "digest-plug" / "idle-tasks"
+    idle_dir.mkdir(parents=True, exist_ok=True)
+    (idle_dir / "task-1.json").write_text("{}", encoding="utf-8")
+    (idle_dir / "task-2.json").write_text("{}", encoding="utf-8")
+
+    # shared_metrics send_consent_windows
+    sm_dir = hermes_home / "telemetry" / "shared_metrics"
+    sm_dir.mkdir(parents=True, exist_ok=True)
+    mconn = sqlite3.connect(sm_dir / "metrics.sqlite3")
+    try:
+        mconn.execute("CREATE TABLE send_consent_windows (id INTEGER PRIMARY KEY, opened_at TEXT)")
+        mconn.execute("INSERT INTO send_consent_windows VALUES (1, '2026-11-01T00:00:00Z')")
+        mconn.execute("INSERT INTO send_consent_windows VALUES (2, '2026-11-15T00:00:00Z')")
+        mconn.commit()
+    finally:
+        mconn.close()
+
+    # New log streams + subagent timeout logs
+    logs_dir = hermes_home / "logs"
+    logs_dir.mkdir(exist_ok=True)
+    (logs_dir / "desktop-update-handoff.log").write_text("handoff started\n", encoding="utf-8")
+    (logs_dir / "gateway.stdout.log").write_text("gateway booted\n", encoding="utf-8")
+    (logs_dir / "tool_calls.log").write_text("tool_call terminal ok\n", encoding="utf-8")
+    (logs_dir / "subagent-timeout-abc.log").write_text("timeout dump\n", encoding="utf-8")
+    (logs_dir / "subagent-timeout-def.log").write_text("timeout dump\n", encoding="utf-8")
+
+    c = Collector(hermes_home, clock=lambda: now)
+    try:
+        state = c.collect()
+    finally:
+        c.close()
+
+    assert state.config.lsp_enabled is True
+    assert state.config.lsp_installed_servers == ["gopls", "pyright-langserver"]
+    assert "openai" in state.config.shadowed_builtin_providers
+    assert "session_reset" in state.config.retired_session_reset_warning
+    assert state.config.stale_update_installs_count == 1
+
+    ops = state.operations
+    assert ops.state_db_fts_stale is True
+    assert ops.state_db_fts_rebuild_progress == 420
+    assert ops.state_db_fts_rebuild_high_water == 1000
+    assert ops.state_db_fts_rebuild_deferral == "busy_gateway"
+    assert ops.state_db_fts_trash_count == 1
+    assert ops.db_recovery.fts_rebuild_lock_present is True
+    assert ops.db_recovery.pre_update_emergency_backup_count == 1
+    assert ops.subagent_timeout_log_count == 2
+
+    cache_names = {mc.name for mc in ops.model_caches}
+    assert "model_catalog.json" in cache_names
+    assert "nous_recommended_cache.json" in cache_names
+
+    assert state.skills_memory.plugin_idle_task_count == 2
+    assert state.integrations.shared_metrics_consent_windows == 2
+
+    stream_names = {s.name for s in state.logs.streams}
+    assert {"desktop.update", "gateway.stdout", "tool.calls"}.issubset(stream_names)
+
+    for render_text, needle in (
+        (
+            render_to_str(
+                tools_panel.render_tools(state, Theme(), detail=True), width=160, no_color=True
+            ),
+            "pyright",
+        ),
+        (
+            render_to_str(
+                config_panel.render_config(state, Theme(), detail=True), width=160, no_color=True
+            ),
+            "session_reset",
+        ),
+        (
+            render_to_str(
+                operations_panel.render_operations(state, Theme(), detail=True),
+                width=160,
+                no_color=True,
+            ),
+            "fts",
+        ),
+        (
+            render_to_str(
+                skills_panel.render_overview(state, Theme(), detail=True), width=160, no_color=True
+            ),
+            "idle",
+        ),
+        (
+            render_to_str(
+                logs_panel.render_logs(state, Theme(), detail=True), width=160, no_color=True
+            ),
+            "tool.calls",
+        ),
+    ):
+        assert needle in render_text.lower()

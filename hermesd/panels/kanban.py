@@ -10,6 +10,7 @@ from hermesd.models import DashboardState, KanbanState, KanbanTaskSummary, Worke
 from hermesd.panels.formatting import escape_terminal_text as escape
 from hermesd.panels.formatting import (
     fmt_age_seconds,
+    fmt_bytes,
     sanitize_terminal_text,
     section_heading,
     truncate_terminal_text,
@@ -225,6 +226,19 @@ def _summary_table(kanban: KanbanState, theme: Theme) -> Table:
             "Orphan Profiles",
             f"{kanban.notify_orphan_profile_count}: "
             + escape(", ".join(kanban.notify_orphan_profiles)),
+        )
+    if kanban.task_log_count:
+        summary.add_row(
+            "Task Logs",
+            f"{kanban.task_log_count} file(s) ({fmt_bytes(kanban.task_log_bytes)})",
+        )
+    if kanban.dispatcher_lock_present:
+        summary.add_row("Dispatcher Lock", "present (.dispatcher.lock)")
+    if kanban.worker_lost_event_count or kanban.pr_accepted_event_count:
+        summary.add_row(
+            "Worker & PR Events",
+            f"{kanban.worker_lost_event_count} worker lost · "
+            f"{kanban.pr_accepted_event_count} PR accepted",
         )
     return summary
 

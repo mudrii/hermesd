@@ -84,6 +84,7 @@ from hermesd.collect.config import (
     _provider_routing_summary,
     _read_env_text,
     _scale_to_zero_relay_only,
+    _security_and_webapp_config,
     _select_pool_entry,
     _stale_alias_count,
 )
@@ -97,11 +98,13 @@ from hermesd.collect.cron import (
     _cron_job_dispatch,
     _cron_job_fire_claim,
     _cron_job_fire_error,
+    _cron_job_last_failure,
     _cron_job_model,
     _cron_job_paused,
     _cron_job_pending_slot,
     _cron_job_quota_hold,
     _cron_job_repeat,
+    _cron_job_unreachable_retry,
     _cron_suggestion_count,
     _cron_ticker_health,
     _cron_ticker_last_error,
@@ -110,9 +113,13 @@ from hermesd.collect.cron import (
     _delivery_target_label,
     _latest_cron_output_excerpt,
     _latest_cron_output_file,
+    _read_cron_admissions,
     _read_cron_bot_chat,
+    _read_cron_cancels,
     _read_cron_delivery_queue,
+    _read_cron_dispatch_held,
     _read_cron_executions_state,
+    _read_cron_notepad,
     _read_recovery_ledger,
     _read_usage_audit_records,
     _recovery_ledger,
@@ -199,6 +206,7 @@ from hermesd.collect.kanban import (
     _kanban_claim_ttl_seconds,
     _read_kanban_board_block_kinds,
     _read_kanban_board_summary,
+    _read_kanban_dir_depth,
     _read_kanban_notify,
     _read_kanban_state,
 )
@@ -284,6 +292,17 @@ from hermesd.collect.redaction import (
     _redact_secret_url,
     _safe_exception_text,
     clear_redaction_memo,
+)
+from hermesd.collect.security import (
+    _read_advisory_banner_seen,
+    _read_lsp_installed_servers,
+    _read_managed_config,
+    _read_mcp_event_subscriptions,
+    _read_shell_hooks_allowlist,
+    _read_telegram_flood_cooldowns,
+    _read_vault_status,
+    _read_webapp_sign_in_registered,
+    _session_yolo_mode,
 )
 from hermesd.collect.sessions import (
     _authority_fields,
@@ -573,8 +592,26 @@ _SHARED_METRICS_FIELDS = (
     "shared_metrics_outbox_by_state",
     "shared_metrics_outbox_error_count",
     "shared_metrics_consent_marks",
+    "shared_metrics_consent_windows",
 )
 _RATE_LIMIT_FIELDS = ("rate_limit_holds",)
+_SECURITY_INTEGRATIONS_FIELDS = (
+    "shell_hook_allowlist_present",
+    "shell_hook_allowlist_count",
+    "shell_hook_mtime_drift_count",
+    "vault_present",
+    "vault_key_storage",
+    "vault_key_mode_safe",
+    "mcp_event_subscription_count",
+    "mcp_event_subscription_expired_count",
+    "telegram_flood_active_count",
+    "telegram_flood_max_remaining_seconds",
+)
+_CONFIG_PROFILE_POSTURE_FIELDS = (
+    "security_advisory_banner_seen",
+    "webapp_sign_in_registered",
+    "lsp_installed_servers",
+)
 # Pairing store listing bounds: files examined, platforms summarized.
 _PAIRING_DIR_ENTRY_LIMIT = 400
 _PAIRING_PLATFORM_LIMIT = 40
@@ -1035,9 +1072,11 @@ class Collector:
         text_reader: Callable[[Path, Path | None], str] | None = None,
         live_log_tail: Callable[[Path, Path], list[str]] | None = None,
         host_rendezvous_path: Path | None = None,
+        managed_config_path: Path | None = None,
     ):
         self._root_home = hermes_home
         self._host_rendezvous_path = host_rendezvous_path
+        self._managed_config_path = managed_config_path
         self._hosted_rooms_saw_shared = False
         self._file_cache = file_cache if file_cache is not None else LastGoodFileCache()
         self._log_cache: dict[str, list[LogLine]] = {}
@@ -1544,6 +1583,15 @@ class Collector:
                     "config_backups", results["config"], _CONFIG_BACKUP_FIELDS
                 ),
             ),
+            _SourceSpec(
+                "config",
+                "config_profile_posture",
+                lambda: self._with_config_profile_posture(results["config"]),
+                lambda: results["config"],
+                fallback=lambda: self._last_source_fields(
+                    "config_profile_posture", results["config"], _CONFIG_PROFILE_POSTURE_FIELDS
+                ),
+            ),
             _SourceSpec("cron", "cron", self._collect_cron, CronState),
             # Split from "cron" so a corrupt executions.db keeps jobs.json data.
             _SourceSpec(
@@ -1829,6 +1877,15 @@ class Collector:
                 lambda: results["integrations"],
                 fallback=lambda: self._last_source_fields(
                     "rate_limits", results["integrations"], _RATE_LIMIT_FIELDS
+                ),
+            ),
+            _SourceSpec(
+                "integrations",
+                "security_integrations",
+                lambda: self._with_security_integrations(results["integrations"]),
+                lambda: results["integrations"],
+                fallback=lambda: self._last_source_fields(
+                    "security_integrations", results["integrations"], _SECURITY_INTEGRATIONS_FIELDS
                 ),
             ),
             _SourceSpec("mcp_cache", "mcp_cache", self._collect_mcp_cache, MCPSchemaCache),
@@ -2253,6 +2310,22 @@ class Collector:
         else:
             base = Path.home() / ".local" / "state"
         return base / "hermes" / "gateway-locks" / "host-gateway.json"
+
+    def _managed_config_file(self) -> Path | None:
+        """Path to IT-managed ``config.yaml``, gated to default home unless injected."""
+        if self._managed_config_path is not None:
+            return self._managed_config_path
+        try:
+            if self._paths.root_home.resolve() != default_hermes_home().resolve():
+                return None
+        except OSError:
+            return None
+        override = (self._env.get("HERMES_MANAGED_DIR") or "").strip()
+        if override:
+            return Path(override) / "config.yaml"
+        if self._env.get("PYTEST_CURRENT_TEST"):
+            return None
+        return Path("/etc/hermes/config.yaml")
 
     def _gateway_launch_home(self) -> tuple[Path, str]:
         """``(launch_home, launch_profile)`` for the active host gateway.
@@ -3079,6 +3152,7 @@ class Collector:
                     r.get("compression_recovery_deadline")
                 ),
                 **_parse_prompt_cache_clock(r.get("prompt_cache_clock")),
+                yolo_mode=_session_yolo_mode(r.get("model_config")),
             )
             for r in rows
         ]
@@ -3657,6 +3731,10 @@ class Collector:
         cfg = self._read_yaml_reporting_stale()
         if self._file_cache.last_read_failed(self._paths.shared_path("config.yaml")):
             raise RuntimeError("config.yaml is unreadable")
+        managed_present, managed_locked = _read_managed_config(self._managed_config_file())
+        config_backend_remote = (
+            self._env.get("HERMES_CONFIG_BACKEND") or ""
+        ).strip().lower() == "remote"
         if not cfg:
             # A config.yaml that parses to nothing after a good read is a
             # truncated or emptied write, not a real "no configuration": fail
@@ -3665,7 +3743,11 @@ class Collector:
             last = self._last_good_by_source.get("config")
             if last is not None and last != ConfigSummary():
                 raise RuntimeError("config.yaml parsed empty")
-            return ConfigSummary()
+            return ConfigSummary(
+                managed_config_present=managed_present,
+                managed_locked_key_count=managed_locked,
+                config_backend_remote=config_backend_remote,
+            )
         model_cfg = _as_dict(cfg.get("model"))
         agent_cfg = _as_dict(cfg.get("agent"))
         comp_cfg = _as_dict(cfg.get("compression"))
@@ -3755,6 +3837,30 @@ class Collector:
             **_config_agent_limits(cfg),
             **_integration_flags(cfg),
             **_doctor_config_findings(cfg),
+            **_security_and_webapp_config(cfg),
+            managed_config_present=managed_present,
+            managed_locked_key_count=managed_locked,
+            config_backend_remote=config_backend_remote,
+        )
+
+    def _with_config_profile_posture(self, current: ConfigSummary) -> ConfigSummary:
+        """Profile-scoped security & developer-tooling markers (advisory banner, webapp sign-in, LSP bins)."""
+        profile_home = self._paths.profile_home
+        advisory_seen = _read_advisory_banner_seen(
+            self._paths.profile_path("cache", "advisory_banner_seen"), profile_home
+        )
+        webapp_registered = _read_webapp_sign_in_registered(
+            self._paths.profile_path("webapp", "sign-in-registration.json"), profile_home
+        )
+        lsp_servers = _read_lsp_installed_servers(
+            self._paths.profile_path("lsp", "bin"), profile_home
+        )
+        return current.model_copy(
+            update={
+                "security_advisory_banner_seen": advisory_seen,
+                "webapp_sign_in_registered": webapp_registered,
+                "lsp_installed_servers": lsp_servers,
+            }
         )
 
     def _with_config_backups(self, current: ConfigSummary) -> ConfigSummary:
@@ -3872,6 +3978,7 @@ class Collector:
                 )
                 pending_slot_at, pending_slot_age = _cron_job_pending_slot(j, now=now)
                 fire_error, fire_error_age = _cron_job_fire_error(j, now=now)
+                last_failure_detail, last_failure_age = _cron_job_last_failure(j, now=now)
                 effective_model, model_source = _cron_job_model(j, cfg)
                 jobs.append(
                     CronJob(
@@ -3912,6 +4019,10 @@ class Collector:
                         last_fire_error=fire_error,
                         last_fire_error_age_seconds=fire_error_age,
                         preflight_alerted=_coerce_bool(j.get("preflight_alerted")),
+                        last_failure_detail=last_failure_detail,
+                        last_failure_age_seconds=last_failure_age,
+                        unreachable_retry_count=_cron_job_unreachable_retry(j),
+                        last_delivery_unverified=_coerce_bool(j.get("last_delivery_unverified")),
                         effective_model=effective_model,
                         model_source=model_source,
                         quota_hold_until=_cron_job_quota_hold(j, now=now),
@@ -3937,6 +4048,7 @@ class Collector:
                     vfs = statvfs(stat_target)
                     disk_free_bytes = int(vfs.f_frsize) * int(vfs.f_bavail)
         disk_low_space = disk_free_bytes is not None and disk_free_bytes < 100 * 1024 * 1024
+        dispatch_held, dispatch_held_age = _read_cron_dispatch_held(cron_dir, root, now=now)
         return CronState(
             last_tick_ago_seconds=last_tick,
             ticker_heartbeat_age_seconds=heartbeat_age,
@@ -3971,6 +4083,11 @@ class Collector:
             suggestion_count=_cron_suggestion_count(cron_dir),
             disk_free_bytes=disk_free_bytes,
             disk_low_space=disk_low_space,
+            **_read_cron_notepad(cron_dir, root),
+            **_read_cron_admissions(cron_dir, root, now=now),
+            cancel_pending_count=_read_cron_cancels(cron_dir, root),
+            dispatch_held=dispatch_held,
+            dispatch_held_age_seconds=dispatch_held_age,
             jobs=jobs,
         )
 
@@ -4171,6 +4288,7 @@ class Collector:
             claim_ttl_seconds=_kanban_claim_ttl_seconds(kanban_cfg),
             auto_decompose=bool(kanban_cfg.get("auto_decompose")),
             failure_limit=_coerce_int(kanban_cfg.get("failure_limit")),
+            **_read_kanban_dir_depth(self._paths.shared_path("kanban"), self._paths.root_home),
         )
         db_path = self._paths.shared_path("kanban.db")
         last_kanban = self._last_good_by_source.get("kanban")
@@ -4474,6 +4592,18 @@ class Collector:
             or ""
         )
         web_ui_stamp = self._read_json_confined(self._paths.shared_path("web-ui-build-stamp.json"))
+        subagent_timeout_count = 0
+        profile_logs = self._paths.profile_path("logs")
+        if _safe_child_path(profile_logs, self._paths.profile_home) and profile_logs.is_dir():
+            with contextlib.suppress(OSError), os.scandir(profile_logs) as entries:
+                for entry in islice(entries, _BOUNDED_SCAN_LIMIT):
+                    if (
+                        entry.name.startswith("subagent-timeout-")
+                        and entry.name.endswith(".log")
+                        and not entry.is_symlink()
+                        and entry.is_file(follow_symlinks=False)
+                    ):
+                        subagent_timeout_count += 1
         operations = OperationsState(
             dashboard_process_count=dashboard_process_count,
             desktop_build_stamp=stamp_label,
@@ -4483,6 +4613,7 @@ class Collector:
             web_ui_built_age_seconds=_iso_age_seconds(
                 str(web_ui_stamp.get("builtAt") or ""), self._clock()
             ),
+            subagent_timeout_log_count=subagent_timeout_count,
         )
         operations = self._with_response_store(operations)
         operations = self._with_verification_evidence(operations)
@@ -5229,15 +5360,28 @@ class Collector:
         )
 
     def _collect_model_caches(self) -> list[ModelCacheSummary]:
-        cache_names = [
+        root_cache_names = [
             "models_dev_cache.json",
             "provider_models_cache.json",
             "ollama_cloud_models_cache.json",
         ]
+        profile_cache_names = [
+            "model_catalog.json",
+            "endpoint_model_metadata.json",
+            "image_token_costs.json",
+            "nous_recommended_cache.json",
+        ]
         summaries = []
-        for cache_name in cache_names:
-            path = self._paths.shared_path(cache_name)
-            if not _safe_child_path(path, self._paths.root_home):
+        candidates: list[tuple[str, Path, Path]] = [
+            (name, self._paths.shared_path(name), self._paths.root_home)
+            for name in root_cache_names
+        ]
+        candidates.extend(
+            (name, self._paths.profile_path("cache", name), self._paths.profile_home)
+            for name in profile_cache_names
+        )
+        for cache_name, path, home in candidates:
+            if not _safe_child_path(path, home):
                 continue
             data = self._read_json_cached(path)
             if not data and not path.exists():
@@ -5320,6 +5464,20 @@ class Collector:
             if isinstance(raw_check_hours, int | float) and not isinstance(raw_check_hours, bool)
             else None
         )
+        plugin_idle_task_count = 0
+        plugin_data_dir = self._paths.profile_path("plugin-data")
+        if _safe_child_path(plugin_data_dir, profile_home) and plugin_data_dir.is_dir():
+            with contextlib.suppress(OSError):
+                for pdir in islice(plugin_data_dir.iterdir(), _PLUGIN_DIR_ENTRY_LIMIT):
+                    if pdir.is_symlink() or not pdir.is_dir():
+                        continue
+                    idle_dir = pdir / "idle-tasks"
+                    if not _safe_child_path(idle_dir, plugin_data_dir) or not idle_dir.is_dir():
+                        continue
+                    with contextlib.suppress(OSError):
+                        for item in islice(idle_dir.iterdir(), _PLUGIN_DIR_ENTRY_LIMIT):
+                            if not item.is_symlink() and item.is_file():
+                                plugin_idle_task_count += 1
         return SkillsMemory(
             skill_count=len(skills),
             skill_categories=len(categories),
@@ -5332,6 +5490,7 @@ class Collector:
             plugin_auto_apply=plugins_cfg.get("auto_apply") is True,
             plugin_auto_update_check_hours=check_hours,
             plugin_isolation=_printable_capped(plugins_cfg.get("isolation"), 32),
+            plugin_idle_task_count=plugin_idle_task_count,
             mcp_servers=self._collect_mcp_servers(cfg),
             boot_md_present=boot_safe and boot_md.exists(),
             boot_md_mtime=_mtime(boot_md) if boot_safe else None,
@@ -5670,6 +5829,35 @@ class Collector:
             if hold is not None:
                 holds.append(hold)
         return current.model_copy(update={"rate_limit_holds": holds})
+
+    def _with_security_integrations(self, current: IntegrationsState) -> IntegrationsState:
+        """PROFILE-scoped shell-hooks allowlist, vault stat posture, MCP event subs & Telegram 429 cooldowns."""
+        now = self._clock()
+        profile_home = self._paths.profile_home
+        allow_present, allow_count, allow_drift = _read_shell_hooks_allowlist(
+            self._paths.profile_path("shell-hooks-allowlist.json"), profile_home
+        )
+        vault_present, vault_storage, vault_safe = _read_vault_status(
+            self._paths.profile_path("vault"), profile_home
+        )
+        sub_count, sub_expired = _read_mcp_event_subscriptions(
+            self._paths.profile_path("mcp_event_subscriptions.json"), profile_home, now=now
+        )
+        tg_active, tg_max_rem = _read_telegram_flood_cooldowns(profile_home, now=now)
+        return current.model_copy(
+            update={
+                "shell_hook_allowlist_present": allow_present,
+                "shell_hook_allowlist_count": allow_count,
+                "shell_hook_mtime_drift_count": allow_drift,
+                "vault_present": vault_present,
+                "vault_key_storage": vault_storage,
+                "vault_key_mode_safe": vault_safe,
+                "mcp_event_subscription_count": sub_count,
+                "mcp_event_subscription_expired_count": sub_expired,
+                "telegram_flood_active_count": tg_active,
+                "telegram_flood_max_remaining_seconds": tg_max_rem,
+            }
+        )
 
     def _with_plugin_catalog(self, current: SkillsMemory) -> SkillsMemory:
         """Flag catalog drift, catalog removals and unmanaged installs.
@@ -6364,6 +6552,24 @@ class Collector:
                 self._paths.shared_path("logs", "llama-server.log"),
                 _LOG_TAIL_LINES,
                 root,
+            ),
+            (
+                "desktop.update",
+                self._paths.shared_path("logs", "desktop-update-handoff.log"),
+                _LOG_TAIL_LINES,
+                root,
+            ),
+            (
+                "gateway.stdout",
+                self._paths.shared_path("logs", "gateway.stdout.log"),
+                _LOG_TAIL_LINES,
+                root,
+            ),
+            (
+                "tool.calls",
+                self._paths.profile_path("logs", "tool_calls.log"),
+                _LOG_TAIL_LINES,
+                profile,
             ),
             (
                 "mcp.stderr",

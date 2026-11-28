@@ -144,6 +144,7 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
         or sm.plugin_scan_truncated
         or sm.default_plugins_owed
         or sm.plugin_update_available_names
+        or sm.plugin_idle_task_count
     ):
         sections.append(section_heading("Plugins", theme))
         if sm.plugins or sm.plugin_scan_truncated:
@@ -479,6 +480,8 @@ def _plugins_lifecycle_line(sm: SkillsMemory, theme: Theme) -> Text:
         parts.append(f"default plugins owed: {owed}")
     elif sm.default_plugins_settled:
         parts.append("default plugins: settled")
+    if sm.plugin_idle_task_count:
+        parts.append(f"{sm.plugin_idle_task_count} idle task(s)")
     if not parts:
         return Text("")
     return Text("  " + " · ".join(parts) + "\n", style=theme.banner_dim)
@@ -731,6 +734,32 @@ def _integrations_section(state: DashboardState, theme: Theme) -> list[Renderabl
     table.add_row("Monitoring", f"health export {health} · {otlp}")
     table.add_row("Langfuse", "enabled" if config.langfuse_plugin_enabled else "not enabled")
     table.add_row("Shared metrics", _shared_metrics_label(state))
+    if integrations.shell_hook_allowlist_present:
+        drift = (
+            f" · ⚠ {integrations.shell_hook_mtime_drift_count} script drift"
+            if integrations.shell_hook_mtime_drift_count
+            else ""
+        )
+        table.add_row("Shell hooks", f"{integrations.shell_hook_allowlist_count} allowed{drift}")
+    if integrations.vault_present:
+        storage = integrations.vault_key_storage or "unknown"
+        mode_note = (
+            " · ⚠ key permissions too open" if integrations.vault_key_mode_safe is False else ""
+        )
+        table.add_row("Vault", f"{storage}{mode_note}")
+    if integrations.mcp_event_subscription_count:
+        exp = (
+            f" · {integrations.mcp_event_subscription_expired_count} expired"
+            if integrations.mcp_event_subscription_expired_count
+            else ""
+        )
+        table.add_row("MCP events", f"{integrations.mcp_event_subscription_count} sub(s){exp}")
+    if integrations.telegram_flood_active_count:
+        rem = fmt_age_seconds(integrations.telegram_flood_max_remaining_seconds)
+        table.add_row(
+            "Telegram flood",
+            f"⚠ {integrations.telegram_flood_active_count} active 429 cooldown(s) (max {rem})",
+        )
     sections: list[RenderableType] = [table]
     if config.profile_routes:
         routes = Text()
@@ -816,6 +845,8 @@ def _shared_metrics_label(state: DashboardState) -> str:
         parts.append(f"outbox {outbox}")
     if integrations.shared_metrics_outbox_error_count:
         parts.append(f"{integrations.shared_metrics_outbox_error_count} with errors")
+    if integrations.shared_metrics_consent_windows:
+        parts.append(f"{integrations.shared_metrics_consent_windows} consent windows")
     label = " · ".join(parts)
     if integrations.shared_metrics_consent_marks:
         marks = ", ".join(

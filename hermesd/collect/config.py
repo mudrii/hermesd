@@ -237,23 +237,105 @@ def _endpoint_url(entry: dict[str, Any]) -> str:
     return str(url).strip().rstrip("/").lower()
 
 
+_BUILTIN_PROVIDER_NAMES = frozenset(
+    {
+        "openai",
+        "anthropic",
+        "openrouter",
+        "google",
+        "gemini",
+        "deepseek",
+        "xai",
+        "mistral",
+        "groq",
+        "fireworks",
+        "together",
+        "cohere",
+        "bedrock",
+        "vertex",
+        "nous",
+        "ollama",
+        "copilot",
+        "codex",
+        "zai",
+        "kimi",
+        "minimax",
+        "qwen",
+    }
+)
+_LOOPBACK_WEBAPP_HOSTS = frozenset({"", "127.0.0.1", "::1", "localhost"})
+
+
+def _security_and_webapp_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Security, approvals, outbound webhooks, webapp bind posture, paid MCP, and LSP flags."""
+    approvals = _as_dict(cfg.get("approvals"))
+    security = _as_dict(cfg.get("security"))
+    hooks_cfg = _as_dict(cfg.get("hooks"))
+    outbound = [item for item in _as_list(hooks_cfg.get("outbound")) if isinstance(item, dict)]
+    outbound_secret_count = sum(
+        1 for item in outbound if bool(str(item.get("secret") or "").strip())
+    )
+    outbound_urls = [
+        _redact_secret_url(str(item.get("url") or "").strip()[:4096])[:160]
+        for item in outbound
+        if str(item.get("url") or "").strip()
+    ][:_MAX_LISTED_NAMES]
+    webapp = _as_dict(cfg.get("webapp"))
+    webapp_enabled = _coerce_bool(webapp.get("enabled"))
+    webapp_host = _plain_str(webapp.get("host")).strip()[:120]
+    webapp_public = webapp_enabled and webapp_host.lower() not in _LOOPBACK_WEBAPP_HOSTS
+    mcp_servers = _as_dict(cfg.get("mcp_servers"))
+    paid_count = 0
+    spend_limit_configured = False
+    for raw_srv in mcp_servers.values():
+        srv = _as_dict(raw_srv)
+        has_costs = bool(_as_dict(srv.get("tool_costs")))
+        has_limit = srv.get("spend_limit") is not None and not isinstance(
+            srv.get("spend_limit"), bool
+        )
+        if has_costs or has_limit:
+            paid_count += 1
+        if has_limit:
+            spend_limit_configured = True
+    acked = security.get("acked_advisories")
+    acked_count = len(acked) if isinstance(acked, list | dict) else 0
+    deny = approvals.get("deny")
+    deny_count = len(deny) if isinstance(deny, list) else 0
+    lsp_cfg = _as_dict(cfg.get("lsp"))
+    return {
+        "approvals_deny_count": deny_count,
+        "approvals_smart_policy": _plain_str(approvals.get("smart_policy"))[:64],
+        "security_acked_advisory_count": acked_count,
+        "outbound_webhook_count": len(outbound),
+        "outbound_webhook_secret_configured_count": outbound_secret_count,
+        "outbound_webhook_urls": outbound_urls,
+        "webapp_enabled": webapp_enabled,
+        "webapp_host": webapp_host,
+        "webapp_public_bind": webapp_public,
+        "mcp_paid_server_count": paid_count,
+        "mcp_spend_limit_configured": spend_limit_configured,
+        "lsp_enabled": _coerce_bool(lsp_cfg.get("enabled")),
+    }
+
+
 def _doctor_config_findings(cfg: dict[str, Any]) -> dict[str, Any]:
     """The raw-file drift checks ``hermes doctor`` runs that need nothing but the file.
 
     ``_drift_stale_root_keys`` (``hermes_cli/doctor_config.py:341-361``): string
     root ``provider``/``base_url``. ``_drift_legacy_custom_providers``
     (``:405-430``): ``custom_providers`` list entries whose endpoint has no
-    ``providers:`` twin. Labels are the entry name, else its URL redacted.
+    ``providers:`` twin. v0.23 additions: shadowed ``providers.<builtin>.base_url``,
+    retired ``session_reset.mode`` without the plugin enabled, and stale
+    ``update.installs.<sha16>`` records pointing to absent paths.
     """
     stale = [key for key in ("provider", "base_url") if isinstance(cfg.get(key), str)]
     legacy = cfg.get("custom_providers")
     labels: list[str] = []
+    providers_raw = cfg.get("providers")
+    providers_dict = providers_raw if isinstance(providers_raw, dict) else {}
     if isinstance(legacy, list):
-        providers = cfg.get("providers")
         twins = {
-            _endpoint_url(entry)
-            for entry in (providers.values() if isinstance(providers, dict) else ())
-            if isinstance(entry, dict)
+            _endpoint_url(entry) for entry in providers_dict.values() if isinstance(entry, dict)
         }
         for entry in legacy:
             if not isinstance(entry, dict):
@@ -268,9 +350,45 @@ def _doctor_config_findings(cfg: dict[str, Any]) -> dict[str, Any]:
                 else _redact_secret_text(_redact_secret_url(url)[:4096])[:120]
             )
             labels.append(label)
+    shadowed = sorted(
+        str(name).strip().lower()
+        for name, entry in providers_dict.items()
+        if str(name).strip().lower() in _BUILTIN_PROVIDER_NAMES
+        and isinstance(entry, dict)
+        and bool(_endpoint_url(entry))
+    )[:_MAX_LISTED_NAMES]
+    reset_mode = (
+        str(
+            _as_dict(cfg.get("session_reset")).get("mode")
+            or _as_dict(_as_dict(cfg.get("gateway")).get("session_reset")).get("mode")
+            or ""
+        )
+        .strip()
+        .lower()
+    )
+    plugins_enabled = plugin_name_set(_as_dict(cfg.get("plugins")).get("enabled"))
+    retired_reset = ""
+    if reset_mode in {"idle", "daily", "both"} and "session_reset" not in plugins_enabled:
+        retired_reset = f"session_reset.mode={reset_mode} is retired without session_reset plugin"
+    stale_installs = 0
+    update_installs = _as_dict(_as_dict(cfg.get("update")).get("installs"))
+    for entry in update_installs.values():
+        rec_path = str(_as_dict(entry).get("path") or "").strip()
+        if not rec_path:
+            continue
+        candidate = Path(rec_path).expanduser()
+        if candidate.is_absolute():
+            try:
+                if not candidate.exists():
+                    stale_installs += 1
+            except OSError:
+                continue
     return {
         "stale_root_keys": stale,
         "legacy_custom_provider_labels": labels[:_MAX_LISTED_NAMES],
+        "shadowed_builtin_providers": shadowed,
+        "retired_session_reset_warning": retired_reset,
+        "stale_update_installs_count": stale_installs,
     }
 
 

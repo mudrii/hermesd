@@ -56,6 +56,8 @@ from hermesd.models import DbRecoveryState, RetiredWalGeneration
 _LEDGER_SUFFIX = ".repair-attempts.json"
 _REPAIR_LOCK_SUFFIX = ".repair.lock"
 _AUTO_MAINTENANCE_LOCK_SUFFIX = ".auto-maintenance.lock"
+_FTS_REBUILD_LOCK_SUFFIX = ".fts_rebuild.lock"
+_PRE_UPDATE_EMERGENCY_INFIX = ".pre-update-emergency-"
 _MALFORMED_BACKUP_INFIX = ".malformed-backup-"
 _BACKUP_STAGING_INFIX = ".backup-staging-"
 _RETIRED_WAL_INFIX = ".retired-wal-"
@@ -96,17 +98,20 @@ def _read_db_recovery(db_path: Path, root: Path, *, now: float) -> DbRecoverySta
         f"{name}{_LEDGER_SUFFIX}",
         f"{name}{_REPAIR_LOCK_SUFFIX}",
         f"{name}{_AUTO_MAINTENANCE_LOCK_SUFFIX}",
+        f"{name}{_FTS_REBUILD_LOCK_SUFFIX}",
     )
     prefixes = (
         f"{name}{_MALFORMED_BACKUP_INFIX}",
         f"{name}{_BACKUP_STAGING_INFIX}",
         f"{name}{_RETIRED_WAL_INFIX}",
+        f"{name}{_PRE_UPDATE_EMERGENCY_INFIX}",
     )
 
     ledger: Path | None = None
     repair_lock = False
     maintenance_lock = False
-    # Stat the 3 exact files directly so a busy home (>200 entries) never drops
+    fts_rebuild_lock = False
+    # Stat exact files directly so a busy home (>200 entries) never drops
     # repair_ledger_present or lock flags due to the bounded iterdir() scan.
     ledger_candidate = parent / exact_names[0]
     if (
@@ -132,11 +137,20 @@ def _read_db_recovery(db_path: Path, root: Path, *, now: float) -> DbRecoverySta
         and maintenance_lock_candidate.is_file()
     ):
         maintenance_lock = True
+    fts_lock_candidate = parent / exact_names[3]
+    if (
+        not fts_lock_candidate.is_symlink()
+        and _path_resolves_under(fts_lock_candidate, root)
+        and _exists_strict(fts_lock_candidate)
+        and fts_lock_candidate.is_file()
+    ):
+        fts_rebuild_lock = True
     settled_backups: list[tuple[str, int, float]] = []
     sidecars: list[tuple[str, int]] = []
     backup_staging = 0
     generations: list[str] = []
     generation_staging = 0
+    pre_update_emergency_count = 0
     truncated = False
 
     for index, entry in enumerate(islice(parent.iterdir(), _RECOVERY_SCAN_LIMIT + 1)):
@@ -166,6 +180,8 @@ def _read_db_recovery(db_path: Path, root: Path, *, now: float) -> DbRecoverySta
                 generation_staging += 1
             else:
                 generations.append(entry_name)
+        elif entry_name.startswith(prefixes[3]) and entry.is_file():
+            pre_update_emergency_count += 1
 
     # The directory name embeds a UTC ``%Y%m%d-%H%M%S`` stamp, so a reverse
     # lexical sort is chronological — the same ordering upstream uses for its
@@ -185,6 +201,8 @@ def _read_db_recovery(db_path: Path, root: Path, *, now: float) -> DbRecoverySta
         newest_retired_wal=newest,
         repair_lock_file_present=repair_lock,
         auto_maintenance_lock_file_present=maintenance_lock,
+        fts_rebuild_lock_present=fts_rebuild_lock,
+        pre_update_emergency_backup_count=pre_update_emergency_count,
         scan_truncated=truncated,
     )
 

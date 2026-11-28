@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
 import sqlite3
+from itertools import islice
 from pathlib import Path, PurePath
 from typing import Any
 
 from hermesd.collect.common import (
     _coerce_int,
+    _exists_strict,
     _optional_int,
+    _path_resolves_under,
     _safe_child_path,
 )
 from hermesd.collect.redaction import _redact_secret_text, _redact_secret_url
@@ -157,6 +162,16 @@ def _read_kanban_state(
             f"SELECT {selected_run_cols} FROM task_runs ORDER BY started_at DESC, id DESC LIMIT 10",
         )
         recent_task_rows = _read_recent_enriched_tasks(conn, selected_task_cols)
+        worker_lost_count = 0
+        pr_accepted_count = 0
+        if _table_exists(conn, "task_events") and _column_exists(conn, "task_events", "event_type"):
+            event_counts = _count_by(
+                conn,
+                "SELECT event_type, COUNT(*) FROM task_events "
+                "WHERE event_type IN ('worker_lost', 'pr_acceptance') GROUP BY event_type",
+            )
+            worker_lost_count = event_counts.get("worker_lost", 0)
+            pr_accepted_count = event_counts.get("pr_acceptance", 0)
         return base_state.model_copy(
             update={
                 "db_present": True,
@@ -166,6 +181,8 @@ def _read_kanban_state(
                 "comment_count": _table_count(conn, "task_comments"),
                 "link_count": _table_count_or_zero(conn, "task_links"),
                 "attachment_count": _table_count_or_zero(conn, "task_attachments"),
+                "worker_lost_event_count": worker_lost_count,
+                "pr_accepted_event_count": pr_accepted_count,
                 "stale_claim_count": _stale_claim_count_from_tasks(
                     conn,
                     base_state.claim_ttl_seconds,
@@ -585,6 +602,37 @@ def _read_kanban_notify_fields(
         "notify_backlog_subs": backlog_subs,
         "notify_orphan_profile_count": len(orphans),
         "notify_orphan_profiles": orphans[:_NOTIFY_ORPHAN_PROFILE_LIMIT],
+    }
+
+
+def _read_kanban_dir_depth(kanban_dir: Path, root: Path) -> dict[str, Any]:
+    """Stat-only Kanban worker logs and dispatcher lock under ROOT ``kanban/``."""
+    task_log_count = 0
+    task_log_bytes = 0
+    logs_dir = kanban_dir / "logs"
+    if _safe_child_path(logs_dir, root) and logs_dir.is_dir():
+        with contextlib.suppress(OSError), os.scandir(logs_dir) as entries:
+            for entry in islice(entries, 500):
+                try:
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                        continue
+                    if not entry.name.endswith(".log"):
+                        continue
+                    task_log_count += 1
+                    task_log_bytes += entry.stat(follow_symlinks=False).st_size
+                except OSError:
+                    continue
+    lock_path = kanban_dir / ".dispatcher.lock"
+    dispatcher_lock = (
+        not lock_path.is_symlink()
+        and _path_resolves_under(lock_path, root)
+        and _exists_strict(lock_path)
+        and lock_path.is_file()
+    )
+    return {
+        "task_log_count": task_log_count,
+        "task_log_bytes": task_log_bytes,
+        "dispatcher_lock_present": dispatcher_lock,
     }
 
 

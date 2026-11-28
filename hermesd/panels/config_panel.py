@@ -60,7 +60,13 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
             lines.append(f" · corrupt {backups.corrupt_count}", style=theme.ui_error)
         if c.config_backup_groups_truncated:
             lines.append(" · truncated", style=theme.banner_dim)
-    findings = int(bool(c.stale_root_keys)) + int(bool(c.legacy_custom_provider_labels))
+    findings = (
+        int(bool(c.stale_root_keys))
+        + int(bool(c.legacy_custom_provider_labels))
+        + int(bool(c.shadowed_builtin_providers))
+        + int(bool(c.retired_session_reset_warning))
+        + int(bool(c.stale_update_installs_count))
+    )
     if findings:
         noun = "finding" if findings == 1 else "findings"
         lines.append("\n  Doctor: ", style=theme.ui_label)
@@ -83,6 +89,9 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
     sections.extend(_kv_section("Agent limits", _agent_limit_rows(c), theme))
     sections.extend(_kv_section("Integrations", _integration_rows(c), theme))
     sections.extend(_backup_section(c, theme))
+    security_rows = _security_posture_rows(c)
+    if security_rows:
+        sections.extend(_kv_section("Security & Access Posture", security_rows, theme))
     sections.extend(_kv_section("Doctor (file checks)", _doctor_rows(c), theme))
 
     if c.tool_gateway_routes:
@@ -148,6 +157,46 @@ def _settings_table(c: ConfigSummary, theme: Theme) -> Table:
     return table
 
 
+def _security_posture_rows(c: ConfigSummary) -> list[tuple[str, str]]:
+    """Security posture, IT-managed scope, webapp bind, paid MCP, and LSP status."""
+    rows: list[tuple[str, str]] = []
+    if c.managed_config_present:
+        rows.append(("Managed Scope", f"active ({c.managed_locked_key_count} locked keys)"))
+    if c.config_backend_remote:
+        rows.append(("Config Backend", "⚠ remote (local config.yaml inactive)"))
+    if c.approvals_smart_policy or c.approvals_deny_count:
+        bits = [
+            f"policy={c.approvals_smart_policy}" if c.approvals_smart_policy else "",
+            f"{c.approvals_deny_count} deny rules" if c.approvals_deny_count else "",
+        ]
+        rows.append(("Approvals Detail", " · ".join(b for b in bits if b)))
+    if c.security_acked_advisory_count or c.security_advisory_banner_seen:
+        banner = "banner seen" if c.security_advisory_banner_seen else "banner unseen"
+        rows.append(("Advisories", f"{c.security_acked_advisory_count} acked · {banner}"))
+    if c.outbound_webhook_count:
+        rows.append(
+            (
+                "Outbound Webhooks",
+                f"{c.outbound_webhook_count} configured "
+                f"({c.outbound_webhook_secret_configured_count} signed)",
+            )
+        )
+    if c.webapp_enabled or c.webapp_sign_in_registered:
+        bind = c.webapp_host or "127.0.0.1"
+        warn = " ⚠ public bind" if c.webapp_public_bind else ""
+        reg = " · sign-in registered" if c.webapp_sign_in_registered else ""
+        state = "on" if c.webapp_enabled else "off"
+        rows.append(("Webapp", f"{state} ({bind}{warn}){reg}"))
+    if c.mcp_paid_server_count or c.mcp_spend_limit_configured:
+        limit = "spend limit set" if c.mcp_spend_limit_configured else "no spend limit"
+        rows.append(("Paid MCP", f"{c.mcp_paid_server_count} server(s) · {limit}"))
+    if c.lsp_enabled or c.lsp_installed_servers:
+        status = "enabled" if c.lsp_enabled else "disabled"
+        srv = ", ".join(c.lsp_installed_servers[:8])
+        rows.append(("LSP", f"{status} ({srv})" if srv else status))
+    return rows
+
+
 def _doctor_rows(c: ConfigSummary) -> list[tuple[str, str]]:
     """The raw-file drift findings ``hermes doctor`` would report (warn-only)."""
     rows = []
@@ -156,6 +205,19 @@ def _doctor_rows(c: ConfigSummary) -> list[tuple[str, str]]:
     if c.legacy_custom_provider_labels:
         labels = ", ".join(c.legacy_custom_provider_labels)
         rows.append(("Legacy custom_providers", f"{labels} (no providers: twin)"))
+    if c.shadowed_builtin_providers:
+        rows.append(
+            (
+                "Shadowed built-ins",
+                f"{', '.join(c.shadowed_builtin_providers)} (providers.<name>.base_url overrides built-in)",
+            )
+        )
+    if c.retired_session_reset_warning:
+        rows.append(("Retired session_reset", c.retired_session_reset_warning))
+    if c.stale_update_installs_count:
+        rows.append(
+            ("Stale update.installs", f"{c.stale_update_installs_count} missing install path(s)")
+        )
     return rows
 
 
