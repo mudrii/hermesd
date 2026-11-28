@@ -219,6 +219,7 @@ _KNOWN_TABLES = frozenset(
         # hosted_room_policy_* tables beside these are deliberately absent: they
         # hold conversation transcripts, which hermesd never reads.
         "hosted_room_events",
+        "hosted_room_gateway_handoffs",
         "hosted_room_links",
         "hosted_room_peer_reservations",
         "hosted_room_remote_runs",

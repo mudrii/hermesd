@@ -540,3 +540,763 @@ def test_bdd_memory_excludes_drift_backups_tracks_char_budgets_and_migration_fai
     assert "500 / 2000" in rendered
     assert "drift backup" in rendered.lower()
     assert "disabled" in rendered.lower()
+
+
+# ---------------------------------------------------------------------------
+# Phase 0B: DRIFT-03 & DRIFT-04 — source-checks/, behind==-1, pm.receipt
+# ---------------------------------------------------------------------------
+
+
+def test_bdd_source_check_and_pm_receipt_discrimination(hermes_home: Path) -> None:
+    """Given source-checks/<id>.json with behind=-1 and a pm.receipt in latest.json,
+    When collected,
+    Then update_available is surfaced cleanly without '-1 behind', PM sync state is
+    recorded, and update receipt fields fall back to the newest update_*.json archive."""
+    from datetime import UTC, datetime
+
+    from hermesd.panels import gateway as gateway_panel
+
+    now = 1_800_000_000.0
+    iso_recent = datetime.fromtimestamp(now - 120.0, tz=UTC).isoformat()
+
+    (hermes_home / "gateway_state.json").write_text(
+        json.dumps(
+            {
+                "pid": 22222,
+                "gateway_state": "running",
+                "code_sha": "aaa111",
+                "platforms": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (hermes_home / "hermes-agent").mkdir(exist_ok=True)
+    (hermes_home / "hermes-agent" / "pyproject.toml").write_text(
+        '[project]\nname = "hermes-agent"\nversion = "0.23.4"\n', encoding="utf-8"
+    )
+
+    sc_dir = hermes_home / "source-checks"
+    sc_dir.mkdir(exist_ok=True)
+    (sc_dir / "release-runtime.json").write_text(
+        json.dumps({"ts": now, "status": {"behind": 0}}), encoding="utf-8"
+    )
+    (sc_dir / "install1234567890.json").write_text(
+        json.dumps(
+            {
+                "ts": now - 60.0,
+                "identity": {"head": "aaa111"},
+                "status": {
+                    "supported": True,
+                    "behind": -1,
+                    "updateAvailable": True,
+                    "channel": "stable",
+                    "sourceVersion": "0.23.5",
+                    "aheadOfRelease": False,
+                    "rollback": False,
+                    "held": "downgrade",
+                    "dirty": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    receipts = hermes_home / "logs" / "update_receipts"
+    receipts.mkdir(parents=True, exist_ok=True)
+    # latest.json overwritten by a pm sync receipt
+    (receipts / "latest.json").write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "kind": "sync",
+                "outcome": "ok",
+                "finished_at": iso_recent,
+                "steps": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    # New v0.23 UUID-suffixed archive filename with interrupted outcome & carried_manual_serves
+    (receipts / "update_20261128_120000_999_ab12cd34.json").write_text(
+        json.dumps(
+            {
+                "outcome": "interrupted",
+                "finished_at": iso_recent,
+                "pre_update": {"version": "0.23.4"},
+                "post_update": {"version": "0.23.5"},
+                "carried_manual_serves": [{"kind": "serve", "profile": "default", "pid": 777}],
+                "steps": [{"name": "venv_sync", "ok": False}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    c = Collector(hermes_home, clock=lambda: now, pid_exists=lambda p: p == 22222)
+    try:
+        state = c.collect()
+    finally:
+        c.close()
+
+    gw = state.gateway
+    assert gw.update_available is True
+    assert gw.updates_behind == 0
+    assert gw.update_channel == "stable"
+    assert gw.update_source_version == "0.23.5"
+    assert gw.update_held == "downgrade"
+    assert gw.update_dirty is True
+    assert gw.pm_receipt_kind == "sync"
+    assert gw.pm_receipt_outcome == "ok"
+    assert gw.pm_receipt_age_seconds is not None
+    # Fell back to archived update receipt despite pm.receipt in latest.json
+    assert gw.last_update_outcome == "interrupted"
+    assert gw.update_receipt_unfinished is True
+    assert gw.update_pending_manual_serve_count == 1
+    assert gw.update_history_scanned == 1
+    assert gw.update_history_failed == 1
+
+    compact = render_to_str(
+        gateway_panel.render_gateway(state, Theme(), detail=False), width=140, no_color=True
+    )
+    detail = render_to_str(
+        gateway_panel.render_gateway(state, Theme(), detail=True), width=140, no_color=True
+    )
+    assert "-1 behind" not in compact
+    assert "update available" in compact.lower()
+    assert "update available" in detail.lower()
+    assert "sync" in detail.lower()
+
+
+# ---------------------------------------------------------------------------
+# Phase 0B: DRIFT-06 — Hosted Rooms WA-19 dual-store & 4 new event kinds
+# ---------------------------------------------------------------------------
+
+
+def test_bdd_hosted_rooms_wa19_dual_store_and_new_event_kinds(
+    profiled_hermes_home: Path,
+) -> None:
+    """Given live WA-19 rooms in <profile>/state.db and standalone + handed-off +
+    fenced rooms in <root>/shared-state.db,
+    When collected under --profile coding,
+    Then active rooms from both stores merge cleanly without double-counting handed-off
+    or ':gateway-store' fenced rows, and the 4 new event kinds are recognized."""
+    from tests.test_collector_hosted_rooms import (
+        create_shared_state_db,
+        insert_hosted_room,
+        insert_hosted_room_event,
+    )
+
+    now = 1_800_000_000.0
+    profile_state = profiled_hermes_home / "profiles" / "coding" / "state.db"
+    conn = sqlite3.connect(str(profile_state))
+    try:
+        create_shared_state_db(conn, with_policy_tables=False)
+        insert_hosted_room(conn, "room-gw", name="Gateway Room", next_seq=5, event_bytes=512)
+        for idx, kind in enumerate(
+            ("room.context_set", "room.assignment", "room.routed", "room.continued"), start=1
+        ):
+            insert_hosted_room_event(conn, "room-gw", idx, kind, created_at=now - 60.0 + idx)
+        conn.commit()
+    finally:
+        conn.close()
+
+    shared_db = profiled_hermes_home / "shared-state.db"
+    sconn = sqlite3.connect(str(shared_db))
+    try:
+        create_shared_state_db(sconn, with_policy_tables=False)
+        sconn.execute(
+            "CREATE TABLE hosted_room_gateway_handoffs ("
+            "room_id TEXT PRIMARY KEY, handed_at REAL NOT NULL)"
+        )
+        insert_hosted_room(sconn, "room-standalone", name="Standalone Room", event_bytes=256)
+        insert_hosted_room(sconn, "room-handed", name="Already Handed", event_bytes=128)
+        sconn.execute(
+            "INSERT INTO hosted_room_gateway_handoffs (room_id, handed_at) VALUES (?, ?)",
+            ("room-handed", now - 30.0),
+        )
+        insert_hosted_room(sconn, "room-fenced", name="Fenced Room", event_bytes=64)
+        sconn.execute(
+            "UPDATE hosted_rooms SET authority_gateway_id = 'inst1:gateway-store' "
+            "WHERE room_id = 'room-fenced'"
+        )
+        sconn.commit()
+    finally:
+        sconn.close()
+
+    c = Collector(profiled_hermes_home, profile_name="coding", clock=lambda: now)
+    try:
+        state = c.collect()
+    finally:
+        c.close()
+
+    hr = state.operations.hosted_rooms
+    assert hr.db_present is True
+    assert hr.active_room_count == 2
+    assert {r.room_id for r in hr.rooms} == {"room-gw", "room-standalone"}
+    assert hr.event_count == 4
+    assert hr.unknown_event_kind_count == 0
+    for kind in ("room.context_set", "room.assignment", "room.routed", "room.continued"):
+        assert hr.event_kind_counts.get(kind) == 1
+    assert hr.accounted_event_bytes == 512 + 256
+
+
+# ---------------------------------------------------------------------------
+# Phase 0B: DRIFT-15 — response_store.db profile-scoped + idem: & closed tombstones
+# ---------------------------------------------------------------------------
+
+
+def test_bdd_response_store_profile_scoped_and_api_runs_closed_tombstones(
+    profiled_hermes_home: Path,
+) -> None:
+    """Given profile response_store.db with idem: rows and profile runs_idempotency.db
+    with fingerprint='closed' tombstones,
+    When collected under --profile coding,
+    Then profile response_store.db is read (not root), idem: rows are excluded from
+    chained response_count, and closed tombstones are excluded from api_runs."""
+    now = 1_800_000_000.0
+    coding = profiled_hermes_home / "profiles" / "coding"
+
+    # Root decoy response_store.db with 10 rows (must NOT be read under --profile coding)
+    rconn = sqlite3.connect(str(profiled_hermes_home / "response_store.db"))
+    try:
+        rconn.execute("CREATE TABLE conversations (id TEXT PRIMARY KEY)")
+        rconn.execute("CREATE TABLE responses (id TEXT PRIMARY KEY)")
+        for i in range(10):
+            rconn.execute("INSERT INTO responses (id) VALUES (?)", (f"root_{i}",))
+        rconn.commit()
+    finally:
+        rconn.close()
+
+    # Profile response_store.db with 2 real + 3 idem: rows
+    pconn = sqlite3.connect(str(coding / "response_store.db"))
+    try:
+        pconn.execute("CREATE TABLE conversations (id TEXT PRIMARY KEY)")
+        pconn.execute("CREATE TABLE responses (id TEXT PRIMARY KEY)")
+        pconn.execute("INSERT INTO conversations (id) VALUES ('conv_1')")
+        pconn.execute("INSERT INTO responses (id) VALUES ('resp_1')")
+        pconn.execute("INSERT INTO responses (id) VALUES ('resp_2')")
+        for i in range(3):
+            pconn.execute("INSERT INTO responses (id) VALUES (?)", (f"idem:k{i}",))
+        pconn.commit()
+    finally:
+        pconn.close()
+
+    # Profile runs_idempotency.db with 1 live reservation + 2 closed tombstones
+    aconn = sqlite3.connect(str(coding / "runs_idempotency.db"))
+    try:
+        aconn.execute(
+            """
+            CREATE TABLE run_idempotency (
+                scope TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                run_id TEXT NOT NULL,
+                status_json TEXT NOT NULL,
+                owner_pid INTEGER,
+                owner_started INTEGER,
+                retention_until REAL,
+                acknowledged_at REAL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (scope, idempotency_key)
+            )
+            """
+        )
+        aconn.execute(
+            "INSERT INTO run_idempotency VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "tenant-a",
+                "key-1",
+                "CANARY_SECRET_FP",
+                "run-live-1",
+                '{"status":"running"}',
+                1234,
+                100,
+                now + 3600,
+                None,
+                now - 30,
+                now - 10,
+            ),
+        )
+        for i in range(2):
+            aconn.execute(
+                "INSERT INTO run_idempotency VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "tenant-closed",
+                    f"closed-{i}",
+                    "closed",
+                    f"run-closed-{i}",
+                    '{"status":"completed"}',
+                    0,
+                    0,
+                    now + 3600,
+                    now - 20,
+                    now - 50,
+                    now - 20,
+                ),
+            )
+        aconn.commit()
+    finally:
+        aconn.close()
+
+    c = Collector(profiled_hermes_home, profile_name="coding", clock=lambda: now)
+    try:
+        state = c.collect()
+    finally:
+        c.close()
+
+    ops = state.operations
+    assert ops.response_store_present is True
+    assert ops.conversation_count == 1
+    assert ops.response_count == 2
+    assert ops.response_idem_count == 3
+    assert ops.api_runs.db_present is True
+    assert ops.api_runs.reservation_count == 1
+    assert ops.api_runs.closed_tombstone_count == 2
+    assert ops.api_runs.scope_count == 1
+    assert [r.run_id for r in ops.api_runs.reservations] == ["run-live-1"]
+    dumped = json.dumps(state.model_dump(mode="json"))
+    assert "CANARY_SECRET_FP" not in dumped
+
+
+# ---------------------------------------------------------------------------
+# Phase 0B: DRIFT-07 — Plugins 16 MiB, 24h TTL, SSH/HTTPS norm, provenance
+# ---------------------------------------------------------------------------
+
+
+def test_bdd_plugin_catalog_16mib_24h_ttl_ssh_norm_and_provenance(hermes_home: Path) -> None:
+    """Given a >24h stale catalog cache, SSH-installed plugin with authoritative
+    .install-metadata.json keyed by dir name, dual-listed plugin, disabled_by_update,
+    cron_scheduler kind, foreign harness dirs, and a >8 MiB JSON catalog,
+    When collected,
+    Then stale cache suppresses update alerts while keeping SSH->HTTPS kill-list active,
+    authoritative metadata beats sidecar, new kinds & conflicts work, and 16 MiB loads."""
+    import os
+
+    from hermesd.collect.plugins import detect_kind_from_source, normalize_repo
+    from hermesd.file_cache import LastGoodFileCache
+    from hermesd.models import PluginActivation
+
+    assert normalize_repo("git@github.com:Evil/Bad-Plugin.git") == "github.com/evil/bad-plugin"
+    assert (
+        normalize_repo("ssh://git@github.com/Evil/Bad-Plugin.git") == "github.com/evil/bad-plugin"
+    )
+    assert normalize_repo("https://www.GitHub.com/Evil/Bad-Plugin/") == "github.com/evil/bad-plugin"
+    assert detect_kind_from_source("ctx.register_cron_scheduler(x)") == "exclusive"
+    assert detect_kind_from_source("class MyCU(ComputerUseProvider): pass") == "exclusive"
+
+    # 16 MiB cap override on LastGoodFileCache (9 MiB succeeds with 16 MiB, rejected at default)
+    big_json = hermes_home / "big_catalog.json"
+    big_json.write_text('{"entries": [], "pad": "' + ("x" * (9 * 1024 * 1024)) + '"}')
+    fc = LastGoodFileCache()
+    assert fc.read_json_mapping(big_json) == {}
+    loaded = fc.read_json_mapping(big_json, max_bytes=16 * 1024 * 1024)
+    assert isinstance(loaded.get("entries"), list)
+
+    now = 1_800_000_000.0
+    old_sha = "a" * 40
+    new_sha = "b" * 40
+    (hermes_home / "config.yaml").write_text(
+        yaml.dump(
+            {
+                "plugins": {
+                    "enabled": ["cool-display-name", "dual-plug"],
+                    "disabled": ["dual-plug", "upd-disabled"],
+                    "disabled_by_update": ["upd-disabled"],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    plugins_dir = hermes_home / "plugins"
+    plugins_dir.mkdir(exist_ok=True)
+    # Foreign harness dir and __pycache__ must be skipped
+    (plugins_dir / ".claude-plugin").mkdir()
+    (plugins_dir / ".claude-plugin" / "plugin.yaml").write_text("name: foreign\n")
+    (plugins_dir / "__pycache__").mkdir()
+    (plugins_dir / "__pycache__" / "plugin.yaml").write_text("name: dunder\n")
+
+    # Authoritative .install-metadata.json keyed by directory name
+    p1 = plugins_dir / "my-cool-dir"
+    p1.mkdir()
+    (p1 / "plugin.yaml").write_text("name: cool-display-name\nversion: '1.0'\n")
+    (p1 / ".hermes-catalog.json").write_text(
+        json.dumps({"catalog_name": "spoofed", "sha": old_sha, "tier": "community"})
+    )
+
+    p2 = plugins_dir / "dual-plug"
+    p2.mkdir()
+    (p2 / "plugin.yaml").write_text("name: dual-plug\n")
+
+    p3 = plugins_dir / "upd-disabled"
+    p3.mkdir()
+    (p3 / "plugin.yaml").write_text("name: upd-disabled\n")
+
+    p4 = plugins_dir / "cron-prov"
+    p4.mkdir()
+    (p4 / "plugin.yaml").write_text("name: cron-prov\n")
+    (p4 / "__init__.py").write_text("def register(ctx): ctx.register_cron_scheduler(None)\n")
+
+    (plugins_dir / ".install-metadata.json").write_text(
+        json.dumps(
+            {
+                "my-cool-dir": {
+                    "pinned": True,
+                    "revision": old_sha,
+                    "source": "git@github.com:Evil/Bad-Plugin.git",
+                    "catalog": {
+                        "name": "cool-plugin",
+                        "repo": "git@github.com:Evil/Bad-Plugin.git",
+                        "sha": old_sha,
+                        "tier": "verified",
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Stale (>24h) plugin catalog cache
+    cache_dir = hermes_home / "cache"
+    cache_dir.mkdir(exist_ok=True)
+    cat_path = cache_dir / "plugin-catalog.json"
+    cat_path.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {"name": "cool-plugin", "sha": new_sha, "repo": "https://github.com/x/y"}
+                ],
+                "removed": [
+                    {
+                        "name": "evil-entry",
+                        "repo": "https://github.com/evil/bad-plugin",
+                        "reason": "compromised",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    stale_mtime = now - 90_000.0
+    os.utime(cat_path, (stale_mtime, stale_mtime))
+
+    c = Collector(hermes_home, clock=lambda: now)
+    try:
+        state = c.collect()
+    finally:
+        c.close()
+
+    sm = state.skills_memory
+    by_name = {p.name: p for p in sm.plugins}
+    assert "foreign" not in by_name
+    assert "dunder" not in by_name
+    assert sm.plugin_catalog_cache_stale is True
+    assert sm.plugin_catalog_update_count == 0
+    assert sm.plugin_catalog_removed_count == 1
+
+    cool = by_name["cool-display-name"]
+    assert cool.catalog_name == "cool-plugin"
+    assert cool.catalog_tier == "verified"
+    assert cool.catalog_update_available is False
+    assert cool.catalog_removed is True
+    assert cool.catalog_removed_reason == "compromised"
+
+    dual = by_name["dual-plug"]
+    assert dual.activation is PluginActivation.DISABLED
+    assert dual.in_both_lists is True
+
+    upd = by_name["upd-disabled"]
+    assert upd.disabled_by_update is True
+
+    cron_p = by_name["cron-prov"]
+    assert cron_p.kind == "exclusive"
+    assert cron_p.activation is PluginActivation.CATEGORY_OWNED
+
+
+# ---------------------------------------------------------------------------
+# Phase 0B: DRIFT-18 — Expanded bundled-platform credential env keys
+# ---------------------------------------------------------------------------
+
+
+def test_bdd_bundled_platform_credential_keys_duplicate_detection(
+    profiled_hermes_home: Path,
+) -> None:
+    """Given root and coding profile .env files sharing v0.23 bundled-platform credentials,
+    When collected,
+    Then duplicate platform credential warnings cover all new platforms without leaking values."""
+    env_body = "\n".join(
+        [
+            "TEAMS_CLIENT_ID=secret_teams_id",
+            "PHOTON_PROJECT_ID=secret_photon_proj",
+            "BUZZ_PRIVATE_KEY=secret_buzz_key",
+            "LINE_CHANNEL_ACCESS_TOKEN=secret_line_tok",
+            "GOOGLE_CHAT_SERVICE_ACCOUNT_JSON=secret_gchat_json",
+            "SLACK_APP_TOKEN=secret_slack_app",
+            "TWILIO_AUTH_TOKEN=secret_twilio_auth",
+        ]
+    )
+    (profiled_hermes_home / ".env").write_text(env_body + "\n", encoding="utf-8")
+    (profiled_hermes_home / "profiles" / "coding" / ".env").write_text(
+        env_body + "\n", encoding="utf-8"
+    )
+
+    c = Collector(profiled_hermes_home)
+    try:
+        state = c.collect()
+    finally:
+        c.close()
+
+    dup_keys = {d.key: d.platform for d in state.profiles.duplicate_platform_credentials}
+    assert dup_keys["TEAMS_CLIENT_ID"] == "teams"
+    assert dup_keys["PHOTON_PROJECT_ID"] == "photon"
+    assert dup_keys["BUZZ_PRIVATE_KEY"] == "buzz"
+    assert dup_keys["LINE_CHANNEL_ACCESS_TOKEN"] == "line"
+    assert dup_keys["GOOGLE_CHAT_SERVICE_ACCOUNT_JSON"] == "google_chat"
+    assert dup_keys["SLACK_APP_TOKEN"] == "slack"
+    assert dup_keys["TWILIO_AUTH_TOKEN"] == "sms"
+    dumped = json.dumps(state.model_dump(mode="json"))
+    assert "secret_teams_id" not in dumped
+    assert "secret_buzz_key" not in dumped
+
+
+# ---------------------------------------------------------------------------
+# Phase 0B: DRIFT-09, DRIFT-10, DRIFT-14 — Gateway liveness, drain TTL,
+# relay mirror, OOM/watchdog, unit serve restart, host-gateway.json rendezvous
+# ---------------------------------------------------------------------------
+
+
+def test_bdd_gateway_draining_stale_drain_relay_oom_unit_serve_and_rendezvous(
+    profiled_hermes_home: Path, tmp_path: Path
+) -> None:
+    """Given a v0.23 gateway launched from a non-default profile via host-gateway.json
+    in draining state with an expired drain marker, relay mirror, OOM/watchdog lifecycle,
+    and a systemd unit serve restart obligation,
+    When collected,
+    Then liveness, stale drain expiry, relay mirroring, OOM evidence, unit restart flag,
+    and rendezvous home resolution all behave per v0.23 semantics."""
+    from datetime import UTC, datetime
+
+    from hermesd.collect.config import _platform_is_relay_only
+    from hermesd.panels import gateway as gateway_panel
+
+    assert _platform_is_relay_only("relay") is True
+
+    now = 1_800_000_000.0
+    coding = profiled_hermes_home / "profiles" / "coding"
+    (coding / "state").mkdir(parents=True, exist_ok=True)
+    (coding / "gateway_state.json").write_text(
+        json.dumps(
+            {
+                "pid": 54321,
+                "start_time": 98765,
+                "gateway_state": "draining",
+                "served_profiles": ["default", "coding"],
+                "platforms": {
+                    "relay": {
+                        "state": "disconnected",
+                        "listener_base": "https://relay.example.com",
+                        "updated_at": datetime.fromtimestamp(now - 5, tz=UTC).isoformat(),
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (coding / "state" / "gateway.heartbeat").write_text(
+        json.dumps(
+            {
+                "pid": 54321,
+                "updated_at": datetime.fromtimestamp(now - 5, tz=UTC).isoformat(),
+                "oom": {"host_oom_kills": 3, "cgroup_oom_kills": 1},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (coding / "state" / "gateway.lifecycle.json").write_text(
+        json.dumps(
+            {
+                "phase": "running",
+                "pid": 54321,
+                "prior_unclean_exit": True,
+                "prior_oom_kill_seen": True,
+                "prior_oom_kill_scope": "cgroup",
+                "prior_exit_reason": "loop_liveness_watchdog",
+                "prior_host_memory_pressure": "critical",
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Expired drain marker (> 1h old)
+    (profiled_hermes_home / ".drain_request.json").write_text(
+        json.dumps(
+            {
+                "action": "drain",
+                "requested_at": datetime.fromtimestamp(now - 4000.0, tz=UTC).isoformat(),
+                "principal": "stale-op",
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Forensic companion & exit-diag with watchdog exit
+    logs_dir = profiled_hermes_home / "logs"
+    logs_dir.mkdir(exist_ok=True)
+    (logs_dir / "gateway-shutdown-watchdog.log").write_text("watchdog dump\n", encoding="utf-8")
+    (logs_dir / "gateway-exit-diag.log").write_text(
+        json.dumps(
+            {
+                "ts": datetime.fromtimestamp(now - 60.0, tz=UTC).isoformat(),
+                "tag": "gateway.previous_watchdog_exit",
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "ts": datetime.fromtimestamp(now - 30.0, tz=UTC).isoformat(),
+                "tag": "gateway.state_db_integrity",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # Unit-owned serve restart pending
+    srp = profiled_hermes_home / "serve_restart_pending"
+    srp.mkdir(exist_ok=True)
+    (srp / "55555-1.json").write_text(
+        json.dumps(
+            {
+                "kind": "serve",
+                "profile": "default",
+                "pid": 55555,
+                "create_time": now - 100.0,
+                "restart": ["systemctl", "--user", "restart", "hermes-serve.service"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Host rendezvous record pointing at coding profile
+    rendezvous = tmp_path / "host-gateway.json"
+    rendezvous.write_text(
+        json.dumps(
+            {
+                "role": "gateway",
+                "pid": 54321,
+                "home": str(coding),
+                "profiles": ["default", "coding"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    c = Collector(
+        profiled_hermes_home,
+        clock=lambda: now,
+        pid_exists=lambda p: p in (54321, 55555),
+        process_start_times=lambda pids: {55555: now - 100.0},
+        host_rendezvous_path=rendezvous,
+    )
+    try:
+        state = c.collect()
+    finally:
+        c.close()
+
+    gw = state.gateway
+    assert gw.running is True
+    assert gw.state == "draining"
+    assert gw.pid == 54321
+    assert gw.gateway_launch_profile == "coding"
+    assert gw.drain_active is False
+    assert gw.drain_stale is True
+    assert gw.prior_oom_kill_seen is True
+    assert gw.prior_oom_kill_scope == "cgroup"
+    assert gw.prior_exit_reason == "loop_liveness_watchdog"
+    assert gw.prior_host_memory_pressure == "critical"
+    assert gw.heartbeat_host_oom_kills == 3
+    assert gw.heartbeat_cgroup_oom_kills == 1
+    assert gw.exit_diag_unclean_24h == 1
+    assert any(f.name == "gateway-shutdown-watchdog.log" for f in gw.forensic_files)
+    relay = next(p for p in gw.platforms if p.name == "relay")
+    assert "coding" in relay.mirror_urls
+    assert len(gw.serve_restart_pending) == 1
+    assert gw.serve_restart_pending[0].managed_restart is True
+
+    rendered = render_to_str(
+        gateway_panel.render_gateway(state, Theme(), detail=True), width=140, no_color=True
+    )
+    assert "cgroup" in rendered.lower()
+    assert "unit" in rendered.lower()
+
+
+# ---------------------------------------------------------------------------
+# Phase 0B: DRIFT-19 & DRIFT-20 — Migration shims, s6/windows, serve/logs
+# ---------------------------------------------------------------------------
+
+
+def test_bdd_migration_standalone_s6_windows_and_log_supervisor_rotation(
+    hermes_home: Path,
+) -> None:
+    """Given gateway.standalone/auto_multiplex_migration config and s6/windows service
+    records, plus hermes serve command, rotated log list, and new MCP supervisor errors,
+    When evaluated,
+    Then all v0.23 migration shims, service labels, dashboard process match, rotated logs,
+    and supervisor error patterns are handled."""
+    from hermesd.collect.logs import LOG_HEALTH_SPECS, IncrementalLogScanner
+    from hermesd.collect.operations import _UPSTREAM_ROTATED_LOGS, _is_dashboard_process
+    from hermesd.models import MigrationProfileRecord
+
+    assert MigrationProfileRecord(profile="a", service_kind="s6").service_label == "s6"
+    assert MigrationProfileRecord(profile="b", service_kind="windows").service_label == "windows"
+    assert _is_dashboard_process("hermes serve --port 8080") is True
+    for name in (
+        "dashboard-auth.log",
+        "tool_calls.log",
+        "gateway.stdout.log",
+        "gateway.error.log",
+        "desktop.log",
+        "container-boot.log",
+        "managed-worker.log",
+    ):
+        assert name in _UPSTREAM_ROTATED_LOGS
+
+    mcp_spec = dict(LOG_HEALTH_SPECS)["mcp-stderr.log"]
+    scanner = IncrementalLogScanner(mcp_spec)
+    log_path = hermes_home / "logs" / "mcp-stderr.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(
+        "process_identity.py: error: unrecognized arguments: --foo\n"
+        "process_supervisor.sh: error: invalid pid\n",
+        encoding="utf-8",
+    )
+    health = scanner.scan(log_path, hermes_home, now=1_800_000_000.0)
+    assert health is not None
+    sup_counter = next(c for c in health.counters if c.key == "mcp_supervisor_arg_errors")
+    assert sup_counter.undated == 2
+
+    (hermes_home / "config.yaml").write_text(
+        yaml.dump({"gateway": {"standalone": True, "auto_multiplex_migration": False}}),
+        encoding="utf-8",
+    )
+    (hermes_home / "gateway_migration.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "migrated_at": "2026-11-28T10:00:00+0000",
+                "flag_was": False,
+                "default": {"profile": "default", "service": {"kind": "s6", "system": False}},
+                "secondaries": [
+                    {"profile": "coding", "service": {"kind": "windows", "system": False}}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    c = Collector(hermes_home)
+    try:
+        state = c.collect()
+    finally:
+        c.close()
+
+    assert state.migration.standalone_shim is True
+    assert state.migration.auto_multiplex_migration_disabled is True
+    assert state.migration.default_profile.service_label == "s6"
+    assert state.migration.secondaries[0].service_label == "windows"

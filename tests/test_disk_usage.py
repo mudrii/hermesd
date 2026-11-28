@@ -48,20 +48,24 @@ def _sqlite_header(mode_byte: int) -> bytes:
 
 
 def test_unrotated_log_over_10mb_is_flagged(hermes_home: Path):
-    """Upstream rotates only agent/errors/gateway/gui.log (hermes_logging.py:241-244)."""
+    """Unrotated logs > 10 MB are flagged while upstream-rotated logs (including v0.23
+    RollingTextLog ``gateway.error.log``) are not."""
     logs = hermes_home / "logs"
+    _sparse(logs / "workspace.log", 11 * _MIB)
     _sparse(logs / "gateway.error.log", 11 * _MIB)
     _sparse(logs / "agent.log", 11 * _MIB)
     _sparse(logs / "mcp-stderr.log", 2 * _MIB)
     disk = _collect(hermes_home).disk
     by_name = {entry.name: entry for entry in disk.log_files}
-    assert by_name["gateway.error.log"].unrotated_oversize is True
-    assert by_name["gateway.error.log"].rotated_upstream is False
+    assert by_name["workspace.log"].unrotated_oversize is True
+    assert by_name["workspace.log"].rotated_upstream is False
+    assert by_name["gateway.error.log"].unrotated_oversize is False
+    assert by_name["gateway.error.log"].rotated_upstream is True
     assert by_name["agent.log"].unrotated_oversize is False
     assert by_name["agent.log"].rotated_upstream is True
     assert by_name["mcp-stderr.log"].unrotated_oversize is False
     assert disk.unrotated_oversize_count == 1
-    assert disk.logs_dir_bytes >= 24 * _MIB
+    assert disk.logs_dir_bytes >= 35 * _MIB
     # Largest first.
     assert disk.log_files[0].size_bytes >= disk.log_files[-1].size_bytes
 
@@ -228,7 +232,7 @@ def test_walk_budget_defers_extra_directories(hermes_home: Path, monkeypatch: py
 
 
 def test_disk_scan_failure_keeps_last_good(hermes_home: Path, monkeypatch: pytest.MonkeyPatch):
-    _sparse(hermes_home / "logs" / "gateway.error.log", 11 * _MIB)
+    _sparse(hermes_home / "logs" / "workspace.log", 11 * _MIB)
     collector = Collector(hermes_home, clock=_Clock())
     try:
         before = collector.collect()
@@ -257,7 +261,7 @@ def test_symlinked_store_dirs_are_not_walked(hermes_home: Path, tmp_path: Path):
 
 
 def test_disk_section_renders_in_operations_panel(hermes_home: Path, sample_db: Path):
-    _sparse(hermes_home / "logs" / "gateway.error.log", 39 * _MIB)
+    _sparse(hermes_home / "logs" / "workspace.log", 39 * _MIB)
     _sparse(hermes_home / "state.db-wal", 51 * _MIB)
     state = _collect(hermes_home)
     compact = render_to_str(render_panel(12, state, Theme()), width=100, no_color=True)
@@ -265,7 +269,7 @@ def test_disk_section_renders_in_operations_panel(hermes_home: Path, sample_db: 
     assert "1 unrotated log > 10 MB" in compact
     assert "WAL 51.0 MB (> 50 MB)" in compact
     assert "Disk & Retention" in detail
-    assert "gateway.error.log" in detail
+    assert "workspace.log" in detail
     assert "unrotated" in detail
     assert "state.db: rollback" in detail
 

@@ -44,6 +44,7 @@ from hermesd.collect.common import (
     _file_signature,
     _file_size,
     _int_mapping,
+    _iso_to_epoch,
     _len_if_sized,
     _local_date,
     _mtime,
@@ -138,16 +139,19 @@ from hermesd.collect.gateway import (
     _dead_target_fields,
     _dead_target_rows,
     _default_loop_tick_probe,
+    _drain_request_status,
     _gateway_ledger_fields,
     _gateway_start_epoch,
     _GatewayLedgerRows,
     _heartbeat_liveness,
     _heartbeat_memory,
+    _is_pm_receipt,
     _lifecycle_status,
     _loop_tick_probe_plan,
     _loop_tick_verdict,
     _multiplex_standalone_reason,
     _platform_status,
+    _pm_receipt_fields,
     _read_exit_diag,
     _read_forensic_companions,
     _read_gateway_ledger_rows,
@@ -166,7 +170,13 @@ from hermesd.collect.gateway import (
     _update_receipt_status,
     _watchdog_exit_reason,
 )
-from hermesd.collect.hosted_rooms import _read_hosted_rooms
+from hermesd.collect.hosted_rooms import (
+    _hosted_rooms_from_raw,
+    _HostedRoomsRaw,
+    _merge_hosted_rooms,
+    _read_hosted_rooms,
+    _read_hosted_rooms_raw,
+)
 from hermesd.collect.integrations import (
     PAIRING_SUFFIXES,
     RATE_LIMIT_NAMES,
@@ -229,15 +239,19 @@ from hermesd.collect.operations import (
 )
 from hermesd.collect.plugins import (
     CATALOG_SIDECAR_NAME,
+    FOREIGN_HARNESS_DIRS,
     INSTALL_METADATA_NAME,
+    LIVE_CATALOG_MAX_STALE_SECONDS,
     MANIFEST_NAMES,
     MAX_PLUGIN_SCAN_DEPTH,
+    PLUGIN_CATALOG_MAX_BYTES,
     PLUGIN_KIND_STANDALONE,
     CatalogCacheEntry,
     CatalogProvenance,
     ManifestChoice,
     RemovedCatalogIndex,
     catalog_provenance,
+    catalog_provenance_from_install,
     catalog_update_available,
     category_prefix,
     choose_manifest,
@@ -296,9 +310,12 @@ from hermesd.collect.skills import (
     _word_count,
 )
 from hermesd.collect.sqlite_util import (
+    _column_exists,
     _connect_readonly_sqlite,
+    _count_rows,
     _snapshot_wal_if_present,
     _table_count_or_zero,
+    _table_exists,
     clear_snapshot_cache,
 )
 from hermesd.collect.system import (
@@ -382,7 +399,7 @@ from hermesd.models import (
     UsageAnalytics,
     WorkerIdentity,
 )
-from hermesd.paths import HermesPaths
+from hermesd.paths import HermesPaths, default_hermes_home
 from hermesd.theme import normalize_skin_name
 
 T = TypeVar("T")
@@ -395,12 +412,13 @@ def _closing_source() -> Never:
 
 @dataclass(frozen=True, slots=True)
 class _StateDbReadout:
-    """One state.db pass: operations tables, gateway ledgers and the
-    session-side coordination rows."""
+    """One state.db pass: operations tables, gateway ledgers, session-side
+    coordination rows, and WA-19 gateway hosted rooms."""
 
     state: StateDbRead
     ledgers: _GatewayLedgerRows
     coordination: _SessionCoordinationRows
+    hosted_rooms: _HostedRoomsRaw | None = None
     # sqlite errors keyed by the source that owns the failed table group: each
     # source re-raises only its own, so one broken table cannot fail the others.
     errors: Mapping[str, sqlite3.Error] = field(default_factory=dict)
@@ -436,6 +454,7 @@ def _state_db_readout(conn: sqlite3.Connection) -> _StateDbReadout:
     errors: dict[str, sqlite3.Error] = {}
     state = _EMPTY_STATE_DB_READ
     ledgers = _GatewayLedgerRows()
+    hosted_rooms: _HostedRoomsRaw | None = None
     try:
         state = _read_state_db_tables(conn)
     except sqlite3.Error as exc:
@@ -445,11 +464,21 @@ def _state_db_readout(conn: sqlite3.Connection) -> _StateDbReadout:
     except sqlite3.Error as exc:
         errors["gateway_ledgers"] = exc
     coordination = _read_session_coordination_rows(conn, errors)
+    try:
+        hosted_rooms = _read_hosted_rooms_raw(conn)
+    except sqlite3.Error as exc:
+        errors["hosted_rooms_state_db"] = exc
     if errors.keys() >= _STATE_DB_SOURCES:
         # Nothing readable at all is a connection-level failure: raise it so
         # HermesDB counts it toward its reconnect threshold.
         raise next(iter(errors.values()))
-    return _StateDbReadout(state=state, ledgers=ledgers, coordination=coordination, errors=errors)
+    return _StateDbReadout(
+        state=state,
+        ledgers=ledgers,
+        coordination=coordination,
+        hosted_rooms=hosted_rooms,
+        errors=errors,
+    )
 
 
 # Fields each gateway sub-source owns, used to restore just that source's
@@ -462,6 +491,8 @@ _HEARTBEAT_FIELDS = (
     "memory_available_kib",
     "memory_swap_used_kib",
     "memory_pressure",
+    "heartbeat_host_oom_kills",
+    "heartbeat_cgroup_oom_kills",
 )
 # The probe refines the same verdict the heartbeat ages into, plus the armed stamp.
 _LOOP_TICK_FIELDS = ("loop_health", "loop_tick_armed")
@@ -529,6 +560,7 @@ _CONFIG_BACKUP_FIELDS = (
 _PLUGIN_CATALOG_FIELDS = (
     "plugin_catalog_cache_present",
     "plugin_catalog_cache_usable",
+    "plugin_catalog_cache_stale",
     "plugin_catalog_cache_age_seconds",
     "plugin_catalog_update_count",
     "plugin_catalog_removed_count",
@@ -585,6 +617,10 @@ _LIFECYCLE_FIELDS = (
     "unclean_previous_exit",
     "prior_unclean_exit",
     "prior_suspected_oom",
+    "prior_oom_kill_seen",
+    "prior_oom_kill_scope",
+    "prior_exit_reason",
+    "prior_host_memory_pressure",
 )
 # gateway-starts.log: the respawn-storm ledger's fields.
 _RESTART_STORM_FIELDS = (
@@ -630,6 +666,9 @@ _UPDATE_RECEIPT_FIELDS = (
     "update_runtime_outcomes",
     "update_skip_count",
     "update_skip_names",
+    "pm_receipt_kind",
+    "pm_receipt_outcome",
+    "pm_receipt_age_seconds",
 )
 _RESTART_NOTICE_FIELDS = (
     "restart_notice_pending",
@@ -947,8 +986,11 @@ class Collector:
         hostname: str | None = None,
         text_reader: Callable[[Path, Path | None], str] | None = None,
         live_log_tail: Callable[[Path, Path], list[str]] | None = None,
+        host_rendezvous_path: Path | None = None,
     ):
         self._root_home = hermes_home
+        self._host_rendezvous_path = host_rendezvous_path
+        self._hosted_rooms_saw_shared = False
         self._file_cache = file_cache if file_cache is not None else LastGoodFileCache()
         self._log_cache: dict[str, list[LogLine]] = {}
         self._pid_exists = pid_exists or _pid_exists
@@ -1990,18 +2032,22 @@ class Collector:
     def _cached_frontmatter(self, path: Path, root: Path | None = None) -> dict[str, Any]:
         return self._signature_cached("frontmatter", path, lambda: _skill_frontmatter(path, root))
 
-    def _read_json_cached(self, path: Path) -> JsonMapping:
-        return self._file_cache.read_json_mapping(path)
+    def _read_json_cached(self, path: Path, *, max_bytes: int | None = None) -> JsonMapping:
+        if max_bytes is None:
+            return self._file_cache.read_json_mapping(path)
+        return self._file_cache.read_json_mapping(path, max_bytes=max_bytes)
 
-    def _read_json_confined(self, path: Path, *, root: Path | None = None) -> JsonMapping:
+    def _read_json_confined(
+        self, path: Path, *, root: Path | None = None, max_bytes: int | None = None
+    ) -> JsonMapping:
         """Read a JSON mapping under ``root`` (default ~/.hermes); escapes read as absent."""
         confinement = root if root is not None else self._paths.root_home
         if not _safe_child_path(path, confinement):
             return {}
-        return self._read_json_cached(path)
+        return self._read_json_cached(path, max_bytes=max_bytes)
 
     def _read_json_reporting_stale(
-        self, path: Path, *, allow_unparsed: bool = False
+        self, path: Path, *, allow_unparsed: bool = False, max_bytes: int | None = None
     ) -> JsonMapping:
         """Read a JSON mapping, distinguishing a failed read from a missing file.
 
@@ -2009,7 +2055,7 @@ class Collector:
         in ``health.failed_sources``; raising names the source while the caller's
         fallback still preserves the cached data.
         """
-        data = self._read_json_cached(path)
+        data = self._read_json_cached(path, max_bytes=max_bytes)
         failed = (
             self._file_cache.last_read_was_stale(path)
             if allow_unparsed
@@ -2054,8 +2100,67 @@ class Collector:
     def _session_rows_or_read(self, rows: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
         return rows if rows is not None else self._db.read_sessions()
 
+    def _host_rendezvous_file(self) -> Path | None:
+        """Path to ``host-gateway.json``, gated to default home unless injected.
+
+        A custom ``--hermes-home /tmp/...`` must never leak host-global state
+        from the machine's ``$XDG_STATE_HOME``.
+        """
+        if self._host_rendezvous_path is not None:
+            return self._host_rendezvous_path
+        try:
+            if self._paths.root_home.resolve() != default_hermes_home().resolve():
+                return None
+        except OSError:
+            return None
+        override = (self._env.get("HERMES_GATEWAY_LOCK_DIR") or "").strip()
+        if override:
+            return Path(override) / "host-gateway.json"
+        state_home = (self._env.get("XDG_STATE_HOME") or "").strip()
+        if state_home and Path(state_home).is_absolute():
+            base = Path(state_home)
+        else:
+            base = Path.home() / ".local" / "state"
+        return base / "hermes" / "gateway-locks" / "host-gateway.json"
+
+    def _gateway_launch_home(self) -> tuple[Path, str]:
+        """``(launch_home, launch_profile)`` for the active host gateway.
+
+        Always resolves through ``self._paths.shared_path()`` by default; when
+        ``host-gateway.json`` names a live gateway launched from a profile
+        directory strictly inside ``root_home``, returns that profile home and
+        its profile name.
+        """
+        default_root = self._paths.shared_path()
+        rendezvous = self._host_rendezvous_file()
+        if rendezvous is None or rendezvous.is_symlink() or not _exists_strict(rendezvous):
+            return default_root, ""
+        data = self._read_json_cached(rendezvous)
+        if not data or data.get("role") != "gateway":
+            return default_root, ""
+        pid = _coerce_pid(data.get("pid"))
+        if pid <= 0 or not self._pid_exists(pid):
+            return default_root, ""
+        raw_home = data.get("home")
+        if not isinstance(raw_home, str) or not raw_home.strip():
+            return default_root, ""
+        candidate = Path(raw_home.strip())
+        if not candidate.is_dir() or not _path_resolves_under(candidate, self._paths.root_home):
+            return default_root, ""
+        try:
+            resolved_cand = candidate.resolve()
+            resolved_root = self._paths.root_home.resolve()
+        except OSError:
+            return default_root, ""
+        if resolved_cand == resolved_root:
+            return default_root, ""
+        if resolved_cand.parent == resolved_root / "profiles":
+            return resolved_cand, resolved_cand.name
+        return resolved_cand, ""
+
     def _collect_gateway(self) -> GatewayState:
-        path = self._paths.shared_path("gateway_state.json")
+        launch_home, launch_profile = self._gateway_launch_home()
+        path = launch_home / "gateway_state.json"
         last_gw = self._last_good_by_source.get("gateway")
         had_gw = bool(last_gw is not None and (last_gw.state or last_gw.pid or last_gw.platforms))
         if not self._present_or_confirmed_absent(
@@ -2134,12 +2239,19 @@ class Collector:
             for name, raw_info in _as_dict(data.get("platforms")).items()
             if (info := _as_dict(raw_info))
         ]
-        version, behind = self._collect_hermes_version()
+        version, source_check = self._collect_hermes_version_and_source_check()
         cfg = self._read_yaml_reporting_stale()
         gateway_cfg = _as_dict(cfg.get("gateway"))
         scale_cfg = _as_dict(cfg.get("scale_to_zero")) or _as_dict(gateway_cfg.get("scale_to_zero"))
         active_agents = _coerce_int(data.get("active_agents"))
-        drain_request = self._read_json_confined(self._paths.shared_path(".drain_request.json"))
+        drain_path = self._paths.shared_path(".drain_request.json")
+        drain_present = _safe_child_path(drain_path, self._paths.root_home) and _exists_strict(
+            drain_path
+        )
+        drain_request = self._read_json_confined(drain_path) if drain_present else {}
+        drain_active, drain_stale = _drain_request_status(
+            drain_request, present=drain_present, now=now
+        )
         config_generation = _config_generation(data)
         return GatewayState(
             code_sha=str(data.get("code_sha") or ""),
@@ -2147,7 +2259,7 @@ class Collector:
             config_fingerprint=config_generation.fingerprint,
             config_generation_short=config_generation.short,
             config_sources=config_generation.sources,
-            config_stale=self._config_stale(data, now),
+            config_stale=self._config_stale(data, now, launch_home=launch_home),
             session_store_status=str(_as_dict(data.get("session_store")).get("status") or ""),
             exit_reason=_excerpt(data.get("exit_reason") or "", 200),
             pid=pid,
@@ -2156,17 +2268,30 @@ class Collector:
             watchdog_exit_reason=_watchdog_exit_reason(data, running=running),
             platforms=platforms,
             hermes_version=version,
-            updates_behind=behind,
+            updates_behind=source_check["updates_behind"],
+            update_available=source_check["update_available"],
+            update_channel=source_check["update_channel"],
+            update_source_version=source_check["update_source_version"],
+            update_ahead_of_release=source_check["update_ahead_of_release"],
+            update_rollback=source_check["update_rollback"],
+            update_held=source_check["update_held"],
+            update_dirty=source_check["update_dirty"],
             active_agents=active_agents,
             restart_requested=_coerce_bool(data.get("restart_requested")),
             busy=running and active_agents > 0,
             drainable=running and active_agents == 0,
-            drain_active=bool(drain_request),
-            drain_requested_at=str(drain_request.get("requested_at") or ""),
-            drain_principal=str(
-                drain_request.get("principal") or drain_request.get("requested_by") or ""
+            drain_active=drain_active,
+            drain_stale=drain_stale,
+            drain_requested_at=str(drain_request.get("requested_at") or "") if drain_active else "",
+            drain_principal=(
+                str(drain_request.get("principal") or drain_request.get("requested_by") or "")
+                if drain_active
+                else ""
             ),
-            drain_suppress_notification=_coerce_bool(drain_request.get("suppress_notification")),
+            drain_suppress_notification=(
+                _coerce_bool(drain_request.get("suppress_notification")) if drain_active else False
+            ),
+            gateway_launch_profile=launch_profile,
             served_profiles=served_names,
             served_profiles_recorded=served_recorded,
             multiplex_standalone_reason=_multiplex_standalone_reason(
@@ -2176,16 +2301,19 @@ class Collector:
             scale_to_zero_relay_only=_scale_to_zero_relay_only(scale_cfg, platforms),
         )
 
-    def _config_stale(self, gateway_state: JsonMapping, now: float) -> bool:
+    def _config_stale(
+        self, gateway_state: JsonMapping, now: float, *, launch_home: Path | None = None
+    ) -> bool:
         """Whether config.yaml changed since the running gateway started.
 
         The recorded ``config_generation`` mtimes are not used: no current
         hermes-agent writes them, so the stamps left in gateway_state.json are
         months old and would report stale forever.
         """
+        home = launch_home if launch_home is not None else self._paths.shared_path()
         start_epoch = _gateway_start_epoch(
-            self._read_json_confined(self._paths.shared_path("state", "gateway.heartbeat")),
-            self._read_json_confined(self._paths.shared_path("state", "gateway.lifecycle.json")),
+            self._read_json_confined(home / "state" / "gateway.heartbeat"),
+            self._read_json_confined(home / "state" / "gateway.lifecycle.json"),
             gateway_state,
             now,
         )
@@ -2208,7 +2336,8 @@ class Collector:
         return data
 
     def _with_heartbeat(self, gateway: GatewayState) -> GatewayState:
-        path = self._paths.shared_path("state", "gateway.heartbeat")
+        launch_home, _ = self._gateway_launch_home()
+        path = launch_home / "state" / "gateway.heartbeat"
         last = self._last_good_by_source.get("gateway_heartbeat")
         had_last_good = last is not None and last.loop_health is not GatewayLoopHealth.UNKNOWN
         data = self._read_liveness_json(path, had_last_good)
@@ -2348,7 +2477,8 @@ class Collector:
         )
 
     def _with_lifecycle(self, gateway: GatewayState) -> GatewayState:
-        path = self._paths.shared_path("state", "gateway.lifecycle.json")
+        launch_home, _ = self._gateway_launch_home()
+        path = launch_home / "state" / "gateway.lifecycle.json"
         last = self._last_good_by_source.get("gateway_lifecycle")
         data = self._read_liveness_json(path, bool(last is not None and last.lifecycle_phase))
         status = _lifecycle_status(data, self._pid_exists)
@@ -2360,18 +2490,37 @@ class Collector:
                 "unclean_previous_exit": status.unclean_previous_exit,
                 "prior_unclean_exit": status.prior_unclean_exit,
                 "prior_suspected_oom": status.prior_suspected_oom,
+                "prior_oom_kill_seen": status.prior_oom_kill_seen,
+                "prior_oom_kill_scope": status.prior_oom_kill_scope,
+                "prior_exit_reason": status.prior_exit_reason,
+                "prior_host_memory_pressure": status.prior_host_memory_pressure,
             }
         )
 
     def _with_update_receipt(self, gateway: GatewayState) -> GatewayState:
-        path = self._paths.shared_path("logs", "update_receipts", "latest.json")
+        receipts_dir = self._paths.shared_path("logs", "update_receipts")
+        path = receipts_dir / "latest.json"
         last = self._last_good_by_source.get("update_receipt")
         data = self._read_liveness_json(
             path,
             bool(last is not None and (last.last_update_outcome or last.update_receipt_unfinished)),
         )
-        receipt = _update_receipt_status(data, self._clock(), gateway.code_sha)
-        return gateway.model_copy(update=receipt.as_update())
+        now = self._clock()
+        pm_fields = _pm_receipt_fields(data, now)
+        update_data = data
+        if _is_pm_receipt(data):
+            # pm sync overwrote latest.json: fall back to the newest archived
+            # update_*.json receipt so update skew/version telemetry is preserved.
+            update_data = {}
+            for archived in _update_history_paths(receipts_dir, self._paths.root_home):
+                if not _safe_child_path(archived, self._paths.root_home):
+                    continue
+                candidate = self._read_json_cached(archived)
+                if candidate and not _is_pm_receipt(candidate):
+                    update_data = candidate
+                    break
+        receipt = _update_receipt_status(update_data, now, gateway.code_sha)
+        return gateway.model_copy(update={**receipt.as_update(), **pm_fields})
 
     def _with_gateway_ledgers(self, gateway: GatewayState) -> GatewayState:
         last = self._last_good_by_source.get("gateway_ledgers")
@@ -2506,7 +2655,7 @@ class Collector:
                     not data and _exists_strict(path)
                 ):
                     all_readable = False
-                elif data:
+                elif data and not _is_pm_receipt(data):
                     rows.append(_receipt_history_row(data))
             if all_readable:
                 self._update_history_cache = (file_sigs, rows)
@@ -2549,7 +2698,8 @@ class Collector:
 
     def _find_gateway_launchd_pid(self) -> int | None:
         """Check if launchd has a live hermes gateway process."""
-        pid_file = self._paths.shared_path("gateway.pid")
+        launch_home, _ = self._gateway_launch_home()
+        pid_file = launch_home / "gateway.pid"
         if pid_file.exists():
             try:
                 content = _read_text_capped(pid_file, self._paths.root_home).strip()
@@ -2574,6 +2724,11 @@ class Collector:
 
     def _collect_hermes_version(self) -> tuple[str, int]:
         """Read hermes-agent version from pyproject.toml and update status."""
+        version, info = self._collect_hermes_version_and_source_check()
+        return version, info["updates_behind"]
+
+    def _collect_hermes_version_and_source_check(self) -> tuple[str, dict[str, Any]]:
+        """Read hermes-agent version from pyproject.toml and v0.23 source-check status."""
         version = ""
         pyproject = self._paths.shared_path("hermes-agent", "pyproject.toml")
         if _exists_strict(pyproject) and (
@@ -2598,7 +2753,56 @@ class Collector:
             except tomllib.TOMLDecodeError:
                 project = {}
             version = str(project.get("version") or "")
-        return version, self._collect_version_behind()
+        return version, self._read_source_check_info()
+
+    def _read_source_check_info(self) -> dict[str, Any]:
+        """Read ``source-checks/<install_id>.json`` (v0.23), falling back to ``.update_check``."""
+        status: dict[str, Any] = {}
+        sc_dir = self._paths.shared_path("source-checks")
+        if _safe_child_path(sc_dir, self._paths.root_home) and sc_dir.is_dir():
+            candidates: list[tuple[float, str, Path]] = []
+            with contextlib.suppress(OSError), os.scandir(sc_dir) as entries:
+                for entry in islice(entries, 32):
+                    if (
+                        not entry.name.endswith(".json")
+                        or entry.name == "release-runtime.json"
+                        or entry.is_symlink()
+                    ):
+                        continue
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    candidates.append((st.st_mtime, entry.name, Path(entry.path)))
+            if candidates:
+                candidates.sort(reverse=True)
+                raw = self._read_json_confined(candidates[0][2])
+                inner = _as_dict(raw.get("status"))
+                status = inner if inner else dict(raw)
+        if not status:
+            status = dict(self._read_json_confined(self._paths.shared_path(".update_check")))
+        raw_behind = status.get("behind")
+        behind_int = (
+            raw_behind
+            if isinstance(raw_behind, int) and not isinstance(raw_behind, bool)
+            else _coerce_int(raw_behind)
+        )
+        updates_behind = max(0, behind_int)
+        update_available = bool(
+            status.get("updateAvailable") is True or behind_int < 0 or updates_behind > 0
+        )
+        return {
+            "updates_behind": updates_behind,
+            "update_available": update_available,
+            "update_channel": _excerpt(status.get("channel") or "", 64),
+            "update_source_version": _excerpt(status.get("sourceVersion") or "", 64),
+            "update_ahead_of_release": status.get("aheadOfRelease") is True,
+            "update_rollback": status.get("rollback") is True,
+            "update_held": _excerpt(status.get("held") or "", 64),
+            "update_dirty": status.get("dirty") is True,
+        }
 
     def _read_context_lengths(self) -> dict[str, int]:
         path = self._paths.shared_path("context_length_cache.yaml")
@@ -4066,7 +4270,8 @@ class Collector:
         )
 
     def _with_response_store(self, operations: OperationsState) -> OperationsState:
-        db_path = self._paths.shared_path("response_store.db")
+        """Read PROFILE-scoped ``response_store.db`` (``gateway/platforms/api_server.py:714``)."""
+        db_path = self._paths.profile_path("response_store.db")
         last = self._last_good_by_source.get("operations")
         if not self._present_or_confirmed_absent(
             db_path.name,
@@ -4074,17 +4279,28 @@ class Collector:
             had_last_good=last is not None and last.response_store_present,
         ):
             return operations
-        if db_path.is_symlink() or not _path_resolves_under(db_path, self._paths.root_home):
+        if db_path.is_symlink() or not _path_resolves_under(db_path, self._paths.profile_home):
             if last is not None and last.response_store_present:
                 raise RuntimeError("response_store.db replaced by unsafe path")
             return operations
         with _connect_readonly_sqlite(db_path, protected_home=self._paths.root_home) as conn:
             conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+            if _table_exists(conn, "responses") and _column_exists(conn, "responses", "id"):
+                response_count = _count_rows(
+                    conn, "SELECT COUNT(*) FROM responses WHERE id NOT LIKE 'idem:%'"
+                )
+                response_idem_count = _count_rows(
+                    conn, "SELECT COUNT(*) FROM responses WHERE id LIKE 'idem:%'"
+                )
+            else:
+                response_count = _table_count_or_zero(conn, "responses")
+                response_idem_count = 0
             return operations.model_copy(
                 update={
                     "response_store_present": True,
                     "conversation_count": _table_count_or_zero(conn, "conversations"),
-                    "response_count": _table_count_or_zero(conn, "responses"),
+                    "response_count": response_count,
+                    "response_idem_count": response_idem_count,
                     "response_store_size_bytes": _file_size(db_path),
                 }
             )
@@ -4394,46 +4610,65 @@ class Collector:
         )
 
     def _with_hosted_rooms(self, operations: OperationsState) -> OperationsState:
-        """Hosted-room coordination from the ROOT ``shared-state.db``.
+        """Hosted-room coordination across WA-19 dual stores.
 
-        ROOT-scoped *and* deliberately not the master ``state.db``:
-        ``gateway/hosted_rooms.py:398-414`` resolves the hosted-room database to
-        ``<root>/shared-state.db`` even for a profile gateway, because pointing
-        profile gateways at the session store makes every profile process a
-        long-lived writer on it. Upstream pins that with its own test
-        (``tests/gateway/test_hosted_rooms.py:1344-1364``). The live ``state.db``
-        still carries empty legacy ``hosted_room*`` tables, so reading *that*
-        file would report a dead table as the coordination state. See
-        ``.codex/rules/source-ownership.md``.
+        MIXED scope (v0.23 WA-19):
+        - Live gateway-hosted rooms live in ``<profile>/state.db``
+          (``gateway/hosted_rooms_gateway_import.py:1-35``).
+        - Standalone/RoomLink rooms live in ``<root>/shared-state.db``
+          (``gateway/hosted_rooms.py:295-307``), minus rooms already handed off
+          (``hosted_room_gateway_handoffs``) or fenced (``authority_gateway_id``
+          ending with ``:gateway-store``).
 
         Content-free: grants, link catalogs and target URLs, event payloads and
         actors, revoked-grant scope keys and the ``hosted_room_policy_*``
-        transcript tables are never selected. An absent database is not a
-        failure; one lost or made unsafe after a good read raises so this source
-        keeps its last-good value.
+        transcript tables are never selected.
         """
-        db_path = self._paths.shared_path("shared-state.db")
-        last = self._last_good_by_source.get("hosted_rooms")
-        if not self._present_or_confirmed_absent(
-            db_path.name,
-            _exists_strict(db_path),
-            had_last_good=last is not None and last.hosted_rooms.db_present,
+        now = self._clock()
+        primary = None
+        profile_db = self._paths.profile_path("state.db")
+        if _exists_strict(profile_db):
+            with contextlib.suppress(OSError, sqlite3.Error):
+                readout = self._read_state_db()
+                if readout is not None and readout.hosted_rooms is not None:
+                    primary = _hosted_rooms_from_raw(
+                        readout.hosted_rooms,
+                        now=now,
+                        db_size_bytes=_file_size(profile_db),
+                    )
+
+        shared_db = self._paths.shared_path("shared-state.db")
+        shared_present = _exists_strict(shared_db)
+        standalone = None
+        if self._present_or_confirmed_absent(
+            shared_db.name,
+            shared_present,
+            had_last_good=self._hosted_rooms_saw_shared,
         ):
+            if shared_db.is_symlink() or not _path_resolves_under(shared_db, self._paths.root_home):
+                if self._hosted_rooms_saw_shared:
+                    raise RuntimeError("shared-state.db replaced by unsafe path")
+            else:
+                with _connect_readonly_sqlite(
+                    shared_db, protected_home=self._paths.root_home
+                ) as conn:
+                    conn.row_factory = sqlite3.Row
+                    conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+                    standalone = _read_hosted_rooms(
+                        conn,
+                        now=now,
+                        db_size_bytes=_file_size(shared_db),
+                        exclude_handoffs=True,
+                    )
+                self._hosted_rooms_saw_shared = True
+        else:
+            self._hosted_rooms_saw_shared = False
+
+        if primary is None and standalone is None:
             return operations
-        # The symlink test is the load-bearing half: shared_path() can only
-        # resolve outside root_home through a link, and this source is ROOT-scoped
-        # so root_home is the confinement boundary (as in _with_response_store).
-        if db_path.is_symlink() or not _path_resolves_under(db_path, self._paths.root_home):
-            if last is not None and last.hosted_rooms.db_present:
-                raise RuntimeError("shared-state.db replaced by unsafe path")
-            return operations
-        with _connect_readonly_sqlite(db_path, protected_home=self._paths.root_home) as conn:
-            conn.row_factory = sqlite3.Row
-            conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
-            hosted_rooms = _read_hosted_rooms(
-                conn, now=self._clock(), db_size_bytes=_file_size(db_path)
-            )
-        return operations.model_copy(update={"hosted_rooms": hosted_rooms})
+        return operations.model_copy(
+            update={"hosted_rooms": _merge_hosted_rooms(primary, standalone)}
+        )
 
     def _with_api_runs(self, operations: OperationsState) -> OperationsState:
         """Retained API run reservations from ``runs_idempotency.db``.
@@ -4941,8 +5176,8 @@ class Collector:
         plugins_cfg = _as_dict(cfg.get("plugins"))
         enabled = plugin_name_set(plugins_cfg.get("enabled"))
         disabled = plugin_name_set(plugins_cfg.get("disabled"))
-        # One file keyed by manifest name: read once per pass however many plugins
-        # were found, because a per-plugin read would be N opens of the same bytes.
+        disabled_by_update = plugin_name_set(plugins_cfg.get("disabled_by_update"))
+        # One file keyed by dir name (or legacy manifest name): read once per pass.
         install_metadata = self._read_install_metadata(plugins_dir)
 
         found, truncated = self._scan_plugin_dirs(plugins_dir)
@@ -4954,6 +5189,7 @@ class Collector:
                 plugins_dir,
                 enabled=enabled,
                 disabled=disabled,
+                disabled_by_update=disabled_by_update,
                 install_metadata=install_metadata,
             )
             for plugin_dir, prefix, choice in found
@@ -5133,6 +5369,7 @@ class Collector:
                 update={
                     "plugin_catalog_cache_present": False,
                     "plugin_catalog_cache_usable": False,
+                    "plugin_catalog_cache_stale": False,
                     "plugin_catalog_cache_age_seconds": None,
                     "plugin_catalog_update_count": 0,
                     "plugin_catalog_removed_count": 0,
@@ -5141,7 +5378,9 @@ class Collector:
         if cache_path.is_symlink() or not _path_resolves_under(cache_path, self._paths.root_home):
             raise RuntimeError(f"unsafe plugin catalog cache: {cache_path.name}")
         sig = _file_signature(cache_path)
-        raw_catalog = self._read_json_reporting_stale(cache_path)
+        raw_catalog = self._read_json_reporting_stale(
+            cache_path, max_bytes=PLUGIN_CATALOG_MAX_BYTES
+        )
         cached_catalog = self._plugin_catalog_cache
         if cached_catalog is not None and sig is not None and cached_catalog[0] == sig:
             indexed = cached_catalog[1]
@@ -5152,6 +5391,7 @@ class Collector:
             )
             if sig is not None:
                 self._plugin_catalog_cache = (sig, indexed)
+        cache_age = self._file_age_seconds(cache_path)
         if indexed is None:
             # Present but unusable: keep the discovered plugins unevaluated and
             # make the panel say so instead of claiming a match.
@@ -5159,14 +5399,27 @@ class Collector:
                 update={
                     "plugin_catalog_cache_present": True,
                     "plugin_catalog_cache_usable": False,
-                    "plugin_catalog_cache_age_seconds": self._file_age_seconds(cache_path),
+                    "plugin_catalog_cache_stale": False,
+                    "plugin_catalog_cache_age_seconds": cache_age,
                     "plugin_catalog_update_count": 0,
                     "plugin_catalog_removed_count": 0,
                 }
             )
         entries, removed_index = indexed
+        # Upstream drops offline entries past 24h while keeping cached removals
+        # as a permanent kill list (hermes_cli/plugin_catalog.py:42-43,390-392).
+        fetched_epoch = _iso_to_epoch(raw_catalog.get("fetched_at")) if raw_catalog else None
+        if fetched_epoch is None and raw_catalog:
+            fetched_num = _coerce_float(raw_catalog.get("fetched_at"))
+            if fetched_num > 0:
+                fetched_epoch = fetched_num
+        effective_age = (
+            _age_seconds(fetched_epoch, self._clock()) if fetched_epoch is not None else cache_age
+        )
+        cache_stale = effective_age is not None and effective_age > LIVE_CATALOG_MAX_STALE_SECONDS
+        effective_entries = {} if cache_stale else entries
         plugins = [
-            self._flag_plugin_with_catalog(plugin, entries, removed_index)
+            self._flag_plugin_with_catalog(plugin, effective_entries, removed_index)
             for plugin in current.plugins
         ]
         return current.model_copy(
@@ -5174,7 +5427,8 @@ class Collector:
                 "plugins": plugins,
                 "plugin_catalog_cache_present": True,
                 "plugin_catalog_cache_usable": True,
-                "plugin_catalog_cache_age_seconds": self._file_age_seconds(cache_path),
+                "plugin_catalog_cache_stale": cache_stale,
+                "plugin_catalog_cache_age_seconds": cache_age,
                 "plugin_catalog_update_count": sum(
                     1 for plugin in plugins if plugin.catalog_update_available
                 ),
@@ -5228,7 +5482,11 @@ class Collector:
             if len(entries) > _PLUGIN_DIR_ENTRY_LIMIT:
                 truncated = True
             for child in entries[:_PLUGIN_DIR_ENTRY_LIMIT]:
-                if not child.is_dir():
+                if (
+                    not child.is_dir()
+                    or child.name.startswith("__")
+                    or child.name in FOREIGN_HARNESS_DIRS
+                ):
                     continue
                 choice = choose_manifest(self._plugin_manifest_names(child, base))
                 if choice is not None:
@@ -5270,6 +5528,7 @@ class Collector:
         *,
         enabled: frozenset[str],
         disabled: frozenset[str],
+        disabled_by_update: frozenset[str] = frozenset(),
         install_metadata: JsonMapping,
     ) -> PluginInfo:
         """Build one plugin's record from its winning manifest and its sidecars."""
@@ -5318,8 +5577,18 @@ class Collector:
             hooks = raw.get("provides_hooks") or raw.get("hooks") or []
 
         gate = gate_plugin(key=key, name=name, kind=kind, enabled=enabled, disabled=disabled)
-        install = install_provenance(install_metadata.get(name))
-        catalog = self._read_catalog_sidecar(plugin_dir, base)
+        # v0.23 keys .install-metadata.json by plugin directory name; fall back
+        # to manifest name for pre-v0.23 installs.
+        install_entry = install_metadata.get(plugin_dir.name)
+        if install_entry is None:
+            install_entry = install_metadata.get(name)
+        install = install_provenance(install_entry)
+        # Authoritative catalog provenance lives on the installer-owned record;
+        # the in-tree .hermes-catalog.json is a convenience fallback only.
+        catalog = catalog_provenance_from_install(install_entry) or self._read_catalog_sidecar(
+            plugin_dir, base
+        )
+        names_set = {candidate for candidate in (key, name, plugin_dir.name) if candidate}
         dashboard_path = plugin_dir / "dashboard" / "manifest.json"
         dashboard_manifest = (
             self._read_json_confined(dashboard_path)
@@ -5333,6 +5602,8 @@ class Collector:
             source="user",
             activation=gate.activation,
             activation_reason=gate.reason,
+            in_both_lists=gate.in_both_lists,
+            disabled_by_update=bool(names_set & disabled_by_update),
             kind=kind,
             manifest_key=key,
             manifest_file=choice.filename,
@@ -6103,14 +6374,13 @@ class Collector:
         return redacted
 
     def _collect_version_behind(self) -> int:
-        """Commits behind upstream from ``.update_check``.
+        """Commits behind upstream from ``source-checks/`` or legacy ``.update_check``.
 
-        The single reader for both ``GatewayState.updates_behind`` and
-        ``DashboardState.version_behind``: the gateway copy exists only when
-        gateway_state.json does, so the panels fall back to this one.
+        The single reader for ``DashboardState.version_behind``. Always >= 0 so
+        v0.23 ``behind == -1`` ("update available, count unknown") never renders
+        as ``-1 behind``.
         """
-        data = self._read_json_confined(self._paths.shared_path(".update_check"))
-        return _coerce_int(data.get("behind"))
+        return int(self._read_source_check_info()["updates_behind"])
 
     def _collect_skin(self) -> str:
         cfg = self._read_yaml_reporting_stale()

@@ -85,7 +85,7 @@ _MCP_BANNER = re.compile(
 # ``mcp_stdio_watchdog.py`` (``tools/mcp_death_supervisor.py:17``) rejecting
 # ``--create-time``, or its successor ``mcp_death_supervisor.py`` (``:177-187``).
 _MCP_SUPERVISOR_ERROR = re.compile(
-    r"^(?:mcp_stdio_watchdog|mcp_death_supervisor)\.py: error: (.{0,200})$"
+    r"^(?:(?:mcp_stdio_watchdog|mcp_death_supervisor|process_identity)\.py|process_supervisor\.sh): error: (.{0,200})$"
 )
 # ``logging``'s asctime shape, which ``hermes_cli/stderr_timestamp.py:19-30``
 # prefixes onto every gateway stderr line it does not already find stamped.
@@ -339,7 +339,7 @@ def _parse_mcp_stderr(scanner: IncrementalLogScanner, line: str) -> None:
                 _redact_secret_text(" ".join(match.group(2).split()))[:_LOG_HEALTH_SIGNATURE_CHARS],
             )
         return
-    if "_" in line and ".py: error:" in line and _MCP_SUPERVISOR_ERROR.match(line):
+    if "_" in line and ": error:" in line and _MCP_SUPERVISOR_ERROR.match(line):
         scanner.record("mcp_supervisor_arg_errors")
 
 

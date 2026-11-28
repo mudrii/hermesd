@@ -95,8 +95,8 @@ _RESTART_LOOP_BOOT_LIMIT = 200
 # serve_restart_pending/: one file per owed manual serve; bound the listing.
 _SERVE_OBLIGATION_SCAN_LIMIT = 64
 _SERVE_OBLIGATION_ROW_LIMIT = 5
-# logs/update_receipts/: upstream keeps 20 archived runs; read only the newest.
-_ARCHIVED_RECEIPT_RE = re.compile(r"update_\d{8}_\d{6}_\d+\.json")
+# logs/update_receipts/: upstream keeps 20 archived runs; v0.23 appends a UUID hex suffix.
+_ARCHIVED_RECEIPT_RE = re.compile(r"update_\d{8}_\d{6}_\d+(?:_[0-9a-fA-F-]+)?\.json")
 _UPDATE_HISTORY_LIST_LIMIT = 64
 _UPDATE_HISTORY_SCAN_LIMIT = 10
 _UPDATE_FAILURE_LIMIT = 3
@@ -123,18 +123,25 @@ _DASHBOARD_CLIENT_ATTACHED_SECONDS = 60.0
 _EXIT_DIAG_SIZE_WARN_BYTES = 2 * 1024 * 1024
 _EXIT_DIAG_TAG_CHARS = 120
 _UNCLEAN_EXIT_TAG = "gateway.previous_unclean_exit"
-# Event-only companion logs. Signal-initiated shutdown blocks (POSIX), freeze
-# dumps, and macOS supervisor reload attempts: metadata only, never contents.
+_UNCLEAN_EXIT_TAGS = frozenset({"gateway.previous_unclean_exit", "gateway.previous_watchdog_exit"})
+# Event-only companion logs. Signal-initiated shutdown blocks (POSIX), watchdog
+# dumps, freeze dumps, and macOS supervisor reload attempts: metadata only.
 _FORENSIC_COMPANION_FILES = (
     "gateway-shutdown-diag.log",
+    "gateway-shutdown-watchdog.log",
     "gateway_faulthandler.log",
     "launchd-reload.log",
 )
-# Port binders whose /p/<profile>/ surface is a MIRROR served by the default
-# profile's own adapter; a secondary never gets an instance of these. Copied
-# from gateway/config.py (SHARED_LISTENER_MIRROR_*), never imported.
-_SHARED_LISTENER_MIRROR_PLATFORMS = frozenset({"api_server", "webhook"})
-_SHARED_LISTENER_MIRROR_PATHS = {"api_server": "/v1", "webhook": "/webhooks/<route>"}
+# Port binders and relay whose /p/<profile>/ surface is mirrored from the default
+# profile's own adapter (gateway/config.py SERVED_PROFILE_MIRROR_PLATFORMS).
+_SHARED_LISTENER_MIRROR_PLATFORMS = frozenset({"api_server", "webhook", "relay"})
+_SHARED_LISTENER_MIRROR_PATHS = {
+    "api_server": "/v1",
+    "webhook": "/webhooks/<route>",
+    "relay": "",
+}
+_DRAIN_REQUEST_MAX_AGE_SECONDS = 3600.0
+_PM_RECEIPT_KINDS = frozenset({"sync", "update", "plugin-check"})
 _MIRROR_PROFILE_LIMIT = 16
 _DAY_SECONDS = 86400.0
 # Undelivered obligations still in flight; "delivered" is done and "failed" is
@@ -162,7 +169,7 @@ _PLAUSIBLE_EPOCH_WINDOW_SECONDS = 50 * 365 * _DAY_SECONDS
 # Outcomes that mean the update never reached a clean finish. Upstream also
 # stamps a ``stop_reason`` on successful receipts, so that field alone is not
 # evidence of failure and is only read alongside a missing success marker.
-_UNFINISHED_OUTCOMES = frozenset({"failed", "partial", "running"})
+_UNFINISHED_OUTCOMES = frozenset({"failed", "partial", "running", "interrupted", "refused"})
 # The receipt's fleet matrix holds one row per profile. Cap the retained state
 # vocabulary so an untrusted file cannot grow the map; never cap the skew scan.
 _FLEET_STATE_KIND_LIMIT = 8
@@ -200,7 +207,7 @@ _MIRROR_SERVING_STATES = frozenset({"connected", "connecting", "retrying"})
 # ``degraded`` is stamped by ``_serving_state`` when a platform is parked
 # (gateway/run_startup.py:56-59) and by the out-of-loop watchdogs right before
 # they hard-exit (gateway/shutdown_watchdog.py:148-163).
-_SERVING_GATEWAY_STATES = frozenset({"running", "degraded"})
+_SERVING_GATEWAY_STATES = frozenset({"running", "degraded", "draining", "starting"})
 # ``exit_reason`` values the watchdogs stamp beside ``degraded``
 # (``WATCHDOG_EXIT_REASONS``, gateway/status.py:362-364).
 _WATCHDOG_EXIT_REASONS = frozenset({"loop_liveness_watchdog", "shutdown_watchdog"})
@@ -346,9 +353,14 @@ def _listener_mirror_urls(
     mean the URL is history rather than an endpoint, and the value is redacted at
     the data boundary. Only a bounded roster of served profiles is synthesized.
     """
-    if not record_current or state not in _MIRROR_SERVING_STATES:
+    if not record_current:
         return {}
     if name not in _SHARED_LISTENER_MIRROR_PLATFORMS:
+        return {}
+    # Relay serves every profile through the default's one adapter, so upstream
+    # mirrors it in every state (gateway/status_served.py:69-72); api_server and
+    # webhook only mirror while actively serving.
+    if name != "relay" and state not in _MIRROR_SERVING_STATES:
         return {}
     base = info.get("listener_base")
     if not isinstance(base, str) or not base:
@@ -434,7 +446,7 @@ def _heartbeat_liveness(
 
 @dataclass(frozen=True, slots=True)
 class _HeartbeatMemory:
-    """The heartbeat's ``mem`` block (KiB) and its pressure tier.
+    """The heartbeat's ``mem`` and ``oom`` blocks (Linux-only upstream).
 
     ``sample_memory`` (gateway/lifecycle_ledger.py:64-74) is Linux-only and
     returns ``{}`` elsewhere, and the heartbeat writer embeds it only when
@@ -447,6 +459,8 @@ class _HeartbeatMemory:
     available_kib: int | None = None
     swap_used_kib: int | None = None
     pressure: str = ""
+    host_oom_kills: int | None = None
+    cgroup_oom_kills: int | None = None
 
     def as_update(self) -> dict[str, Any]:
         return {
@@ -455,6 +469,8 @@ class _HeartbeatMemory:
             "memory_available_kib": self.available_kib,
             "memory_swap_used_kib": self.swap_used_kib,
             "memory_pressure": self.pressure,
+            "heartbeat_host_oom_kills": self.host_oom_kills,
+            "heartbeat_cgroup_oom_kills": self.cgroup_oom_kills,
         }
 
 
@@ -476,8 +492,11 @@ def _memory_pressure(available: int | None, total: int | None) -> str:
 
 def _heartbeat_memory(data: JsonMapping, age_seconds: float | None) -> _HeartbeatMemory:
     mem = data.get("mem") if data else None
+    oom = data.get("oom") if data else None
+    host_oom = _nonneg_kib(oom.get("host_oom_kills")) if isinstance(oom, dict) else None
+    cgroup_oom = _nonneg_kib(oom.get("cgroup_oom_kills")) if isinstance(oom, dict) else None
     if not isinstance(mem, dict):
-        return _HeartbeatMemory()
+        return _HeartbeatMemory(host_oom_kills=host_oom, cgroup_oom_kills=cgroup_oom)
     available = _nonneg_kib(mem.get("mem_available_kib"))
     total = _nonneg_kib(mem.get("mem_total_kib"))
     fresh = age_seconds is not None and age_seconds <= _MEMORY_SAMPLE_FRESH_SECONDS
@@ -487,6 +506,8 @@ def _heartbeat_memory(data: JsonMapping, age_seconds: float | None) -> _Heartbea
         available_kib=available,
         swap_used_kib=_nonneg_kib(mem.get("swap_used_kib")),
         pressure=_memory_pressure(available, total) if fresh else "unknown",
+        host_oom_kills=host_oom,
+        cgroup_oom_kills=cgroup_oom,
     )
 
 
@@ -638,6 +659,37 @@ def _default_loop_tick_probe(
                 sock.close()
 
 
+def _drain_request_status(
+    data: JsonMapping,
+    *,
+    present: bool,
+    now: float,
+    current_epoch: str = "",
+) -> tuple[bool, bool]:
+    """``(active, stale)`` for ``.drain_request.json`` (gateway/drain_control.py:158-207).
+
+    A present malformed/empty marker stays active (fail-safe toward quiescing).
+    Staleness triggers only on a definite instantiation-epoch mismatch or an
+    explicit ``requested_at`` older than 1 hour.
+    """
+    if not present:
+        return False, False
+    if not data:
+        return True, False
+    marker_epoch = data.get("epoch")
+    if (
+        current_epoch
+        and isinstance(marker_epoch, str)
+        and marker_epoch
+        and marker_epoch != current_epoch
+    ):
+        return False, True
+    req_epoch = _iso_to_epoch(data.get("requested_at"))
+    if req_epoch is not None and (now - req_epoch) > _DRAIN_REQUEST_MAX_AGE_SECONDS:
+        return False, True
+    return True, False
+
+
 @dataclass(frozen=True, slots=True)
 class _LifecycleStatus:
     phase: str = ""
@@ -646,15 +698,19 @@ class _LifecycleStatus:
     unclean_previous_exit: bool = False
     prior_unclean_exit: bool = False
     prior_suspected_oom: bool = False
+    prior_oom_kill_seen: bool = False
+    prior_oom_kill_scope: str = ""
+    prior_exit_reason: str = ""
+    prior_host_memory_pressure: str = ""
 
 
 def _lifecycle_status(data: JsonMapping, pid_exists: Callable[[int], bool]) -> _LifecycleStatus:
     """A ``running`` phase whose pid is gone means the previous life never wrote an exit.
 
     The running record can also carry the previous life's verdict
-    (``record_startup``, gateway/lifecycle_ledger.py:84-93): ``prior_unclean_exit``
-    and ``prior_suspected_oom``. Strict boolean reads — the sentinel is written by
-    the live gateway, so only a literal True is evidence.
+    (``record_startup``, gateway/lifecycle_ledger.py:415-470): ``prior_unclean_exit``,
+    ``prior_suspected_oom``, ``prior_oom_kill_seen``/``scope``, ``prior_exit_reason``,
+    and ``prior_host_memory_pressure``.
     """
     if not data:
         return _LifecycleStatus()
@@ -667,6 +723,10 @@ def _lifecycle_status(data: JsonMapping, pid_exists: Callable[[int], bool]) -> _
         unclean_previous_exit=phase == "running" and pid > 0 and not pid_exists(pid),
         prior_unclean_exit=data.get("prior_unclean_exit") is True,
         prior_suspected_oom=data.get("prior_suspected_oom") is True,
+        prior_oom_kill_seen=data.get("prior_oom_kill_seen") is True,
+        prior_oom_kill_scope=_excerpt(data.get("prior_oom_kill_scope") or "", 64),
+        prior_exit_reason=_excerpt(data.get("prior_exit_reason") or "", 120),
+        prior_host_memory_pressure=_excerpt(data.get("prior_host_memory_pressure") or "", 64),
     )
 
 
@@ -813,6 +873,53 @@ class _UpdateReceipt:
         }
 
 
+def _is_pm_receipt(data: JsonMapping) -> bool:
+    """True for a unified ``pm.receipt`` document (pm/receipt.py:132-155)."""
+    return (
+        type(data.get("schema")) is int
+        and data.get("schema") == 1
+        and isinstance(data.get("kind"), str)
+        and data["kind"] in _PM_RECEIPT_KINDS
+    )
+
+
+def _pm_receipt_fields(data: JsonMapping, now: float) -> dict[str, Any]:
+    """Summary fields when ``latest.json`` holds a ``pm.receipt``."""
+    if not _is_pm_receipt(data):
+        return {
+            "pm_receipt_kind": "",
+            "pm_receipt_outcome": "",
+            "pm_receipt_age_seconds": None,
+        }
+    return {
+        "pm_receipt_kind": _excerpt(data.get("kind") or "", 64),
+        "pm_receipt_outcome": _excerpt(data.get("outcome") or "", 64),
+        "pm_receipt_age_seconds": _age_seconds(_iso_to_epoch(data.get("finished_at")), now),
+    }
+
+
+def _manual_serve_debt_count(data: JsonMapping) -> int:
+    """Count pending + carried manual/unit serve obligations in an update receipt."""
+    pending = _as_list(data.get("pending_manual_serves"))
+    carried = _as_list(data.get("carried_manual_serves"))
+    if not carried:
+        return len(pending)
+    if not pending:
+        return len(carried)
+    seen: set[tuple[str, str, int]] = set()
+    total = 0
+    for item in (*pending, *carried):
+        info = _as_dict(item)
+        pid = _strict_pid(info.get("pid"))
+        if pid is not None:
+            key = (str(info.get("kind") or ""), str(info.get("profile") or ""), pid)
+            if key in seen:
+                continue
+            seen.add(key)
+        total += 1
+    return total
+
+
 def _update_receipt_status(data: JsonMapping, now: float, code_sha: str) -> _UpdateReceipt:
     if not data:
         return _UpdateReceipt()
@@ -835,9 +942,9 @@ def _update_receipt_status(data: JsonMapping, now: float, code_sha: str) -> _Upd
         # ``resume_update_receipt`` stamps the interpreter that finished the run
         # after the code swap (hermes_cli/update_receipt.py:149-155).
         update_post_swap_pid=_strict_pid(data.get("post_swap_pid")),
-        # Manual serve restarts still owed when the receipt was written
-        # (hermes_cli/update_receipt.py:201-203).
-        update_pending_manual_serve_count=len(_as_list(data.get("pending_manual_serves"))),
+        # Manual/unit serve restarts still owed when the receipt was written
+        # (including carried_manual_serves from a running/interrupted receipt).
+        update_pending_manual_serve_count=_manual_serve_debt_count(data),
         # ``settle_latest_receipt_fleet`` (hermes_cli/update_receipt.py:249-280)
         # rewrites latest.json once a later check saw the whole fleet current.
         update_settled_from_live_fleet_age_seconds=_age_seconds(
@@ -1163,7 +1270,7 @@ def _read_exit_diag(path: Path, root: Path, now: float, tail_bytes: int) -> _Exi
         last_tag = tag
         stamp = _iso_to_epoch(record.get("ts"))
         last_age = _age_seconds(stamp, now)
-        if stamp is not None and tag == _UNCLEAN_EXIT_TAG and 0 <= now - stamp <= _DAY_SECONDS:
+        if stamp is not None and tag in _UNCLEAN_EXIT_TAGS and 0 <= now - stamp <= _DAY_SECONDS:
             unclean_24h += 1
     return _ExitDiag(
         recorded=True,
@@ -1536,38 +1643,45 @@ def _serve_obligation_paths(directory: Path, root: Path) -> tuple[list[Path], bo
     return sorted(paths), truncated
 
 
-def _serve_obligation_row(data: JsonMapping) -> tuple[str, str, int, float] | None:
-    """``(kind, profile, pid, create_time)`` for a well-formed record, else None."""
+def _serve_obligation_row(data: JsonMapping) -> tuple[str, str, int, float, bool] | None:
+    """``(kind, profile, pid, create_time, managed_restart)`` for a well-formed record."""
     pid = data.get("pid")
     if type(pid) is not int or pid <= 0:
         return None
     created = _coerce_finite_float_or_none(data.get("create_time"))
     if created is None or created <= 0:
         return None
+    restart_cmd = data.get("restart")
+    managed_restart = isinstance(restart_cmd, list) and bool(restart_cmd)
     return (
         _excerpt(data.get("kind") or "unknown", _BACKEND_LABEL_CHARS),
         _excerpt(data.get("profile") or "unknown", _BACKEND_LABEL_CHARS),
         pid,
         created,
+        managed_restart,
     )
 
 
 def _serve_obligation_fields(
-    rows: list[tuple[str, str, int, float]],
+    rows: list[tuple[str, str, int, float, bool]],
     liveness: Callable[[int, float], ProcessLiveness],
     *,
     truncated: bool,
 ) -> dict[str, Any]:
     pending: list[ServeRestartObligation] = []
     stale = 0
-    for kind, profile, pid, created in rows:
+    for kind, profile, pid, created, managed_restart in rows:
         verdict = liveness(pid, created)
         if verdict is ProcessLiveness.DEAD:
             stale += 1
             continue
         pending.append(
             ServeRestartObligation(
-                kind=kind, profile=profile, pid=pid, verified=verdict is ProcessLiveness.LIVE
+                kind=kind,
+                profile=profile,
+                pid=pid,
+                verified=verdict is ProcessLiveness.LIVE,
+                managed_restart=managed_restart,
             )
         )
     return {

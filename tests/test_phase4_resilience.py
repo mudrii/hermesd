@@ -408,8 +408,8 @@ def test_misc_phase4_fixes(tmp_path: Path) -> None:
     assert rec.repair_ledger_present is True
     assert rec.repair_lock_file_present is True
 
-    # AUD-028: normalize_repo handles uppercase .GIT
-    assert normalize_repo("https://GitHub.com/Org/Repo.GIT/") == "https://github.com/org/repo"
+    # AUD-028 / v0.23: normalize_repo canonicalizes scheme, www., uppercase .GIT and slashes
+    assert normalize_repo("https://GitHub.com/Org/Repo.GIT/") == "github.com/org/repo"
 
     # AUD-028: _same_path_or_descendant handles root "/" and ".."
     assert _same_path_or_descendant("/a/b", "/") is True

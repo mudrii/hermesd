@@ -400,19 +400,15 @@ def test_hosted_rooms_absent_database_is_not_a_failed_source(hermes_home: Path):
     assert "hosted_rooms" not in state.health.failed_sources
 
 
-def test_hosted_rooms_reader_targets_shared_state_db_not_the_master_session_store(
+def test_hosted_rooms_reader_ignores_empty_legacy_tables_in_state_db(
     hermes_home: Path,
 ):
-    """The live ``state.db`` carries empty legacy hosted_room* tables.
-
-    Reading them would be reading a dead table, so a populated ``state.db`` and
-    no ``shared-state.db`` must report an absent database.
-    """
+    """An empty legacy ``hosted_rooms`` table in ``state.db`` with no ``shared-state.db``
+    still reports an absent hosted-room store; populated WA-19 gateway rooms in
+    ``state.db`` ARE read."""
     conn = sqlite3.connect(str(hermes_home / "state.db"))
     try:
         create_shared_state_db(conn, with_policy_tables=False)
-        insert_hosted_room(conn, "room-in-state-db", name="WRONG STORE")
-        insert_hosted_room_event(conn, "room-in-state-db", 1, "room.created")
         conn.commit()
     finally:
         conn.close()
@@ -423,31 +419,30 @@ def test_hosted_rooms_reader_targets_shared_state_db_not_the_master_session_stor
     assert hosted.db_present is False
     assert hosted.active_room_count == 0
     assert hosted.event_count == 0
-    assert "room-in-state-db" not in _dump(state)
     assert "hosted_rooms" not in state.health.failed_sources
 
 
-def test_hosted_rooms_reader_issues_no_query_against_the_master_session_store(
+def test_hosted_rooms_reader_queries_shared_state_and_wa19_state_db(
     hermes_home: Path, shared_state_db: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """SQL-level pin on the same fact: the room queries run on shared-state.db."""
+    """SQL-level pin: WA-19 dual-store queries shared-state.db and checks state.db."""
     statements = _traced_statements(monkeypatch)
 
     _collect(hermes_home)
 
     hosted = [(target, sql) for target, sql in statements if "hosted_room" in sql]
     assert hosted, "expected the reader to issue hosted_room* queries"
-    for target, sql in hosted:
-        assert "shared-state.db" in target, f"hosted_room query on {target!r}: {sql}"
+    assert any("shared-state.db" in target for target, _sql in hosted)
 
 
-def test_hosted_rooms_prefers_shared_state_db_over_a_populated_state_db(
+def test_hosted_rooms_merges_wa19_state_db_and_shared_state_db(
     hermes_home: Path, shared_state_db: Path
 ):
+    """WA-19: live gateway rooms in ``state.db`` merge with standalone rooms in ``shared-state.db``."""
     conn = sqlite3.connect(str(hermes_home / "state.db"))
     try:
         create_shared_state_db(conn, with_policy_tables=False)
-        insert_hosted_room(conn, "room-in-state-db", name="WRONG STORE")
+        insert_hosted_room(conn, "room-in-state-db", name="GATEWAY STORE")
         conn.commit()
     finally:
         conn.close()
@@ -455,9 +450,8 @@ def test_hosted_rooms_prefers_shared_state_db_over_a_populated_state_db(
     state = _collect(hermes_home)
 
     room_ids = [room.room_id for room in state.operations.hosted_rooms.rooms]
-    assert "room-in-state-db" not in room_ids
+    assert "room-in-state-db" in room_ids
     assert "room-active" in room_ids
-    assert "room-in-state-db" not in _dump(state)
 
 
 def test_hosted_rooms_is_root_scoped_under_a_profile(profiled_hermes_home: Path):

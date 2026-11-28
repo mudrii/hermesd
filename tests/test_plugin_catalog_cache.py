@@ -115,8 +115,9 @@ def test_parse_catalog_cache_tolerates_junk_rows_inside_a_valid_payload():
 
 
 def test_normalize_repo_is_git_and_slash_insensitive():
-    assert normalize_repo("https://Git.Example.com/Repo.git/") == "https://git.example.com/repo"
-    assert normalize_repo("https://git.example.com/repo") == "https://git.example.com/repo"
+    assert normalize_repo("https://Git.Example.com/Repo.git/") == "git.example.com/repo"
+    assert normalize_repo("https://git.example.com/repo") == "git.example.com/repo"
+    assert normalize_repo("git@git.example.com:Repo.git") == "git.example.com/repo"
     assert normalize_repo("") == ""
 
 

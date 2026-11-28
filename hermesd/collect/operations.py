@@ -1267,7 +1267,11 @@ def _is_dashboard_process_uncached(command: str) -> bool:
         name = Path(part).name
         if name == "hermesd":
             return True
-        if name == "hermes" and index + 1 < len(parts) and parts[index + 1] == "dashboard":
+        if (
+            name == "hermes"
+            and index + 1 < len(parts)
+            and parts[index + 1] in ("dashboard", "serve")
+        ):
             return True
     return False
 
@@ -1358,7 +1362,21 @@ def _read_pending_actions(
 _MIB = 1024 * 1024
 # Files upstream attaches a RotatingFileHandler to (``hermes_logging.py:241-244``);
 # their numbered backups (``agent.log.1``) are part of the same rotation.
-_UPSTREAM_ROTATED_LOGS = frozenset({"agent.log", "errors.log", "gateway.log", "gui.log"})
+_UPSTREAM_ROTATED_LOGS = frozenset(
+    {
+        "agent.log",
+        "errors.log",
+        "gateway.log",
+        "gui.log",
+        "dashboard-auth.log",
+        "tool_calls.log",
+        "gateway.stdout.log",
+        "gateway.error.log",
+        "desktop.log",
+        "container-boot.log",
+        "managed-worker.log",
+    }
+)
 _UNROTATED_LOG_WARN_BYTES = 10 * _MIB
 _MAX_LOG_DIR_ENTRIES = 200
 _MAX_LOG_FILE_ROWS = 12

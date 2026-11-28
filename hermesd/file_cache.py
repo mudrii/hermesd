@@ -60,13 +60,19 @@ class LastGoodFileCache:
         with self._lock:
             return str(path) in self._failed_reads
 
-    def read_json_mapping(self, path: Path) -> JsonMapping:
+    def read_json_mapping(self, path: Path, *, max_bytes: int | None = None) -> JsonMapping:
+        limit = _MAX_PARSED_FILE_BYTES if max_bytes is None else max_bytes
+        load_fn: Callable[[], object] = (
+            (lambda: _load_json(path))
+            if max_bytes is None
+            else (lambda: _load_json(path, max_bytes=limit))
+        )
         return self._cached_read(
             path,
             signatures=self._json_signatures,
             values=self._json_values,
             bad_signatures=self._json_bad_signatures,
-            load=lambda: _load_json(path),
+            load=load_fn,
             # RecursionError is how the decoder refuses a nesting bomb. It is a
             # deterministic content failure like a parse error, so it must be
             # caught here: uncaught, it escapes the signature bookkeeping and the
@@ -74,6 +80,7 @@ class LastGoodFileCache:
             load_errors=(OSError, UnicodeError, json.JSONDecodeError, RecursionError),
             is_valid=_is_json_mapping,
             default_factory=dict,
+            max_bytes=limit,
         )
 
     def read_json_list(self, path: Path) -> JsonObjectList:
@@ -114,6 +121,7 @@ class LastGoodFileCache:
         default_factory: Callable[[], T],
         *,
         follow_symlinks: bool = False,
+        max_bytes: int = _MAX_PARSED_FILE_BYTES,
     ) -> T:
         with self._lock:
             key = str(path)
@@ -135,16 +143,15 @@ class LastGoodFileCache:
                 # must not follow the target or silently evict last-good state.
                 return self._stale(key, values, default_factory)
             signature = _signature(stat)
+            if stat.st_size > max_bytes:
+                # O(1) size check before opening or caching as permanently bad,
+                # so a caller with a larger explicit max_bytes (e.g. 16 MiB
+                # plugin-catalog.json) can still read the file cleanly.
+                return self._stale(key, values, default_factory)
             if signatures.get(key) == signature and key in values:
                 self._failed_reads.pop(key, None)
                 return values[key]
             if bad_signatures.get(key) == signature:
-                return self._stale(key, values, default_factory)
-            if stat.st_size > _MAX_PARSED_FILE_BYTES:
-                # Treated exactly like a malformed file: remembered as bad for
-                # this signature so the size is not re-checked every refresh.
-                bad_signatures[key] = signature
-                self._trim_dict(bad_signatures)
                 return self._stale(key, values, default_factory)
             try:
                 value = load()
@@ -155,9 +162,9 @@ class LastGoodFileCache:
                 # bad-marking would serve the stale value forever.
                 # Deterministic content failures (decode, parse) keep the
                 # bad-signature cache so the file is not re-parsed every refresh.
-                # _OversizedFileError subclasses OSError but is a deterministic
-                # size rejection, so it is excluded from the transient branch.
-                if isinstance(exc, OSError) and not isinstance(exc, _OversizedFileError):
+                # _OversizedFileError subclasses OSError and is handled without
+                # poisoning larger-cap callers.
+                if isinstance(exc, OSError):
                     return self._stale(key, values, default_factory)
                 bad_signatures[key] = signature
                 self._trim_dict(bad_signatures)
@@ -227,18 +234,20 @@ def _is_json_object_list(value: object) -> TypeGuard[JsonObjectList]:
     return isinstance(value, list) and all(isinstance(entry, dict) for entry in value)
 
 
-def _read_capped(path: Path, *, follow_symlinks: bool = False) -> str:
+def _read_capped(
+    path: Path, *, follow_symlinks: bool = False, max_bytes: int = _MAX_PARSED_FILE_BYTES
+) -> str:
     # The stat-based size check races with a growing or swapped file, so the
     # read itself is capped and anything past the cap is never decoded/parsed.
     with _open_regular_file(path, follow_symlinks=follow_symlinks) as handle:
-        data = handle.read(_MAX_PARSED_FILE_BYTES + 1)
-    if len(data) > _MAX_PARSED_FILE_BYTES:
-        raise _OversizedFileError(f"{path} grew past {_MAX_PARSED_FILE_BYTES} bytes")
+        data = handle.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise _OversizedFileError(f"{path} grew past {max_bytes} bytes")
     return data.decode("utf-8")
 
 
-def _load_json(path: Path) -> object:
-    return json.loads(_read_capped(path))
+def _load_json(path: Path, *, max_bytes: int = _MAX_PARSED_FILE_BYTES) -> object:
+    return json.loads(_read_capped(path, max_bytes=max_bytes))
 
 
 def _load_yaml(path: Path, *, follow_symlinks: bool = False) -> object:

@@ -34,6 +34,8 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import Any
 
 from hermesd.collect.common import (
@@ -87,21 +89,232 @@ _ROOM_COLUMNS = (
 )
 
 
-def _read_hosted_rooms(
-    conn: sqlite3.Connection, *, now: float, db_size_bytes: int
+_PEER_EXPIRY_ROW_LIMIT = 10_000
+
+
+@dataclass(frozen=True, slots=True)
+class _HostedRoomsRaw:
+    """Raw WA-19 hosted-room rows and aggregates read from ``state.db`` once per change."""
+
+    active_room_count: int = 0
+    disbanded_room_count: int = 0
+    accounted_event_bytes: int = 0
+    room_rows: tuple[dict[str, Any], ...] = ()
+    rooms_truncated: bool = False
+    event_count: int = 0
+    event_kind_counts: Mapping[str, int] = field(default_factory=dict)
+    newest_event_epoch: float | None = None
+    retired_id_count: int = 0
+    newest_retired_id_epoch: float | None = None
+    link_count: int = 0
+    remote_run_count: int = 0
+    newest_remote_run_epoch: float | None = None
+    revoked_grant_count: int = 0
+    revoked_peer_reservation_count: int = 0
+    non_revoked_peer_total: int = 0
+    non_revoked_peer_expiries: tuple[float, ...] = ()
+
+
+def _has_hosted_room_data(conn: sqlite3.Connection) -> bool:
+    """True when the database has any rows in ``hosted_rooms`` or ``hosted_room_events``."""
+    if _table_exists(conn, "hosted_rooms") and _table_count(conn, "hosted_rooms") > 0:
+        return True
+    return (
+        _table_exists(conn, "hosted_room_events") and _table_count(conn, "hosted_room_events") > 0
+    )
+
+
+def _read_hosted_rooms_raw(conn: sqlite3.Connection) -> _HostedRoomsRaw | None:
+    """Read clock-independent WA-19 hosted-room rows from ``state.db``; None when empty."""
+    if not _has_hosted_room_data(conn):
+        return None
+    active_room_count = 0
+    disbanded_room_count = 0
+    accounted_event_bytes = 0
+    room_rows: tuple[dict[str, Any], ...] = ()
+    rooms_truncated = False
+    if _table_exists(conn, "hosted_rooms"):
+        columns = _table_columns(conn, "hosted_rooms")
+        selected = _select_columns(columns, _ROOM_COLUMNS)
+        if "room_id" not in selected:
+            raise RuntimeError("hosted_rooms has no room_id column")
+        rows = _query_rows(
+            conn,
+            f"SELECT {', '.join(selected)} FROM hosted_rooms "
+            "ORDER BY COALESCE(updated_at, 0) DESC, room_id ASC LIMIT ?",
+            (MAX_HOSTED_ROOM_LIST + 1,),
+        )
+        active_room_count = _count_rows(
+            conn,
+            "SELECT COUNT(*) FROM hosted_rooms "
+            "WHERE NOT (typeof(disbanded_at) IN ('integer', 'real') AND disbanded_at > 0)",
+        )
+        disbanded_room_count = _count_rows(
+            conn,
+            "SELECT COUNT(*) FROM hosted_rooms "
+            "WHERE typeof(disbanded_at) IN ('integer', 'real') AND disbanded_at > 0",
+        )
+        if "event_bytes" in columns:
+            accounted_event_bytes = _count_rows(
+                conn, "SELECT COALESCE(SUM(event_bytes), 0) FROM hosted_rooms"
+            )
+        room_rows = tuple(rows[:MAX_HOSTED_ROOM_LIST])
+        rooms_truncated = len(rows) > MAX_HOSTED_ROOM_LIST
+
+    event_count = 0
+    event_kind_counts: dict[str, int] = {}
+    newest_event_epoch: float | None = None
+    if _table_exists(conn, "hosted_room_events"):
+        placeholders = ", ".join("?" * len(KNOWN_HOSTED_ROOM_EVENT_KINDS))
+        event_count = _table_count(conn, "hosted_room_events")
+        event_kind_counts = _count_by(
+            conn,
+            "SELECT kind, COUNT(*) FROM hosted_room_events "
+            f"WHERE kind IN ({placeholders}) GROUP BY kind",
+            KNOWN_HOSTED_ROOM_EVENT_KINDS,
+        )
+        newest_event_epoch = _scalar_epoch(conn, "SELECT MAX(created_at) FROM hosted_room_events")
+
+    retired_id_count = _table_count_or_zero(conn, "hosted_room_retired_ids")
+    newest_retired_id_epoch = (
+        _scalar_epoch(conn, "SELECT MAX(retired_at) FROM hosted_room_retired_ids")
+        if _table_exists(conn, "hosted_room_retired_ids")
+        else None
+    )
+    link_count = _table_count_or_zero(conn, "hosted_room_links")
+    remote_run_count = _table_count_or_zero(conn, "hosted_room_remote_runs")
+    newest_remote_run_epoch = (
+        _scalar_epoch(conn, "SELECT MAX(updated_at) FROM hosted_room_remote_runs")
+        if _table_exists(conn, "hosted_room_remote_runs")
+        else None
+    )
+    revoked_grant_count = _table_count_or_zero(conn, "hosted_room_revoked_grants")
+
+    revoked_peers = 0
+    non_revoked_total = 0
+    peer_expiries: list[float] = []
+    if _table_exists(conn, "hosted_room_peer_reservations"):
+        revoked_peers = _count_rows(
+            conn,
+            "SELECT COUNT(*) FROM hosted_room_peer_reservations "
+            "WHERE typeof(revoked_at) IN ('integer', 'real') AND revoked_at > 0",
+        )
+        non_revoked_total = _count_rows(
+            conn,
+            "SELECT COUNT(*) FROM hosted_room_peer_reservations "
+            "WHERE NOT (typeof(revoked_at) IN ('integer', 'real') AND revoked_at > 0)",
+        )
+        expiry_rows = _query_rows(
+            conn,
+            "SELECT expires_at FROM hosted_room_peer_reservations "
+            "WHERE NOT (typeof(revoked_at) IN ('integer', 'real') AND revoked_at > 0) "
+            "AND typeof(expires_at) IN ('integer', 'real') LIMIT ?",
+            (_PEER_EXPIRY_ROW_LIMIT,),
+        )
+        for row in expiry_rows:
+            exp = _optional_epoch(row.get("expires_at"))
+            if exp is not None:
+                peer_expiries.append(exp)
+
+    return _HostedRoomsRaw(
+        active_room_count=active_room_count,
+        disbanded_room_count=disbanded_room_count,
+        accounted_event_bytes=accounted_event_bytes,
+        room_rows=room_rows,
+        rooms_truncated=rooms_truncated,
+        event_count=event_count,
+        event_kind_counts=event_kind_counts,
+        newest_event_epoch=newest_event_epoch,
+        retired_id_count=retired_id_count,
+        newest_retired_id_epoch=newest_retired_id_epoch,
+        link_count=link_count,
+        remote_run_count=remote_run_count,
+        newest_remote_run_epoch=newest_remote_run_epoch,
+        revoked_grant_count=revoked_grant_count,
+        revoked_peer_reservation_count=revoked_peers,
+        non_revoked_peer_total=non_revoked_total,
+        non_revoked_peer_expiries=tuple(peer_expiries),
+    )
+
+
+def _hosted_rooms_from_raw(
+    raw: _HostedRoomsRaw, *, now: float, db_size_bytes: int
 ) -> HostedRoomState:
-    """Every hosted-room number hermesd is allowed to know, from one open."""
+    """Materialize a ``HostedRoomState`` from cached ``state.db`` rows at ``now``."""
+    live_peers = sum(1 for exp in raw.non_revoked_peer_expiries if exp > now)
+    expired_peers = max(0, raw.non_revoked_peer_total - live_peers)
     return HostedRoomState(
         db_present=True,
         db_size_bytes=db_size_bytes,
-        **_room_fields(conn, now=now),
-        **_event_fields(conn, now=now),
+        active_room_count=raw.active_room_count,
+        disbanded_room_count=raw.disbanded_room_count,
+        accounted_event_bytes=raw.accounted_event_bytes,
+        rooms=[_room_summary(row, now=now) for row in raw.room_rows],
+        rooms_truncated=raw.rooms_truncated,
+        event_count=raw.event_count,
+        event_kind_counts=dict(raw.event_kind_counts),
+        newest_event_age_seconds=_age_seconds(raw.newest_event_epoch, now),
+        retired_id_count=raw.retired_id_count,
+        newest_retired_id_age_seconds=_age_seconds(raw.newest_retired_id_epoch, now),
+        link_count=raw.link_count,
+        remote_run_count=raw.remote_run_count,
+        newest_remote_run_age_seconds=_age_seconds(raw.newest_remote_run_epoch, now),
+        revoked_grant_count=raw.revoked_grant_count,
+        live_peer_reservation_count=live_peers,
+        expired_peer_reservation_count=expired_peers,
+        revoked_peer_reservation_count=raw.revoked_peer_reservation_count,
+    )
+
+
+def _read_hosted_rooms(
+    conn: sqlite3.Connection,
+    *,
+    now: float,
+    db_size_bytes: int,
+    exclude_handoffs: bool = False,
+) -> HostedRoomState:
+    """Every hosted-room number hermesd is allowed to know, from one open."""
+    excluded_where, excluded_ids = (
+        _handoff_exclusion(conn) if exclude_handoffs else ("", frozenset())
+    )
+    return HostedRoomState(
+        db_present=True,
+        db_size_bytes=db_size_bytes,
+        **_room_fields(conn, now=now, excluded_where=excluded_where),
+        **_event_fields(conn, now=now, excluded_ids=excluded_ids),
         **_side_table_fields(conn, now=now),
         **_peer_reservation_fields(conn, now=now),
     )
 
 
-def _room_fields(conn: sqlite3.Connection, *, now: float) -> dict[str, Any]:
+def _handoff_exclusion(conn: sqlite3.Connection) -> tuple[str, frozenset[str]]:
+    """Build SQL filter + excluded room IDs for WA-19 handed-off / fenced standalone rooms."""
+    if not _table_exists(conn, "hosted_rooms"):
+        return "", frozenset()
+    columns = _table_columns(conn, "hosted_rooms")
+    clauses: list[str] = []
+    excluded_ids: set[str] = set()
+    if _table_exists(conn, "hosted_room_gateway_handoffs"):
+        clauses.append("room_id NOT IN (SELECT room_id FROM hosted_room_gateway_handoffs)")
+        for row in _query_rows(conn, "SELECT room_id FROM hosted_room_gateway_handoffs"):
+            rid = str(row.get("room_id") or "")
+            if rid:
+                excluded_ids.add(rid)
+    if "authority_gateway_id" in columns:
+        clauses.append("COALESCE(authority_gateway_id, '') NOT LIKE '%:gateway-store'")
+        for row in _query_rows(
+            conn,
+            "SELECT room_id FROM hosted_rooms WHERE COALESCE(authority_gateway_id, '') LIKE '%:gateway-store'",
+        ):
+            rid = str(row.get("room_id") or "")
+            if rid:
+                excluded_ids.add(rid)
+    return " AND ".join(clauses), frozenset(excluded_ids)
+
+
+def _room_fields(
+    conn: sqlite3.Connection, *, now: float, excluded_where: str = ""
+) -> dict[str, Any]:
     if not _table_exists(conn, "hosted_rooms"):
         return {}
     columns = _table_columns(conn, "hosted_rooms")
@@ -111,9 +324,11 @@ def _room_fields(conn: sqlite3.Connection, *, now: float) -> dict[str, Any]:
         # can summarise. Raise rather than report an empty room list beside a
         # non-zero count: the source keeps its last-good value instead.
         raise RuntimeError("hosted_rooms has no room_id column")
+    where_clause = f" WHERE {excluded_where}" if excluded_where else ""
+    and_clause = f" AND {excluded_where}" if excluded_where else ""
     rows = _query_rows(
         conn,
-        f"SELECT {', '.join(selected)} FROM hosted_rooms "
+        f"SELECT {', '.join(selected)} FROM hosted_rooms{where_clause} "
         "ORDER BY COALESCE(updated_at, 0) DESC, room_id ASC LIMIT ?",
         (MAX_HOSTED_ROOM_LIST + 1,),
     )
@@ -124,15 +339,19 @@ def _room_fields(conn: sqlite3.Connection, *, now: float) -> dict[str, Any]:
         "active_room_count": _count_rows(
             conn,
             "SELECT COUNT(*) FROM hosted_rooms "
-            "WHERE NOT (typeof(disbanded_at) IN ('integer', 'real') AND disbanded_at > 0)",
+            "WHERE NOT (typeof(disbanded_at) IN ('integer', 'real') AND disbanded_at > 0)"
+            f"{and_clause}",
         ),
         "disbanded_room_count": _count_rows(
             conn,
             "SELECT COUNT(*) FROM hosted_rooms "
-            "WHERE typeof(disbanded_at) IN ('integer', 'real') AND disbanded_at > 0",
+            "WHERE typeof(disbanded_at) IN ('integer', 'real') AND disbanded_at > 0"
+            f"{and_clause}",
         ),
         "accounted_event_bytes": (
-            _count_rows(conn, "SELECT COALESCE(SUM(event_bytes), 0) FROM hosted_rooms")
+            _count_rows(
+                conn, f"SELECT COALESCE(SUM(event_bytes), 0) FROM hosted_rooms{where_clause}"
+            )
             if "event_bytes" in columns
             else 0
         ),
@@ -156,25 +375,128 @@ def _room_summary(row: dict[str, Any], *, now: float) -> HostedRoomSummary:
     )
 
 
-def _event_fields(conn: sqlite3.Connection, *, now: float) -> dict[str, Any]:
+def _event_fields(
+    conn: sqlite3.Connection,
+    *,
+    now: float,
+    excluded_ids: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
     if not _table_exists(conn, "hosted_room_events"):
         return {}
     placeholders = ", ".join("?" * len(KNOWN_HOSTED_ROOM_EVENT_KINDS))
-    return {
-        "event_count": _table_count(conn, "hosted_room_events"),
-        # Bounded to the closed vocabulary by the WHERE clause, so the dict can
-        # hold at most 17 entries and no unrecognized string is ever selected.
-        # The complement is derived on the model as unknown_event_kind_count.
-        "event_kind_counts": _count_by(
+    if excluded_ids:
+        sorted_ex = tuple(sorted(excluded_ids))
+        ex_ph = ", ".join("?" * len(sorted_ex))
+        event_count = _count_rows(
+            conn,
+            f"SELECT COUNT(*) FROM hosted_room_events WHERE room_id NOT IN ({ex_ph})",
+            sorted_ex,
+        )
+        kind_counts = _count_by(
+            conn,
+            "SELECT kind, COUNT(*) FROM hosted_room_events "
+            f"WHERE kind IN ({placeholders}) AND room_id NOT IN ({ex_ph}) GROUP BY kind",
+            KNOWN_HOSTED_ROOM_EVENT_KINDS + sorted_ex,
+        )
+        cur = conn.execute(
+            f"SELECT MAX(created_at) FROM hosted_room_events WHERE room_id NOT IN ({ex_ph})",
+            sorted_ex,
+        )
+        row = cur.fetchone()
+        newest_epoch = _optional_epoch(row[0]) if row is not None else None
+    else:
+        event_count = _table_count(conn, "hosted_room_events")
+        kind_counts = _count_by(
             conn,
             "SELECT kind, COUNT(*) FROM hosted_room_events "
             f"WHERE kind IN ({placeholders}) GROUP BY kind",
             KNOWN_HOSTED_ROOM_EVENT_KINDS,
-        ),
-        "newest_event_age_seconds": _age_seconds(
-            _scalar_epoch(conn, "SELECT MAX(created_at) FROM hosted_room_events"), now
-        ),
+        )
+        newest_epoch = _scalar_epoch(conn, "SELECT MAX(created_at) FROM hosted_room_events")
+    return {
+        "event_count": event_count,
+        # Bounded to the closed vocabulary by the WHERE clause, so no unrecognized
+        # string is ever selected. The complement is derived on the model.
+        "event_kind_counts": kind_counts,
+        "newest_event_age_seconds": _age_seconds(newest_epoch, now),
     }
+
+
+def _min_age(a: float | None, b: float | None) -> float | None:
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return min(a, b)
+
+
+def _merge_hosted_rooms(
+    primary: HostedRoomState | None,
+    standalone: HostedRoomState | None,
+) -> HostedRoomState:
+    """Merge WA-19 gateway rooms (``state.db``) and standalone rooms (``shared-state.db``)."""
+    if primary is None and standalone is None:
+        return HostedRoomState()
+    if primary is None:
+        assert standalone is not None
+        return standalone
+    if standalone is None:
+        return primary
+    seen: dict[str, HostedRoomSummary] = {}
+    for room in primary.rooms:
+        seen[room.room_id] = room
+    for room in standalone.rooms:
+        seen.setdefault(room.room_id, room)
+    merged_rooms = sorted(
+        seen.values(),
+        key=lambda r: (
+            r.updated_at_age_seconds is None,
+            r.updated_at_age_seconds if r.updated_at_age_seconds is not None else 0.0,
+            r.room_id,
+        ),
+    )
+    merged_kinds: dict[str, int] = dict(primary.event_kind_counts)
+    for kind, count in standalone.event_kind_counts.items():
+        merged_kinds[kind] = merged_kinds.get(kind, 0) + count
+    total_active = primary.active_room_count + standalone.active_room_count
+    total_disbanded = primary.disbanded_room_count + standalone.disbanded_room_count
+    return HostedRoomState(
+        db_present=True,
+        db_size_bytes=primary.db_size_bytes + standalone.db_size_bytes,
+        active_room_count=total_active,
+        disbanded_room_count=total_disbanded,
+        rooms=merged_rooms[:MAX_HOSTED_ROOM_LIST],
+        rooms_truncated=(
+            primary.rooms_truncated
+            or standalone.rooms_truncated
+            or len(merged_rooms) > MAX_HOSTED_ROOM_LIST
+        ),
+        event_count=primary.event_count + standalone.event_count,
+        event_kind_counts=merged_kinds,
+        newest_event_age_seconds=_min_age(
+            primary.newest_event_age_seconds, standalone.newest_event_age_seconds
+        ),
+        accounted_event_bytes=primary.accounted_event_bytes + standalone.accounted_event_bytes,
+        retired_id_count=primary.retired_id_count + standalone.retired_id_count,
+        newest_retired_id_age_seconds=_min_age(
+            primary.newest_retired_id_age_seconds, standalone.newest_retired_id_age_seconds
+        ),
+        link_count=primary.link_count + standalone.link_count,
+        remote_run_count=primary.remote_run_count + standalone.remote_run_count,
+        newest_remote_run_age_seconds=_min_age(
+            primary.newest_remote_run_age_seconds, standalone.newest_remote_run_age_seconds
+        ),
+        revoked_grant_count=primary.revoked_grant_count + standalone.revoked_grant_count,
+        live_peer_reservation_count=(
+            primary.live_peer_reservation_count + standalone.live_peer_reservation_count
+        ),
+        expired_peer_reservation_count=(
+            primary.expired_peer_reservation_count + standalone.expired_peer_reservation_count
+        ),
+        revoked_peer_reservation_count=(
+            primary.revoked_peer_reservation_count + standalone.revoked_peer_reservation_count
+        ),
+    )
 
 
 def _side_table_fields(conn: sqlite3.Connection, *, now: float) -> dict[str, Any]:

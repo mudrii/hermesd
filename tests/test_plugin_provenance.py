@@ -326,22 +326,26 @@ def test_a_ref_install_is_reported_as_pinned(hermes_home: Path):
     assert plugin.pinned_revision == INSTALLED_SHA
 
 
-def test_the_metadata_is_keyed_by_manifest_name_not_directory_name(hermes_home: Path):
-    """plugins_cmd.py:670 keys on manifest['name']; the directory is _sanitize_plugin_name."""
-    _write_config(hermes_home, {"enabled": ["Weather Tools"]})
+def test_the_metadata_prefers_directory_name_with_manifest_name_fallback(hermes_home: Path):
+    """v0.23 plugins_provenance.py:121 keys .install-metadata.json by plugin directory name,
+    falling back to manifest['name'] for pre-v0.23 records."""
+    _write_config(hermes_home, {"enabled": ["Weather Tools", "Legacy Tool"]})
     _write_plugin(hermes_home, "weather-tools/plugin.yaml", "name: Weather Tools\n")
+    _write_plugin(hermes_home, "legacy-tool/plugin.yaml", "name: Legacy Tool\n")
     _write_metadata(
         hermes_home,
         {
-            "Weather Tools": {"pinned": False, "revision": INSTALLED_SHA, "source": "s"},
-            "weather-tools": {"pinned": False, "revision": SAME_SHA, "source": "other"},
+            "Weather Tools": {"pinned": False, "revision": INSTALLED_SHA, "source": "old"},
+            "weather-tools": {"pinned": False, "revision": SAME_SHA, "source": "dir-key"},
+            "Legacy Tool": {"pinned": False, "revision": INSTALLED_SHA, "source": "manifest-key"},
         },
     )
 
-    plugin = _by_name(_collect(hermes_home))["Weather Tools"]
-
-    assert plugin.installed_revision == INSTALLED_SHA
-    assert plugin.install_source == "s"
+    by_name = _by_name(_collect(hermes_home))
+    assert by_name["Weather Tools"].installed_revision == SAME_SHA
+    assert by_name["Weather Tools"].install_source == "dir-key"
+    assert by_name["Legacy Tool"].installed_revision == INSTALLED_SHA
+    assert by_name["Legacy Tool"].install_source == "manifest-key"
 
 
 def test_a_plugin_absent_from_the_metadata_has_no_provenance(hermes_home: Path):

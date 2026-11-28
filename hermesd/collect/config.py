@@ -284,6 +284,7 @@ _PLATFORM_CREDENTIAL_KEYS: dict[str, str] = {
     "TELEGRAM_BOT_TOKEN": "telegram",
     "DISCORD_BOT_TOKEN": "discord",
     "SLACK_BOT_TOKEN": "slack",
+    "SLACK_APP_TOKEN": "slack",
     "WHATSAPP_CLOUD_ACCESS_TOKEN": "whatsapp_cloud",
     "MATTERMOST_TOKEN": "mattermost",
     "MATRIX_ACCESS_TOKEN": "matrix",
@@ -291,6 +292,7 @@ _PLATFORM_CREDENTIAL_KEYS: dict[str, str] = {
     "HASS_TOKEN": "homeassistant",
     "EMAIL_PASSWORD": "email",
     "TWILIO_ACCOUNT_SID": "sms",
+    "TWILIO_AUTH_TOKEN": "sms",
     "DINGTALK_CLIENT_ID": "dingtalk",
     "DINGTALK_CLIENT_SECRET": "dingtalk",
     "FEISHU_APP_ID": "feishu",
@@ -305,6 +307,18 @@ _PLATFORM_CREDENTIAL_KEYS: dict[str, str] = {
     "YUANBAO_APP_ID": "yuanbao",
     "YUANBAO_APP_KEY": "yuanbao",
     "YUANBAO_APP_SECRET": "yuanbao",
+    "BUZZ_PRIVATE_KEY": "buzz",
+    "GOOGLE_CHAT_SERVICE_ACCOUNT_JSON": "google_chat",
+    "LINE_CHANNEL_ACCESS_TOKEN": "line",
+    "LINE_CHANNEL_SECRET": "line",
+    "PHOTON_PROJECT_ID": "photon",
+    "PHOTON_PROJECT_SECRET": "photon",
+    "TEAMS_CLIENT_ID": "teams",
+    "TEAMS_CLIENT_SECRET": "teams",
+    "IRC_PASSWORD": "irc",
+    "IRC_SASL_PASSWORD": "irc",
+    "NTFY_TOKEN": "ntfy",
+    "A2A_AUTH_TOKEN": "a2a",
 }
 _ENV_ASSIGNMENT_RE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
 
@@ -602,7 +616,7 @@ def _scale_to_zero_relay_only(
 
 def _platform_is_relay_only(name: str) -> bool:
     normalized = name.lower().replace("-", "_")
-    return normalized in {"raft", "photon", "imessage"}
+    return normalized in {"relay", "raft", "photon", "imessage"}
 
 
 def _provider_routing_summary(cfg: dict[str, Any]) -> str:

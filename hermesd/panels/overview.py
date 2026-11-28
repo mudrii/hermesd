@@ -622,6 +622,8 @@ def _append_catalog_note(sm: SkillsMemory, note: Text, theme: Theme) -> None:
     )
     note.append(f"  {cache_line}: ", style=theme.banner_dim)
     parts = []
+    if sm.plugin_catalog_cache_stale:
+        parts.append("stale >24h (update checks paused, kill list active)")
     if sm.plugin_catalog_update_count:
         parts.append(f"{sm.plugin_catalog_update_count} update(s) available")
     if sm.plugin_catalog_removed_count:

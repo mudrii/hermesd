@@ -702,7 +702,15 @@ def test_api_runs_issues_no_query_that_selects_an_excluded_column(
     for sql in queries:
         lowered = sql.lower()
         assert "select *" not in lowered, sql
-        assert "fingerprint" not in lowered, sql
+        # Select projection must never carry fingerprint or idempotency_key.
+        # Filtering WHERE fingerprint = 'closed' is permitted for v0.23 closed tombstones.
+        select_clause = lowered.split(" from ", 1)[0]
+        assert "fingerprint" not in select_clause, sql
+        if "fingerprint" in lowered:
+            assert (
+                "fingerprint = 'closed'" in lowered
+                or "coalesce(fingerprint, '') <> 'closed'" in lowered
+            ), sql
         assert "idempotency_key" not in lowered, sql
         # COUNT(DISTINCT scope) is the only place the tenant scope is touched.
         if "scope" in lowered:

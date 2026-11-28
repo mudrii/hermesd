@@ -77,7 +77,7 @@ def test_collect_gateway_lifecycle_drain_and_served_profiles(hermes_home: Path):
     (hermes_home / ".drain_request.json").write_text(
         json.dumps(
             {
-                "requested_at": "2026-07-10T10:00:00Z",
+                "requested_at": datetime.now(UTC).isoformat(),
                 "principal": "nas",
                 "suppress_notification": True,
             }

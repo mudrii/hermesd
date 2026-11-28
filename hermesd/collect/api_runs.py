@@ -92,14 +92,31 @@ def _read_api_runs(
     if not _table_exists(conn, "run_idempotency"):
         return ApiRunReservationsState(db_present=True, db_size_bytes=db_size_bytes)
     columns = _table_columns(conn, "run_idempotency")
-    rows = _reservation_rows(conn, columns)
+    has_fp = "fingerprint" in columns
+    # Synthetic tombstones (fingerprint = 'closed', written by find_or_close in
+    # v0.23) are counted separately and excluded from live reservation stats.
+    # fingerprint is never selected out of SQL.
+    live_where = " WHERE COALESCE(fingerprint, '') <> 'closed'" if has_fp else ""
+    live_and = " AND COALESCE(fingerprint, '') <> 'closed'" if has_fp else ""
+    closed_count = (
+        _count_rows(conn, "SELECT COUNT(*) FROM run_idempotency WHERE fingerprint = 'closed'")
+        if has_fp
+        else 0
+    )
+    reservation_count = (
+        _count_rows(conn, f"SELECT COUNT(*) FROM run_idempotency{live_where}")
+        if has_fp
+        else _table_count(conn, "run_idempotency")
+    )
+    rows = _reservation_rows(conn, columns, live_where=live_where)
     return ApiRunReservationsState(
         db_present=True,
         db_size_bytes=db_size_bytes,
-        reservation_count=_table_count(conn, "run_idempotency"),
+        reservation_count=reservation_count,
+        closed_tombstone_count=closed_count,
         # The tenant scope is counted, never carried.
         scope_count=(
-            _count_rows(conn, "SELECT COUNT(DISTINCT scope) FROM run_idempotency")
+            _count_rows(conn, f"SELECT COUNT(DISTINCT scope) FROM run_idempotency{live_where}")
             if "scope" in columns
             else 0
         ),
@@ -111,13 +128,13 @@ def _read_api_runs(
             conn,
             columns,
             "acknowledged_at",
-            "SELECT COUNT(*) FROM run_idempotency WHERE COALESCE(acknowledged_at, 0) > 0",
+            f"SELECT COUNT(*) FROM run_idempotency WHERE COALESCE(acknowledged_at, 0) > 0{live_and}",
         ),
         owner_recorded_count=_gated_count(
             conn,
             columns,
             "owner_pid",
-            "SELECT COUNT(*) FROM run_idempotency WHERE COALESCE(owner_pid, 0) > 0",
+            f"SELECT COUNT(*) FROM run_idempotency WHERE COALESCE(owner_pid, 0) > 0{live_and}",
         ),
         # Rows past retention_until can remain until a later request triggers
         # upstream's opportunistic pruning.
@@ -126,31 +143,33 @@ def _read_api_runs(
             columns,
             "retention_until",
             "SELECT COUNT(*) FROM run_idempotency "
-            "WHERE COALESCE(retention_until, 0) > 0 AND retention_until <= ?",
+            f"WHERE COALESCE(retention_until, 0) > 0 AND retention_until <= ?{live_and}",
             (now,),
         ),
         newest_age_seconds=_age_seconds(
-            _scalar_epoch(conn, "SELECT MAX(updated_at) FROM run_idempotency"), now
+            _scalar_epoch(conn, f"SELECT MAX(updated_at) FROM run_idempotency{live_where}"), now
         ),
         oldest_age_seconds=_age_seconds(
             _scalar_epoch(
                 conn,
                 "SELECT MIN(created_at) FROM run_idempotency "
-                "WHERE typeof(created_at) IN ('integer', 'real') AND created_at > 0",
+                f"WHERE typeof(created_at) IN ('integer', 'real') AND created_at > 0{live_and}",
             ),
             now,
         ),
     )
 
 
-def _reservation_rows(conn: sqlite3.Connection, columns: frozenset[str]) -> list[dict[str, Any]]:
+def _reservation_rows(
+    conn: sqlite3.Connection, columns: frozenset[str], *, live_where: str = ""
+) -> list[dict[str, Any]]:
     """The newest rows, one past the display cap so truncation is detectable."""
     selected = _select_columns(columns, _RUN_COLUMNS)
     if "run_id" not in selected:
         return []
     return _query_rows(
         conn,
-        f"SELECT {', '.join(selected)} FROM run_idempotency "
+        f"SELECT {', '.join(selected)} FROM run_idempotency{live_where} "
         "ORDER BY COALESCE(updated_at, 0) DESC, run_id ASC LIMIT ?",
         (MAX_API_RUN_LIST + 1,),
     )

@@ -22,6 +22,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from hermesd.collect.common import _as_list
 from hermesd.collect.redaction import _redact_secret_text, _redact_secret_url
@@ -49,6 +50,15 @@ MAX_PLUGIN_SCAN_DEPTH = 1
 # plugin directory.
 INSTALL_METADATA_NAME = ".install-metadata.json"
 CATALOG_SIDECAR_NAME = ".hermes-catalog.json"
+# Foreign agent-harness plugin directories skipped by upstream plugins_discovery.py:36.
+FOREIGN_HARNESS_DIRS = frozenset(
+    {".claude-plugin", ".codex-plugin", ".cursor-plugin", ".devin-plugin", ".kimi-plugin"}
+)
+# Upstream offline-pin staleness cutoff (plugin_catalog.py:43): past 24h entries are
+# dropped while cached removals remain an indefinite kill list.
+LIVE_CATALOG_MAX_STALE_SECONDS = 24 * 60 * 60
+PLUGIN_CATALOG_MAX_BYTES = 16 * 1024 * 1024
+IN_BOTH_LISTS_REASON = "listed in both plugins.enabled and plugins.disabled — disabled wins"
 
 # The schema a portable Agent Plugin must declare, and the name grammar it must
 # satisfy (agent_plugins.py:16,24,92-99).
@@ -71,6 +81,7 @@ class PluginGate:
 
     activation: PluginActivation
     reason: str = ""
+    in_both_lists: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,7 +164,17 @@ def plugin_name_set(value: object) -> frozenset[str]:
 
 def detect_kind_from_source(source_text: str) -> str:
     """Kind implied by source markers, mirroring upstream's import-free scan."""
-    if "register_memory_provider" in source_text or "MemoryProvider" in source_text:
+    if any(
+        marker in source_text
+        for marker in (
+            "register_memory_provider",
+            "MemoryProvider",
+            "register_cron_scheduler",
+            "CronScheduler",
+            "register_computer_use_provider",
+            "ComputerUseProvider",
+        )
+    ):
         return "exclusive"
     if "register_provider" in source_text and "ProviderProfile" in source_text:
         return "model-provider"
@@ -198,7 +219,11 @@ def gate_plugin(
             PluginActivation.REMOVED, "removed — Relay lifecycle is owned by Hermes core"
         )
     if names & disabled:
-        return PluginGate(PluginActivation.DISABLED, "disabled via config")
+        return PluginGate(
+            PluginActivation.DISABLED,
+            "disabled via config",
+            in_both_lists=bool(names & enabled),
+        )
     if kind == "exclusive":
         return PluginGate(
             PluginActivation.CATEGORY_OWNED,
@@ -345,13 +370,33 @@ def declared_capabilities(value: object) -> tuple[list[str], int]:
 # --------------------------------------------------------------------------
 
 
+_SCP_URL_RE = re.compile(r"^(?:[^@/\s]+@)?([^:/\s]+):(?!//)(.+)$")
+
+
 def normalize_repo(value: object) -> str:
-    """Upstream's repo normalization (``plugin_catalog.py:194-195``): ``.git``/
-    trailing-slash/case insensitive, so a kill-list row cannot be dodged by
-    respelling the URL."""
+    """Canonical ``host/path`` for a repo URL (``plugin_catalog.py:280-297``).
+
+    Scheme, user, ``www.``, ``.git`` and trailing slashes are spelling, not
+    identity — so ``git@github.com:Evil/Bad.git`` matches
+    ``https://github.com/evil/bad``.
+    """
     if not isinstance(value, str):
         return ""
-    return value.strip().rstrip("/").lower().removesuffix(".git")
+    text = value.strip()
+    if not text:
+        return ""
+    scp = _SCP_URL_RE.match(text)
+    if scp:
+        host, path = scp.group(1), scp.group(2)
+    else:
+        try:
+            parts = urlsplit(text) if "://" in text else None
+        except ValueError:
+            parts = None
+        host, path = (parts.hostname or "", parts.path) if parts else ("", text)
+    host = host.lower().removeprefix("www.")
+    path = path.strip("/").lower().removesuffix(".git").rstrip("/")
+    return f"{host}/{path}" if host else path
 
 
 def parse_catalog_cache(
@@ -510,6 +555,38 @@ def install_provenance(entry: object) -> InstallProvenance:
         pinned_revision=revision if entry.get("pinned") is True else "",
         source=_redact_secret_url(str(entry.get("source") or ""))[:_MAX_PROVENANCE_CHARS],
     )
+
+
+def catalog_provenance_from_install(entry: object) -> CatalogProvenance | None:
+    """Authoritative catalog provenance stored on ``.install-metadata.json``.
+
+    Mirrors ``plugins_cmd_catalog.py:162-196``: reads the nested ``catalog``
+    dict first, then legacy top-level ``catalog_name``/``catalog_tier`` fields,
+    ignoring anything inside the plugin directory itself.
+    """
+    if not isinstance(entry, dict):
+        return None
+    block = entry.get("catalog")
+    if isinstance(block, dict):
+        name = block.get("name") or block.get("catalog_name")
+        if isinstance(name, str) and name.strip():
+            return CatalogProvenance(
+                name=name.strip()[:_MAX_PROVENANCE_CHARS],
+                repo=_redact_secret_url(str(block.get("repo") or ""))[:_MAX_PROVENANCE_CHARS],
+                sha=_revision(block.get("sha") or block.get("pin")),
+                tier=_bounded(block.get("tier") or "community", _MAX_TIER_CHARS),
+                installed_at=_bounded(block.get("installed_at"), _MAX_PROVENANCE_CHARS),
+            )
+    legacy_name = entry.get("catalog_name")
+    if isinstance(legacy_name, str) and legacy_name.strip():
+        source = str(entry.get("source") or "").split("#", 1)[0]
+        return CatalogProvenance(
+            name=legacy_name.strip()[:_MAX_PROVENANCE_CHARS],
+            repo=_redact_secret_url(source)[:_MAX_PROVENANCE_CHARS],
+            sha=_revision(entry.get("revision")),
+            tier=_bounded(entry.get("catalog_tier") or "community", _MAX_TIER_CHARS),
+        )
+    return None
 
 
 def catalog_provenance(data: object) -> CatalogProvenance | None:

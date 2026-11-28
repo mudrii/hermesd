@@ -206,6 +206,7 @@ class ServeRestartObligation(BaseModel):
     profile: str = ""
     pid: int = 0
     verified: bool = False
+    managed_restart: bool = False
 
 
 class UpdateReceiptSummary(BaseModel):
@@ -241,14 +242,25 @@ class GatewayState(BaseModel):
     platforms: list[PlatformStatus] = Field(default_factory=list)
     hermes_version: str = ""
     updates_behind: int = 0
+    # True when source-checks/<id>.json reports updateAvailable (including behind == -1).
+    update_available: bool = False
+    update_channel: str = ""
+    update_source_version: str = ""
+    update_ahead_of_release: bool = False
+    update_rollback: bool = False
+    update_held: str = ""
+    update_dirty: bool = False
     active_agents: int = 0
     restart_requested: bool = False
     busy: bool = False
     drainable: bool = False
     drain_active: bool = False
+    drain_stale: bool = False
     drain_requested_at: str = ""
     drain_principal: str = ""
     drain_suppress_notification: bool = False
+    # Profile that launched the live host gateway (from host-gateway.json rendezvous).
+    gateway_launch_profile: str = ""
     served_profiles: list[str] = Field(default_factory=list)
     # Tri-state marker over ``served_profiles``, mirroring upstream's
     # ``recorded_served_profiles()`` (``hermes_cli/gateway_multiplex_served.py:28-38``):
@@ -277,6 +289,9 @@ class GatewayState(BaseModel):
     memory_available_kib: int | None = None
     memory_swap_used_kib: int | None = None
     memory_pressure: str = ""
+    # Heartbeat ``oom`` block (Linux kernel OOM-kill counters).
+    heartbeat_host_oom_kills: int | None = None
+    heartbeat_cgroup_oom_kills: int | None = None
     # Witness armed on the heartbeat that produced loop_health: True when the
     # payload advertised ``loop_tick_socket`` truthy, False when it wrote the key
     # with any other value (the witness could not be armed), and None when the
@@ -292,6 +307,10 @@ class GatewayState(BaseModel):
     # booleans upstream; any other value means the key was never really written.
     prior_unclean_exit: bool = False
     prior_suspected_oom: bool = False
+    prior_oom_kill_seen: bool = False
+    prior_oom_kill_scope: str = ""
+    prior_exit_reason: str = ""
+    prior_host_memory_pressure: str = ""
     # Respawn-storm ledger (gateway-starts.log). The file records one epoch per
     # start; an absent file is NOT evidence of zero restarts, because
     # HERMES_GATEWAY_MAX_STARTS<=0 disables the writer. ``window`` counts starts
@@ -357,6 +376,11 @@ class GatewayState(BaseModel):
     update_runtime_outcomes: dict[str, int] = Field(default_factory=dict)
     update_skip_count: int = 0
     update_skip_names: list[str] = Field(default_factory=list)
+    # Unified pm.receipt (schema=1, kind in sync/update/plugin-check) when it
+    # occupies logs/update_receipts/latest.json.
+    pm_receipt_kind: str = ""
+    pm_receipt_outcome: str = ""
+    pm_receipt_age_seconds: float | None = None
     # Restart history and delivery obligations (state.db)
     gateway_incarnation_count: int = 0
     gateway_restarts_24h: int = 0
@@ -509,6 +533,8 @@ class MigrationState(BaseModel):
     # Intermediate progress, re-read every pass
     multiplex_flag_on: bool = False
     multiplex_flag_retired_off: bool = False
+    standalone_shim: bool = False
+    auto_multiplex_migration_disabled: bool = False
     default_gateway_live: bool = False
     served_recorded: bool = False
 
@@ -1818,6 +1844,8 @@ class PluginInfo(BaseModel):
     catalog_update_available: bool = False
     catalog_removed: bool = False
     catalog_removed_reason: str = ""
+    in_both_lists: bool = False
+    disabled_by_update: bool = False
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -1919,6 +1947,7 @@ class SkillsMemory(BaseModel):
     # not the ``{"entries": [...]}`` object upstream writes).
     plugin_catalog_cache_present: bool = False
     plugin_catalog_cache_usable: bool = False
+    plugin_catalog_cache_stale: bool = False
     plugin_catalog_cache_age_seconds: float | None = None
     plugin_catalog_update_count: int = 0
     plugin_catalog_removed_count: int = 0
@@ -2672,6 +2701,10 @@ class HostedRoomEventKind(StrEnum):
     ROOM_MEMBERS_CHANGED = "room.members_changed"
     ROOM_ACTIVITY = "room.activity"
     ROOM_STOP_REQUESTED = "room.stop_requested"
+    ROOM_CONTEXT_SET = "room.context_set"
+    ROOM_ASSIGNMENT = "room.assignment"
+    ROOM_ROUTED = "room.routed"
+    ROOM_CONTINUED = "room.continued"
     AUTHORITY_CLAIMED = "authority.claimed"
     AUTHORITY_LOST = "authority.lost"
     MEMBER_UNAVAILABLE = "member.unavailable"
@@ -2897,6 +2930,7 @@ class ApiRunReservationsState(BaseModel):
     db_present: bool = False
     db_size_bytes: int = 0
     reservation_count: int = 0
+    closed_tombstone_count: int = 0
     # ``COUNT(DISTINCT scope)``: the tenant scope is counted, never carried.
     scope_count: int = 0
     reservations: list[ApiRunReservation] = Field(default_factory=list)
@@ -3090,6 +3124,7 @@ class OperationsState(BaseModel):
     response_store_present: bool = False
     conversation_count: int = 0
     response_count: int = 0
+    response_idem_count: int = 0
     response_store_size_bytes: int = 0
     verification_db_present: bool = False
     verification_event_count: int = 0

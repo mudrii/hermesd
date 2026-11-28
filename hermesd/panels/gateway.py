@@ -61,6 +61,8 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
         behind = gw.updates_behind or state.version_behind
         if behind > 0:
             lines.append(f" ({behind} behind)", style=theme.ui_warn)
+        elif gw.update_available:
+            lines.append(" (update available)", style=theme.ui_warn)
 
     if gw.platforms:
         lines.append("    ")
@@ -308,8 +310,35 @@ def _status_header(state: DashboardState, theme: Theme) -> Text:
         behind = gw.updates_behind or state.version_behind
         if behind > 0:
             header.append(f"  ({behind} commits behind — run 'hermes update')", style=theme.ui_warn)
+        elif gw.update_available:
+            target = (
+                f" → v{sanitize_terminal_text(gw.update_source_version)}"
+                if gw.update_source_version
+                else ""
+            )
+            header.append(
+                f"  (update available{target} — run 'hermes update')", style=theme.ui_warn
+            )
         else:
             header.append("  (up to date)", style=theme.ui_ok)
+        source_meta: list[str] = []
+        if gw.update_channel:
+            source_meta.append(f"channel {sanitize_terminal_text(gw.update_channel)}")
+        if gw.update_held:
+            source_meta.append(f"held: {sanitize_terminal_text(gw.update_held)}")
+        if gw.update_rollback:
+            source_meta.append("rollback")
+        if gw.update_ahead_of_release:
+            source_meta.append("ahead of release")
+        if gw.update_dirty:
+            source_meta.append("dirty tree")
+        if source_meta:
+            header.append(f"  [{', '.join(source_meta)}]", style=theme.banner_dim)
+    if gw.gateway_launch_profile:
+        header.append(
+            f"\n  Launch profile: {sanitize_terminal_text(gw.gateway_launch_profile)}",
+            style=theme.banner_dim,
+        )
     if gw.active_agents:
         header.append(f"\n  {gw.active_agents} active agents", style=theme.ui_accent)
     if gw.busy:
@@ -320,6 +349,11 @@ def _status_header(state: DashboardState, theme: Theme) -> Text:
         header.append("  ⚠ restart requested", style=theme.ui_warn)
     if gw.drain_active:
         _append_drain(header, gw, theme)
+    elif gw.drain_stale:
+        header.append(
+            "\n  Drain marker: stale (expired >1h or prior boot — ignored by gateway)",
+            style=theme.banner_dim,
+        )
     _append_served_profiles(header, gw, theme)
     if gw.multiplex_standalone_reason:
         header.append("\n  Standalone: ", style=theme.ui_warn)
@@ -645,6 +679,30 @@ def _append_lifecycle(text: Text, gw: GatewayState, theme: Theme) -> None:
         text.append("\n  ⚠ previous exit unclean", style=theme.ui_warn)
     if gw.prior_suspected_oom:
         text.append("\n  ⚠ suspected OOM", style=theme.ui_warn)
+    if gw.prior_oom_kill_seen:
+        scope = (
+            f" ({sanitize_terminal_text(gw.prior_oom_kill_scope)})"
+            if gw.prior_oom_kill_scope
+            else ""
+        )
+        text.append(f"\n  ⚠ kernel OOM kill observed{scope}", style=theme.ui_error)
+    if gw.prior_exit_reason:
+        pressure = (
+            f"  pressure {sanitize_terminal_text(gw.prior_host_memory_pressure)}"
+            if gw.prior_host_memory_pressure
+            else ""
+        )
+        text.append(
+            f"\n  Prior watchdog exit: {sanitize_terminal_text(gw.prior_exit_reason)}{pressure}",
+            style=theme.ui_warn,
+        )
+    if gw.heartbeat_host_oom_kills is not None or gw.heartbeat_cgroup_oom_kills is not None:
+        oom_parts: list[str] = []
+        if gw.heartbeat_cgroup_oom_kills is not None:
+            oom_parts.append(f"cgroup {gw.heartbeat_cgroup_oom_kills}")
+        if gw.heartbeat_host_oom_kills is not None:
+            oom_parts.append(f"host {gw.heartbeat_host_oom_kills}")
+        text.append(f"\n  OOM counters: {' · '.join(oom_parts)}", style=theme.banner_dim)
 
 
 def _exit_diag_text(gw: GatewayState, theme: Theme) -> Text:
@@ -707,10 +765,23 @@ def _updates_section(gw: GatewayState, theme: Theme) -> list[RenderableType]:
         or gw.runtime_code_skew
         or gw.runtime_code_skew_source
         or gw.update_history_failed
+        or gw.pm_receipt_kind
     ):
         return []
     text = Text()
     text.append("\nUpdates\n", style=f"bold {theme.ui_label}")
+    if gw.pm_receipt_kind:
+        pm_age = (
+            f"  {fmt_age_seconds(gw.pm_receipt_age_seconds)} ago"
+            if gw.pm_receipt_age_seconds is not None
+            else ""
+        )
+        text.append("  PM receipt: ", style=theme.ui_label)
+        text.append(
+            f"{sanitize_terminal_text(gw.pm_receipt_kind)}"
+            f" ({_text_or_dash(gw.pm_receipt_outcome)}){pm_age}\n",
+            style=theme.banner_dim,
+        )
     text.append("  Outcome: ", style=theme.ui_label)
     text.append(
         _text_or_dash(gw.last_update_outcome),
@@ -789,9 +860,10 @@ def _restart_backlog_section(gw: GatewayState, theme: Theme) -> list[RenderableT
         )
         for obligation in gw.serve_restart_pending:
             unverified = "" if obligation.verified else " (identity unverified)"
+            mode = " [unit restart]" if obligation.managed_restart else ""
             text.append(
                 f"    {_text_or_dash(obligation.kind)} {_text_or_dash(obligation.profile)}"
-                f" pid {obligation.pid}{unverified}\n",
+                f" pid {obligation.pid}{mode}{unverified}\n",
                 style=theme.banner_dim,
             )
         text.append(
@@ -965,6 +1037,16 @@ def _append_migration_intent(text: Text, mig: MigrationState, theme: Theme) -> N
         f"{recorded} — as recorded in config, an env override is invisible here",
         style=theme.banner_dim,
     )
+    if mig.standalone_shim:
+        text.append(
+            "\n  ⚠ gateway.standalone shim active (temporary compatibility mode)",
+            style=theme.ui_warn,
+        )
+    if mig.auto_multiplex_migration_disabled:
+        text.append(
+            "\n  Auto-migration: opted out via gateway.auto_multiplex_migration: false",
+            style=theme.banner_dim,
+        )
 
 
 def _multiplex_flag_label(mig: MigrationState) -> str:

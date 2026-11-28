@@ -149,6 +149,28 @@ def _manifest_schema_valid(manifest: JsonMapping) -> bool:
     )
 
 
+def _standalone_shim(cfg: JsonMapping) -> bool:
+    """True when ``gateway.standalone`` temporary compatibility shim is enabled."""
+    gateway_section = _as_dict(cfg.get("gateway"))
+    value = gateway_section.get("standalone")
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return value.strip().lower() not in _FALSY_TOKENS and bool(value.strip())
+    return bool(value)
+
+
+def _auto_multiplex_migration_disabled(cfg: JsonMapping) -> bool:
+    """True when ``gateway.auto_multiplex_migration`` explicitly opts out."""
+    gateway_section = _as_dict(cfg.get("gateway"))
+    value = gateway_section.get("auto_multiplex_migration")
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return value.strip().lower() in _FALSY_TOKENS
+    return value is False
+
+
 def _migration_state(
     manifest: JsonMapping,
     *,
@@ -167,6 +189,8 @@ def _migration_state(
     # Retired: parsed, logged and resolved like an unset key at boot
     # (hermes_cli/gateway_multiplex_mode.py:161-191, RETIRED_OPT_OUT_REASON :43-46).
     retired_off = explicit_flag is False
+    standalone_shim = _standalone_shim(cfg)
+    auto_disabled = _auto_multiplex_migration_disabled(cfg)
     gateway_live = gateway.running
     served_recorded = gateway.served_profiles_recorded
     if not manifest:
@@ -174,6 +198,8 @@ def _migration_state(
             manifest_present=True,
             multiplex_flag_on=flag_on,
             multiplex_flag_retired_off=retired_off,
+            standalone_shim=standalone_shim,
+            auto_multiplex_migration_disabled=auto_disabled,
             default_gateway_live=gateway_live,
             served_recorded=served_recorded,
         )
@@ -199,6 +225,8 @@ def _migration_state(
         secondaries_truncated=len(raw_secondaries) > len(retained),
         multiplex_flag_on=flag_on,
         multiplex_flag_retired_off=retired_off,
+        standalone_shim=standalone_shim,
+        auto_multiplex_migration_disabled=auto_disabled,
         default_gateway_live=gateway_live,
         served_recorded=served_recorded,
     )
