@@ -785,19 +785,24 @@ def _read_blocked_scripts(root: Path, home: Path, *, now: float) -> dict[str, An
 def _path_confirmed_gone(path: Path) -> bool:
     """True only when the path is verifiably absent; stat errors keep the entry."""
     try:
-        return not path.exists()
+        return not _exists_strict(path)
     except OSError:
         return False
 
 
-def _memory_file_names(memories_dir: Path) -> list[str]:
+def _memory_file_names(memories_dir: Path, *, root: Path | None = None) -> list[str]:
     """Sorted memory documents, excluding the agent's ``*.lock`` files and dotfiles."""
+    if memories_dir.is_symlink() or (root is not None and not _safe_child_path(memories_dir, root)):
+        return []
     if not memories_dir.is_dir():
         return []
     return sorted(
         path.name
-        for path in memories_dir.iterdir()
-        if path.is_file() and not path.name.startswith(".") and path.suffix != ".lock"
+        for path in islice(memories_dir.iterdir(), _BOUNDED_SCAN_LIMIT)
+        if not path.is_symlink()
+        and path.is_file()
+        and not path.name.startswith(".")
+        and path.suffix != ".lock"
     )
 
 
@@ -902,10 +907,13 @@ class Collector:
         self._loop_tick_strike_pid: int | None = None
         self._log_tail_bytes = max(1, log_tail_bytes)
         self._paths = HermesPaths(hermes_home, profile_name)
+        self._custom_db_factory = db_factory
         if db_factory is None:
             # Wire allowed_root so profile db targets are re-validated against
-            # symlink swaps on every (re)connect, not just at startup.
-            db_factory = functools.partial(HermesDB, allowed_root=self._paths.root_home)
+            # symlink swaps on every (re)connect, not just at startup. Confine
+            # the active profile's state.db strictly to profile_home so a
+            # symlink into a sibling profile is refused.
+            db_factory = functools.partial(HermesDB, allowed_root=self._paths.profile_home)
         self._db_factory = db_factory
         self._db = db_factory(self._paths.profile_path("state.db"))
         self._env = env if env is not None else os.environ
@@ -1864,9 +1872,10 @@ class Collector:
     def _read_json_cached(self, path: Path) -> JsonMapping:
         return self._file_cache.read_json_mapping(path)
 
-    def _read_json_confined(self, path: Path) -> JsonMapping:
-        """Read a JSON mapping under ~/.hermes; a path that escapes reads as absent."""
-        if not _safe_child_path(path, self._paths.root_home):
+    def _read_json_confined(self, path: Path, *, root: Path | None = None) -> JsonMapping:
+        """Read a JSON mapping under ``root`` (default ~/.hermes); escapes read as absent."""
+        confinement = root if root is not None else self._paths.root_home
+        if not _safe_child_path(path, confinement):
             return {}
         return self._read_json_cached(path)
 
@@ -1886,7 +1895,11 @@ class Collector:
         return self._file_cache.read_json_list(path)
 
     def _read_yaml_cached(self) -> JsonMapping:
-        return self._file_cache.read_yaml_mapping(self._paths.shared_path("config.yaml"))
+        # config.yaml is the one shared file explicitly permitted to be a
+        # dotfiles symlink (see tests/test_collector_config.py).
+        return self._file_cache.read_yaml_mapping(
+            self._paths.shared_path("config.yaml"), follow_symlinks=True
+        )
 
     def _read_yaml_reporting_stale(self) -> JsonMapping:
         """Read config.yaml, raising when the file cache had to serve last-good.
@@ -2044,9 +2057,12 @@ class Collector:
             self._paths.shared_path("config.yaml"), self._paths.root_home, start_epoch
         )
 
-    def _read_liveness_json(self, path: Path, had_last_good: bool) -> JsonMapping:
+    def _read_liveness_json(
+        self, path: Path, had_last_good: bool, *, root: Path | None = None
+    ) -> JsonMapping:
         """Read a gateway liveness file, failing the source on a last-good fallback."""
-        if not _safe_child_path(path, self._paths.root_home):
+        confinement = root if root is not None else self._paths.root_home
+        if not _safe_child_path(path, confinement):
             if had_last_good:
                 raise RuntimeError(f"{path.name} became unsafe")
             return {}
@@ -2229,7 +2245,11 @@ class Collector:
         """
         path = self._paths.profile_path("gateway", "dead_targets.json")
         last = self._last_good_by_source.get("dead_targets")
-        data = self._read_liveness_json(path, bool(last is not None and last.dead_target_count))
+        data = self._read_liveness_json(
+            path,
+            bool(last is not None and last.dead_target_count),
+            root=self._paths.profile_home,
+        )
         rows = self._signature_cached("dead_targets", path, lambda: _dead_target_rows(data))
         return gateway.model_copy(update=_dead_target_fields(rows, self._clock()))
 
@@ -2244,7 +2264,9 @@ class Collector:
         path = self._paths.profile_path("gateway", "restart_loop.json")
         last = self._last_good_by_source.get("restart_loop")
         data = self._read_liveness_json(
-            path, bool(last is not None and last.restart_loop_boots_recorded)
+            path,
+            bool(last is not None and last.restart_loop_boots_recorded),
+            root=self._paths.profile_home,
         )
         policy = _restart_loop_policy(self._read_yaml_cached())
         return gateway.model_copy(update=_restart_loop_fields(data, self._clock(), policy))
@@ -2258,7 +2280,9 @@ class Collector:
         path = self._paths.profile_path(".restart_pending.json")
         last = self._last_good_by_source.get("restart_pending")
         data = self._read_liveness_json(
-            path, bool(last is not None and last.restart_notice_pending)
+            path,
+            bool(last is not None and last.restart_notice_pending),
+            root=self._paths.profile_home,
         )
         return gateway.model_copy(update=_restart_notice_fields(data, self._clock()))
 
@@ -2271,7 +2295,7 @@ class Collector:
         another process is not owed; one whose identity cannot be checked still is.
         """
         directory = self._paths.profile_path("serve_restart_pending")
-        root = self._paths.root_home
+        root = self._paths.profile_home
         paths, truncated = _serve_obligation_paths(directory, root)
         rows = [
             row
@@ -2529,7 +2553,10 @@ class Collector:
         reports is one registry's — leases held under other profiles are invisible
         here and a cross-profile capacity picture would need every home read.
         """
-        data = self._read_json_confined(self._paths.profile_path("runtime", "active_sessions.json"))
+        data = self._read_json_confined(
+            self._paths.profile_path("runtime", "active_sessions.json"),
+            root=self._paths.profile_home,
+        )
         entries: list[dict[str, Any]] = []
         total_count = 0
         for raw_entry in _as_list(data.get("entries")):
@@ -2792,7 +2819,11 @@ class Collector:
         # hermes-agent >= 0.21 registers live processes in spawn-ledger.json;
         # processes.json is the legacy (now usually empty) registry.
         ledger_path = self._paths.shared_path("spawn-ledger.json")
-        ledger = self._read_json_list_cached(ledger_path)
+        ledger = (
+            self._read_json_list_cached(ledger_path)
+            if _safe_child_path(ledger_path, self._paths.root_home)
+            else []
+        )
         if self._file_cache.last_read_was_stale(ledger_path):
             raise RuntimeError(f"{ledger_path.name} is unreadable; keeping last-good values")
         if ledger:
@@ -2801,7 +2832,12 @@ class Collector:
                 for entry in ledger
                 if _coerce_int(entry.get("pid")) > 0 or str(entry.get("session_id") or "")
             ]
-        entries = self._read_json_list_cached(self._paths.shared_path("processes.json"))
+        processes_path = self._paths.shared_path("processes.json")
+        entries = (
+            self._read_json_list_cached(processes_path)
+            if _safe_child_path(processes_path, self._paths.root_home)
+            else []
+        )
         return [
             BackgroundProcessInfo(
                 session_id=str(entry.get("session_id") or ""),
@@ -2844,6 +2880,8 @@ class Collector:
         ``background_processes`` source already made.
         """
         ledger_path = self._paths.shared_path("spawn-ledger.json")
+        if not _safe_child_path(ledger_path, self._paths.root_home):
+            return processes
         by_pid = {
             _coerce_int(entry.get("pid")): entry
             for entry in self._read_json_list_cached(ledger_path)
@@ -2928,6 +2966,8 @@ class Collector:
 
     def _session_file_tool_names(self) -> tuple[int, list[str]]:
         sessions_root = self._paths.profile_path("sessions")
+        if not _safe_child_path(sessions_root, self._paths.profile_home):
+            raise OSError("Refusing unsafe sessions directory")
         sessions_index = sessions_root / "sessions.json"
         if sessions_index.is_symlink() or not _path_resolves_under(sessions_index, sessions_root):
             raise OSError("Refusing unsafe sessions index")
@@ -3152,7 +3192,7 @@ class Collector:
         cron_cfg = _as_dict(cfg.get("cron"))
         tick_path = self._paths.shared_path("cron", ".tick.lock")
         last_tick: float | None = None
-        if tick_path.exists():
+        if _safe_child_path(tick_path, self._paths.root_home) and tick_path.exists():
             try:
                 mtime = tick_path.stat().st_mtime
                 last_tick = max(0.0, self._clock() - mtime)
@@ -3162,9 +3202,14 @@ class Collector:
         jobs: list[CronJob] = []
         error_count = 0
         now = self._clock()
-        data = self._read_json_reporting_stale(self._paths.shared_path("cron", "jobs.json"))
+        jobs_path = self._paths.shared_path("cron", "jobs.json")
+        data = (
+            self._read_json_reporting_stale(jobs_path)
+            if _safe_child_path(jobs_path, self._paths.root_home)
+            else {}
+        )
         if data:
-            directory = self._read_json_cached(self._paths.shared_path("channel_directory.json"))
+            directory = self._read_json_confined(self._paths.shared_path("channel_directory.json"))
             for j in _as_list(data.get("jobs")):
                 if not isinstance(j, dict):
                     continue
@@ -3371,10 +3416,15 @@ class Collector:
         return CronRecoveryState(ledgers=ledgers)
 
     def _collect_channels(self, gateway: GatewayState) -> ChannelDirectoryState:
-        directory = self._read_json_reporting_stale(
-            self._paths.shared_path("channel_directory.json")
+        directory_path = self._paths.shared_path("channel_directory.json")
+        directory = (
+            self._read_json_reporting_stale(directory_path)
+            if _safe_child_path(directory_path, self._paths.root_home)
+            else {}
         )
-        aliases = _as_dict(self._read_json_cached(self._paths.shared_path("channel_aliases.json")))
+        aliases = _as_dict(
+            self._read_json_confined(self._paths.shared_path("channel_aliases.json"))
+        )
         platforms = _as_dict(directory.get("platforms"))
         gateway_states = {platform.name: platform.state for platform in gateway.platforms}
         missing_platforms = sorted(name for name in gateway_states if name not in platforms)
@@ -4197,8 +4247,9 @@ class Collector:
     def _collect_curator(self) -> CuratorRun:
         # Read the scheduler state and curator config once for the whole pass;
         # both the no-run fallback and the populated run apply the same overlay.
-        scheduler_state = self._read_json_cached(
-            self._paths.profile_path("skills", ".curator_state")
+        scheduler_state = self._read_json_confined(
+            self._paths.profile_path("skills", ".curator_state"),
+            root=self._paths.profile_home,
         )
         curator_cfg = _as_dict(self._read_yaml_reporting_stale().get("curator"))
         stale_days, archive_days, thresholds_customized = _curator_thresholds(curator_cfg)
@@ -4207,7 +4258,10 @@ class Collector:
         # selected profile's library, while the thresholds themselves are the
         # ROOT config's curator overrides — the existing mixed `curator` row.
         hygiene = _skill_curation_hygiene(
-            self._read_json_cached(self._paths.profile_path("skills", ".usage.json")),
+            self._read_json_confined(
+                self._paths.profile_path("skills", ".usage.json"),
+                root=self._paths.profile_home,
+            ),
             now=self._clock(),
             stale_after_days=stale_days,
             archive_after_days=archive_days,
@@ -4306,7 +4360,7 @@ class Collector:
         ``O_EXCL`` claim taken over after an hour) — so they are PROFILE-scoped.
         """
         skills = self._paths.profile_path("skills")
-        root = self._paths.root_home
+        root = self._paths.profile_home
         suppressed = skills / ".curator_suppressed"
         ledger = skills / ".curator_ledger.jsonl"
         claim = skills / ".locks" / "curator-run"
@@ -4364,6 +4418,8 @@ class Collector:
         summaries = []
         for cache_name in cache_names:
             path = self._paths.shared_path(cache_name)
+            if not _safe_child_path(path, self._paths.root_home):
+                continue
             data = self._read_json_cached(path)
             if not data and not path.exists():
                 continue
@@ -4418,9 +4474,10 @@ class Collector:
         categories: set[str] = set()
         skills: list[SkillInfo] = []
         skills_dir = self._paths.profile_path("skills")
+        profile_home = self._paths.profile_home
 
         # Build skill list from actual directory structure (authoritative)
-        for entry in _skill_entries(skills_dir):
+        for entry in _skill_entries(skills_dir, root=profile_home):
             if entry.category:
                 categories.add(entry.category)
             # The description lookup joins its first argument as a relative
@@ -4429,11 +4486,12 @@ class Collector:
             skills.append(SkillInfo(name=entry.name, category=entry.category, description=desc))
 
         mem_dir = self._paths.profile_path("memories")
-        mem_count = len(_memory_file_names(mem_dir))
+        mem_count = len(_memory_file_names(mem_dir, root=profile_home))
 
-        auth_data = self._read_json_cached(self._paths.shared_path("auth.json"))
+        auth_data = self._read_json_confined(self._paths.shared_path("auth.json"))
         cfg = self._read_yaml_reporting_stale()
         boot_md = self._paths.shared_path("BOOT.md")
+        boot_safe = _safe_child_path(boot_md, self._paths.root_home)
         providers = self._collect_providers(auth_data)
         plugins, plugin_scan_truncated = self._collect_plugins(cfg)
         return SkillsMemory(
@@ -4446,8 +4504,8 @@ class Collector:
             plugins=plugins,
             plugin_scan_truncated=plugin_scan_truncated,
             mcp_servers=self._collect_mcp_servers(cfg),
-            boot_md_present=boot_md.exists(),
-            boot_md_mtime=_mtime(boot_md),
+            boot_md_present=boot_safe and boot_md.exists(),
+            boot_md_mtime=_mtime(boot_md) if boot_safe else None,
             skills=skills,
         )
 
@@ -4493,15 +4551,16 @@ class Collector:
         memory_cfg = _as_dict(cfg.get("memory"))
         memories_dir = self._paths.profile_path("memories")
         soul_path = self._paths.profile_path("SOUL.md")
-        root = self._paths.root_home
+        root = self._paths.profile_home
 
-        memory_files = _memory_file_names(memories_dir)
+        memory_files = _memory_file_names(memories_dir, root=root)
         memory_md = memories_dir / "MEMORY.md"
         user_md = memories_dir / "USER.md"
         learning_summary = _learning_summary(
             self._paths.profile_path("skills"),
-            self._read_json_cached(self._paths.profile_path("skills", ".usage.json")),
+            self._read_json_confined(self._paths.profile_path("skills", ".usage.json"), root=root),
             frontmatter=self._cached_frontmatter,
+            root=root,
         )
 
         return MemoryOverview(
@@ -4509,7 +4568,7 @@ class Collector:
             memory_file_count=len(memory_files),
             memory_word_count=self._cached_word_count(memory_md, root),
             user_word_count=self._cached_word_count(user_md, root),
-            soul_size_bytes=_file_size(soul_path),
+            soul_size_bytes=_file_size(soul_path) if _safe_child_path(soul_path, root) else 0,
             soul_excerpt=self._cached_soul_excerpt(soul_path, root),
             memory_files=memory_files,
             skill_usage_count=learning_summary["used"],
@@ -4564,7 +4623,7 @@ class Collector:
         accepts a symlinked ``plugin.json`` — a symlinked manifest is refused.
         """
         plugins_dir = self._paths.shared_path("plugins")
-        if not plugins_dir.is_dir():
+        if not _safe_child_path(plugins_dir, self._paths.root_home) or not plugins_dir.is_dir():
             return [], False
 
         plugins_cfg = _as_dict(cfg.get("plugins"))
@@ -4608,7 +4667,7 @@ class Collector:
         quarantined directories. Names inside the lock are not surfaced.
         """
         hub = self._paths.profile_path("skills", ".hub")
-        root = self._paths.root_home
+        root = self._paths.profile_home
         lock = hub / "lock.json"
         quarantine = hub / "quarantine"
         for path in (lock, quarantine):
@@ -4644,7 +4703,7 @@ class Collector:
         legacy = self._paths.profile_path("pairing")
         modern = self._paths.profile_path("platforms", "pairing")
         for path in (legacy, modern):
-            if not _safe_or_absent_child_path(path, self._paths.root_home):
+            if not _safe_or_absent_child_path(path, self._paths.profile_home):
                 raise RuntimeError(f"unsafe pairing directory: {path.name}")
         if _exists_strict(legacy) and legacy.is_dir() and any(islice(legacy.iterdir(), 1)):
             return legacy
@@ -4675,7 +4734,7 @@ class Collector:
     def _with_webhook_subscriptions(self, current: IntegrationsState) -> IntegrationsState:
         """Route names and enabled counts (``hermes_cli/webhook.py:18-35``, PROFILE)."""
         path = self._paths.profile_path("webhook_subscriptions.json")
-        if not _safe_or_absent_child_path(path, self._paths.root_home):
+        if not _safe_or_absent_child_path(path, self._paths.profile_home):
             raise RuntimeError("unsafe webhook_subscriptions.json")
         present = _exists_strict(path)
         subscriptions = self._read_json_reporting_stale(path) if present else {}
@@ -4691,7 +4750,7 @@ class Collector:
         The readout is reused until the db or its WAL changes.
         """
         path = self._paths.profile_path("telemetry", "shared_metrics", "metrics.sqlite3")
-        if not _safe_or_absent_child_path(path, self._paths.root_home):
+        if not _safe_or_absent_child_path(path, self._paths.profile_home):
             raise RuntimeError("unsafe shared metrics database")
         if not _exists_strict(path):
             self._shared_metrics_cache = None
@@ -4715,7 +4774,7 @@ class Collector:
         holds = []
         for name in RATE_LIMIT_NAMES:
             path = self._paths.profile_path("rate_limits", f"{name}.json")
-            if not _safe_or_absent_child_path(path, self._paths.root_home):
+            if not _safe_or_absent_child_path(path, self._paths.profile_home):
                 raise RuntimeError(f"unsafe rate limit file: {path.name}")
             if not _exists_strict(path):
                 continue
@@ -5085,13 +5144,16 @@ class Collector:
     def _read_skill_description(self, category: str, name: str) -> str:
         """Read the description from a skill's SKILL.md frontmatter."""
         skills_dir = self._paths.profile_path("skills")
+        profile_home = self._paths.profile_home
+        if not _safe_child_path(skills_dir, profile_home):
+            return ""
         # ``category`` may be empty (flat skill) or a nested relative path;
         # see _skill_entries for the enumeration rules.
         skill_md = skills_dir / category / name / "SKILL.md"
         return self._signature_cached(
             "skill_desc",
             skill_md,
-            lambda: _skill_description(skill_md, skills_dir),
+            lambda: _skill_description(skill_md, profile_home),
         )
 
     def _collect_providers(self, data: dict[str, Any]) -> list[ProviderInfo]:
@@ -5398,7 +5460,11 @@ class Collector:
             return cached[1]
         if cached is not None and signature is None:
             return cached[1]
-        db = self._db_factory(db_path)
+        db = (
+            self._custom_db_factory(db_path)
+            if self._custom_db_factory is not None
+            else HermesDB(db_path, allowed_root=db_path.parent)
+        )
         try:
             session_count = db.read_session_count()
             if getattr(db, "last_read_session_count_stale", False):
@@ -5413,9 +5479,10 @@ class Collector:
     ) -> LogStream:
         key = str(path)
         # Each stream is confined to the home that owns it: a profile log that
-        # resolves elsewhere under the root is outside the profile's scope.
+        # resolves elsewhere under the root is outside the profile's scope, and
+        # an in-home symlink (e.g. logs/agent.log -> ../.env) must be refused.
         home = self._paths.profile_home if scope is SourceScope.PROFILE else self._paths.root_home
-        if not _path_resolves_under(path, home) or not path.exists():
+        if not _safe_child_path(path, home) or not path.exists():
             return LogStream(
                 name=name, path=path.name, scope=scope, lines=self._log_cache.get(key, [])
             )
@@ -5534,7 +5601,7 @@ class Collector:
         ``DashboardState.version_behind``: the gateway copy exists only when
         gateway_state.json does, so the panels fall back to this one.
         """
-        data = self._read_json_cached(self._paths.shared_path(".update_check"))
+        data = self._read_json_confined(self._paths.shared_path(".update_check"))
         return _coerce_int(data.get("behind"))
 
     def _collect_skin(self) -> str:

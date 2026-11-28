@@ -17,7 +17,12 @@ from hermesd.collect.common import (
     _exists_strict,
     _optional_epoch,
 )
-from hermesd.db import _SQLITE_TIMEOUT_SECONDS, readonly_sqlite_uri, snapshot_wal_database
+from hermesd.db import (
+    _SQLITE_TIMEOUT_SECONDS,
+    _assert_regular_sqlite_file,
+    readonly_sqlite_uri,
+    snapshot_wal_database,
+)
 
 
 def _snapshot_wal_if_present(
@@ -50,6 +55,7 @@ def _connect_resolved_sqlite(read_path: Path, *, immutable: bool) -> Iterator[sq
     snapshot check on it again would copy it a second time. Callers that hold
     the shared snapshot (one copy per refresh, several readers) open it here.
     """
+    _assert_regular_sqlite_file(read_path)
     conn = sqlite3.connect(
         readonly_sqlite_uri(read_path, immutable=immutable),
         uri=True,
@@ -76,6 +82,7 @@ def _connect_readonly_sqlite(
         with _connect_resolved_sqlite(db_path, immutable=False) as resolved_conn:
             yield resolved_conn
         return
+    _assert_regular_sqlite_file(db_path)
     entry = _SNAPSHOTS.acquire(db_path)
     if entry is None:
         with _connect_resolved_sqlite(db_path, immutable=True) as conn:

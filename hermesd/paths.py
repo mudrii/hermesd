@@ -47,8 +47,13 @@ class HermesPaths:
         root_home = self.root_home.resolve(strict=False)
         if profiles_path.is_symlink() or not profiles_home.is_relative_to(root_home):
             raise ValueError("Invalid profiles directory")
-        profile_home = (profiles_home / self.profile_name).resolve(strict=False)
-        if not profile_home.is_relative_to(profiles_home):
+        profile_path = profiles_path / self.profile_name
+        profile_home = profile_path.resolve(strict=False)
+        if (
+            profile_path.is_symlink()
+            or profile_home == profiles_home
+            or not profile_home.is_relative_to(profiles_home)
+        ):
             raise ValueError(f"Invalid profile name '{self.profile_name}'")
         if not profile_home.is_dir():
             raise ValueError(f"Profile '{self.profile_name}' does not exist")
@@ -87,7 +92,9 @@ class HermesPaths:
         profile_home = profile_path.resolve(strict=False)
         if (
             profiles_path.is_symlink()
+            or profile_path.is_symlink()
             or not profiles_home.is_relative_to(root_home)
+            or profile_home == profiles_home
             or not profile_home.is_relative_to(profiles_home)
         ):
             raise ValueError(f"Profile '{self.profile_name}' escaped profiles directory")

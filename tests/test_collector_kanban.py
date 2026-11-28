@@ -680,14 +680,14 @@ def test_kanban_skips_board_when_wal_snapshot_fails(
     (broken_dir / "kanban.db-wal").write_bytes(b"wal")
     conn.close()
 
-    real_copy2 = db_module.shutil.copy2
+    real_copy = db_module._copy_regular_file
 
-    def flaky_copy2(src, dst, *args, **kwargs):
+    def flaky_copy(src: Path, dst: Path) -> None:
         if "broken" in str(src):
             raise FileNotFoundError("wal vanished mid-copy")
-        return real_copy2(src, dst, *args, **kwargs)
+        real_copy(src, dst)
 
-    monkeypatch.setattr(db_module.shutil, "copy2", flaky_copy2)
+    monkeypatch.setattr(db_module, "_copy_regular_file", flaky_copy)
 
     c = Collector(hermes_home)
     try:

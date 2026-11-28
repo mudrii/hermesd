@@ -82,13 +82,13 @@ class LastGoodFileCache:
             default_factory=list,
         )
 
-    def read_yaml_mapping(self, path: Path) -> JsonMapping:
+    def read_yaml_mapping(self, path: Path, *, follow_symlinks: bool = False) -> JsonMapping:
         return self._cached_read(
             path,
             signatures=self._yaml_signatures,
             values=self._yaml_values,
             bad_signatures=self._yaml_bad_signatures,
-            load=lambda: _load_yaml(path),
+            load=lambda: _load_yaml(path, follow_symlinks=follow_symlinks),
             # Deeply nested YAML exhausts the recursive composer the same way.
             load_errors=(OSError, UnicodeError, yaml.YAMLError, RecursionError),
             is_valid=_is_json_mapping,
@@ -191,10 +191,10 @@ def _is_json_object_list(value: object) -> TypeGuard[JsonObjectList]:
     return isinstance(value, list) and all(isinstance(entry, dict) for entry in value)
 
 
-def _read_capped(path: Path) -> str:
+def _read_capped(path: Path, *, follow_symlinks: bool = False) -> str:
     # The stat-based size check races with a growing or swapped file, so the
     # read itself is capped and anything past the cap is never decoded/parsed.
-    with _open_regular_file(path) as handle:
+    with _open_regular_file(path, follow_symlinks=follow_symlinks) as handle:
         data = handle.read(_MAX_PARSED_FILE_BYTES + 1)
     if len(data) > _MAX_PARSED_FILE_BYTES:
         raise _OversizedFileError(f"{path} grew past {_MAX_PARSED_FILE_BYTES} bytes")
@@ -205,8 +205,10 @@ def _load_json(path: Path) -> object:
     return json.loads(_read_capped(path))
 
 
-def _load_yaml(path: Path) -> object:
-    return _empty_yaml_as_mapping(yaml.safe_load(_read_capped(path)))
+def _load_yaml(path: Path, *, follow_symlinks: bool = False) -> object:
+    return _empty_yaml_as_mapping(
+        yaml.safe_load(_read_capped(path, follow_symlinks=follow_symlinks))
+    )
 
 
 def _empty_yaml_as_mapping(document: object) -> object:

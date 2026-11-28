@@ -8,6 +8,7 @@ import functools
 import json
 import math
 import os
+import re
 import shlex
 import sqlite3
 from collections.abc import Callable, Mapping
@@ -29,6 +30,7 @@ from hermesd.collect.common import (
     _iso_to_epoch,
     _json_object_capped,
     _mtime,
+    _open_regular_file,
     _optional_int,
     _path_resolves_under,
     _read_tail_text,
@@ -350,6 +352,9 @@ def _state_meta_entries(conn: sqlite3.Connection) -> dict[str, str]:
     return {str(row.get("key") or ""): str(row.get("value") or "") for row in rows}
 
 
+_SAFE_SQL_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
 def _read_schema_version(conn: sqlite3.Connection) -> int:
     """Max integer in schema_version's version-like column, 0 when the table is
     absent; once the table exists, introspection/read errors propagate so the
@@ -359,11 +364,11 @@ def _read_schema_version(conn: sqlite3.Connection) -> int:
     best = 0
     columns = [str(row[1] or "") for row in conn.execute("PRAGMA table_info(schema_version)")]
     for column in columns:
-        if "version" not in column.lower():
+        if "version" not in column.lower() or not _SAFE_SQL_IDENTIFIER_RE.match(column):
             continue
-        # Identifier comes from PRAGMA output, not from user input.
+        escaped = column.replace('"', '""')
         row = conn.execute(
-            f'SELECT MAX(CAST("{column}" AS INTEGER)) FROM schema_version'
+            f'SELECT MAX(CAST("{escaped}" AS INTEGER)) FROM schema_version'
         ).fetchone()
         best = max(best, int(row[0] or 0) if row is not None else 0)
     return best
@@ -1259,10 +1264,10 @@ def _read_journal_mode(path: Path) -> tuple[str, str]:
     drop one.
     """
     try:
-        with path.open("rb") as handle:
+        with _open_regular_file(path) as handle:
             header = handle.read(20)
     except OSError as exc:
-        return "", exc.strerror or type(exc).__name__
+        return "", exc.strerror or str(exc) or type(exc).__name__
     if not header:
         return "", "file is empty"
     if len(header) < 20 or not header.startswith(_SQLITE_HEADER_MAGIC):

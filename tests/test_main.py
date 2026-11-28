@@ -1248,3 +1248,38 @@ def test_snapshot_file_guard_matches_home_by_identity(tmp_path: Path):
 
 def test_snapshot_file_guard_missing_home_is_not_a_match(tmp_path: Path):
     assert _snapshot_file_inside_hermes_home(tmp_path / "out.txt", tmp_path / "gone") is False
+
+
+def test_main_rejects_symlinked_snapshot_file_outside_hermes_home(
+    populated_hermes_home: Path,
+    tmp_path: Path,
+    capsys,
+):
+    """A symlinked --snapshot-file outside ~/.hermes must be refused without overwriting target."""
+    victim = tmp_path / "victim.txt"
+    victim.write_text("original-content", encoding="utf-8")
+    link = tmp_path / "snapshot.link"
+    link.symlink_to(victim)
+
+    with pytest.raises(SystemExit) as exc_info:
+        main(
+            [
+                "--hermes-home",
+                str(populated_hermes_home),
+                "--snapshot-file",
+                str(link),
+                "--no-color",
+            ]
+        )
+
+    assert exc_info.value.code == 1
+    assert "must not be a symlink" in capsys.readouterr().err
+    assert victim.read_text(encoding="utf-8") == "original-content"
+
+
+def test_write_snapshot_file_always_uses_utf8(tmp_path: Path):
+    from hermesd.__main__ import _write_snapshot_file
+
+    target = tmp_path / "utf8.txt"
+    _write_snapshot_file(target, "caduceus \u2695 status")
+    assert target.read_text(encoding="utf-8") == "caduceus \u2695 status"

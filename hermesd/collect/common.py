@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import threading
 import time
 from datetime import UTC, datetime
 from itertools import islice
@@ -69,9 +70,7 @@ def _age_seconds(epoch: float | None, now: float) -> float | None:
 
 def _today_epoch(now: float) -> float:
     """Epoch seconds of local midnight on the day containing `now`."""
-    import datetime
-
-    moment = datetime.datetime.fromtimestamp(now)
+    moment = datetime.fromtimestamp(now)
     midnight = moment.replace(hour=0, minute=0, second=0, microsecond=0)
     return midnight.timestamp()
 
@@ -88,17 +87,21 @@ def _file_size(path: Path) -> int:
         return 0
 
 
-def _open_regular_file(path: Path) -> BinaryIO:
-    """Open path read-only, refusing FIFOs, devices and directories.
+def _open_regular_file(path: Path, *, follow_symlinks: bool = False) -> BinaryIO:
+    """Open path read-only, refusing FIFOs, devices, directories, and symlinks by default.
 
     Opening a FIFO that has no writer blocks forever, which would hang the
     collector thread. A stat-then-open pre-check would leave a race — the path
-    can be swapped for a FIFO between the check and the open — so the
-    descriptor is opened nonblocking (O_NONBLOCK is a no-op on regular files)
-    and the opened descriptor itself is validated as a regular file: the
-    fstat is the only check, with no gap to race.
+    can be swapped for a FIFO or symlink between the check and the open — so
+    the descriptor is opened nonblocking (and ``O_NOFOLLOW`` unless
+    ``follow_symlinks=True``, which is reserved for dotfiles-symlinked
+    ``config.yaml``) and the opened descriptor itself is validated as a regular
+    file: the fstat is the only check, with no gap to race.
     """
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if not follow_symlinks:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
     try:
         is_regular = S_ISREG(os.fstat(fd).st_mode)
     except BaseException:
@@ -144,10 +147,14 @@ def _read_text_capped_strict(path: Path, root: Path | None = None) -> str:
 
 
 def _safe_capped_file(path: Path, root: Path) -> bool:
-    """True when path is a non-symlinked file under root within the byte cap."""
+    """True when path is an existing non-symlinked regular file under root within the byte cap."""
     if path.is_symlink() or not _path_resolves_under(path, root):
         return False
-    return _file_size(path) <= _MAX_TEXT_READ_BYTES
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return S_ISREG(st.st_mode) and st.st_size <= _MAX_TEXT_READ_BYTES
 
 
 def _exists_strict(path: Path) -> bool:
@@ -234,25 +241,31 @@ def _db_source_signature(db_path: Path) -> _DbSourceSignature | None:
 
 # Confinement roots (the Hermes home, a profile home) are checked ~200 times a
 # refresh but almost never move. Their resolution is cached per root, keyed on
-# the root's own lstat so re-pointing a symlinked home is noticed at once.
-_ROOT_RESOLVE_CACHE: dict[str, tuple[tuple[int, int, int], Path]] = {}
+# the lstat chain of the root and its ancestors so re-pointing either the root
+# or an ancestor symlink is noticed at once, and synchronized across threads.
+_ROOT_RESOLVE_LOCK = threading.Lock()
+_ROOT_RESOLVE_CACHE: dict[str, tuple[tuple[tuple[int, int, int], ...], Path]] = {}
 _ROOT_RESOLVE_CACHE_LIMIT = 64
 
 
 def _resolved_root(root: Path) -> Path:
     try:
-        stat = os.lstat(root)
+        signature = tuple(
+            (st.st_ino, st.st_dev, st.st_mtime_ns)
+            for st in (os.lstat(ancestor) for ancestor in (root, *root.parents))
+        )
     except OSError:
         return root.resolve(strict=False)
     key = str(root)
-    signature = (stat.st_ino, stat.st_dev, stat.st_mtime_ns)
-    cached = _ROOT_RESOLVE_CACHE.get(key)
-    if cached is not None and cached[0] == signature:
-        return cached[1]
+    with _ROOT_RESOLVE_LOCK:
+        cached = _ROOT_RESOLVE_CACHE.get(key)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
     resolved = root.resolve(strict=False)
-    if len(_ROOT_RESOLVE_CACHE) >= _ROOT_RESOLVE_CACHE_LIMIT:
-        _ROOT_RESOLVE_CACHE.clear()
-    _ROOT_RESOLVE_CACHE[key] = (signature, resolved)
+    with _ROOT_RESOLVE_LOCK:
+        if len(_ROOT_RESOLVE_CACHE) >= _ROOT_RESOLVE_CACHE_LIMIT:
+            _ROOT_RESOLVE_CACHE.clear()
+        _ROOT_RESOLVE_CACHE[key] = (signature, resolved)
     return resolved
 
 
@@ -270,9 +283,11 @@ def _safe_child_path(path: Path, root: Path) -> bool:
 
 
 def _safe_or_absent_child_path(path: Path, root: Path) -> bool:
-    if path.is_symlink():
+    if path.is_symlink() or not _path_resolves_under(path, root):
         return False
-    return not path.exists() or _path_resolves_under(path, root)
+    # Propagate EACCES (Python 3.14 Path.exists() would swallow it); absence is safe.
+    _exists_strict(path)
+    return True
 
 
 def _len_if_sized(value: object) -> int:

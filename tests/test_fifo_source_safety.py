@@ -229,6 +229,49 @@ def _scenario_marker_swapped_for_fifo_mid_open(home: Path) -> None:
     assert "cron" in state.health.failed_sources
 
 
+def _scenario_sqlite_db_fifo(home: Path) -> None:
+    """FIFOs at SQLite DB and journal-mode probe points must fail immediately, not block."""
+    from hermesd.collect.operations import _read_journal_mode
+    from hermesd.collect.sqlite_util import _connect_readonly_sqlite
+    from hermesd.db import HermesDB
+
+    fifo_state = home / "state.db"
+    os.mkfifo(fifo_state)
+    db = HermesDB(fifo_state, allowed_root=home)
+    try:
+        assert db.read_sessions() == []
+        assert db.last_read_sessions_stale is True
+    finally:
+        db.close()
+
+    fifo_other = home / "response_store.db"
+    os.mkfifo(fifo_other)
+    try:
+        with _connect_readonly_sqlite(fifo_other):
+            raise AssertionError("expected OSError for FIFO SQLite db")
+    except OSError:
+        pass
+
+    mode, err = _read_journal_mode(fifo_other)
+    assert mode == ""
+    assert err
+
+
+def _scenario_wal_sidecar_fifo(home: Path) -> None:
+    """A FIFO -wal sidecar must be rejected without blocking."""
+    from hermesd.db import snapshot_wal_database
+
+    db_path = home / "state.db"
+    db_path.write_bytes(b"SQLite format 3\x00" + b"\x00" * 84)
+    os.mkfifo(home / "state.db-wal")
+    try:
+        snapshot_dir, _ = snapshot_wal_database(db_path, prefix="hermesd-fifo-")
+    except OSError:
+        return
+    snapshot_dir.cleanup()
+    raise AssertionError("expected OSError for FIFO -wal sidecar")
+
+
 _SCENARIOS = {
     "cron-catch-up-fifo": _scenario_cron_catch_up_fifo,
     "cron-ticker-fifo": _scenario_cron_ticker_fifo,
@@ -236,6 +279,8 @@ _SCENARIOS = {
     "pyproject-version-fifo": _scenario_pyproject_version_fifo,
     "strict-reader-fifo": _scenario_strict_reader_refuses_fifo,
     "swap-mid-open": _scenario_marker_swapped_for_fifo_mid_open,
+    "sqlite-db-fifo": _scenario_sqlite_db_fifo,
+    "wal-sidecar-fifo": _scenario_wal_sidecar_fifo,
 }
 
 

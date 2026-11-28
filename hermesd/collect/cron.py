@@ -11,7 +11,7 @@ import sqlite3
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from itertools import islice
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any
 
 from hermesd.collect.common import (
@@ -119,12 +119,19 @@ def _latest_cron_output_file(
     stop_at: Path | None = None,
 ) -> Path | None:
     """Locate the newest cron output file for job_id without reading it."""
-    if not job_id:
+    if not job_id or job_id in {".", ".."} or PurePath(job_id).name != job_id:
+        return None
+    if output_root.is_symlink():
+        return None
+    if stop_at is not None and not _safe_child_path(output_root, stop_at):
         return None
     job_output_dir = output_root / job_id
-    output_root_escaped = stop_at is not None and not _path_resolves_under(output_root, stop_at)
-    job_output_dir_escaped = not _path_resolves_under(job_output_dir, output_root)
-    if output_root_escaped or job_output_dir_escaped or not job_output_dir.is_dir():
+    if not _safe_child_path(job_output_dir, output_root):
+        return None
+    try:
+        if not job_output_dir.is_dir():
+            return None
+    except OSError:
         return None
     files = []
     for path in _newest_named_outputs(job_output_dir):
@@ -184,8 +191,14 @@ def _tail_latest_cron_output(
     *,
     stop_at: Path | None = None,
 ) -> list[LogLine]:
-    output_root_escaped = stop_at is not None and not _path_resolves_under(output_root, stop_at)
-    if output_root_escaped or not output_root.is_dir():
+    if output_root.is_symlink():
+        return []
+    if stop_at is not None and not _safe_child_path(output_root, stop_at):
+        return []
+    try:
+        if not output_root.is_dir():
+            return []
+    except OSError:
         return []
     latest_file: Path | None = None
     latest_mtime = 0.0
@@ -194,7 +207,10 @@ def _tail_latest_cron_output(
     except OSError:
         return []
     for job_dir in job_dirs:
-        if job_dir.is_symlink() or not job_dir.is_dir():
+        try:
+            if job_dir.is_symlink() or not job_dir.is_dir():
+                continue
+        except OSError:
             continue
         for path in _newest_named_outputs(job_dir):
             try:

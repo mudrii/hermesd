@@ -21,6 +21,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
+from stat import S_ISSOCK
 from typing import Any
 
 from hermesd.collect.common import (
@@ -610,8 +611,10 @@ def _default_loop_tick_probe(
         address: tuple[str, int] | str = ("127.0.0.1", tcp_port)
     else:
         node = home / "state" / f"gateway.loop-tick.{pid}.sock"
+        if not _safe_child_path(node, home):
+            return None
         try:
-            if not node.is_socket():
+            if not S_ISSOCK(os.lstat(node).st_mode):
                 return None
         except OSError:
             return None

@@ -169,6 +169,7 @@ def _write_snapshot_file(output_path: Path, snapshot_text: str) -> None:
     try:
         with tempfile.NamedTemporaryFile(
             mode="w",
+            encoding="utf-8",
             dir=output_path.parent,
             prefix=f".{output_path.name}.",
             delete=False,
@@ -189,12 +190,14 @@ def main(argv: list[str] | None = None) -> None:
     if not hermes_home.is_dir():
         print(f"Error: {hermes_home} does not exist", file=sys.stderr)
         sys.exit(1)
-    if args.snapshot_file is not None and _snapshot_file_inside_hermes_home(
-        args.snapshot_file,
-        hermes_home,
-    ):
-        print("Error: --snapshot-file must not write under hermes home", file=sys.stderr)
-        sys.exit(1)
+    if args.snapshot_file is not None:
+        raw_snapshot_path = args.snapshot_file.expanduser()
+        if raw_snapshot_path.is_symlink():
+            print("Error: --snapshot-file must not be a symlink", file=sys.stderr)
+            sys.exit(1)
+        if _snapshot_file_inside_hermes_home(args.snapshot_file, hermes_home):
+            print("Error: --snapshot-file must not write under hermes home", file=sys.stderr)
+            sys.exit(1)
     from hermesd.app import DashboardApp
 
     try:
@@ -239,7 +242,10 @@ def main(argv: list[str] | None = None) -> None:
                 )
                 sys.exit(128 + sig)
             if args.snapshot_file is not None:
-                output_path = args.snapshot_file.expanduser().resolve(strict=False)
+                output_path = args.snapshot_file.expanduser()
+                if output_path.is_symlink():
+                    print("Error: --snapshot-file must not be a symlink", file=sys.stderr)
+                    sys.exit(1)
                 if _snapshot_file_inside_hermes_home(output_path, hermes_home):
                     print(
                         "Error: --snapshot-file must not write under hermes home", file=sys.stderr

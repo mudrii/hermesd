@@ -1,18 +1,21 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import shutil
 import sqlite3
 import tempfile
 import threading
 from collections.abc import Callable
 from pathlib import Path
+from stat import S_ISREG
 from typing import Any, TypeVar
 
 from hermesd.collect.common import (
     _db_source_signature,
     _DbSourceSignature,
     _exists_strict,
+    _open_regular_file,
     _safe_child_path,
 )
 from hermesd.models import AUTHORITATIVE_COST_STATUSES
@@ -182,6 +185,7 @@ class HermesDB:
         """
         if self._allowed_root is not None and not _safe_child_path(self._path, self._allowed_root):
             raise OSError(f"Refusing to open database outside allowed root: {self._path}")
+        _assert_regular_sqlite_file(self._path)
         wal_path = self._path.with_name(f"{self._path.name}-wal")
         if wal_path.is_symlink():
             raise OSError(f"Refusing to open database with unsafe SQLite WAL sidecar: {wal_path}")
@@ -740,6 +744,19 @@ def _snapshot_stability_key(
     return db_key, wal_inode
 
 
+def _assert_regular_sqlite_file(path: Path) -> None:
+    """Reject symlinks, FIFOs, directories, and devices before sqlite3.connect."""
+    st = os.lstat(path)
+    if not S_ISREG(st.st_mode):
+        raise OSError(f"Refusing to open non-regular SQLite database: {path}")
+
+
+def _copy_regular_file(src: Path, dst: Path) -> None:
+    """Copy a non-symlink regular file without blocking on FIFOs or preserving 0444 mode."""
+    with _open_regular_file(src) as reader, dst.open("wb") as writer:
+        shutil.copyfileobj(reader, writer)
+
+
 def snapshot_wal_database(
     db_path: Path, *, prefix: str
 ) -> tuple[tempfile.TemporaryDirectory[str], Path]:
@@ -766,18 +783,18 @@ def snapshot_wal_database(
     try:
         for _attempt in range(_SNAPSHOT_ATTEMPTS):
             before = _snapshot_stability_key(db_path, wal_path)
-            shutil.copy2(db_path, snapshot_db)
+            _copy_regular_file(db_path, snapshot_db)
             snapshot_wal.unlink(missing_ok=True)
             if wal_path.is_symlink():
                 raise OSError(f"Refusing to snapshot unsafe SQLite sidecar: {wal_path}")
             if _exists_strict(wal_path):
                 if not _safe_child_path(wal_path, db_path.parent):
                     raise OSError(f"Refusing to snapshot unsafe SQLite sidecar: {wal_path}")
-                shutil.copy2(wal_path, snapshot_wal)
+                _copy_regular_file(wal_path, snapshot_wal)
             if _snapshot_stability_key(db_path, wal_path) == before:
                 return snapshot_dir, snapshot_db
         raise OSError(f"SQLite database changed during snapshot: {db_path}")
-    except OSError:
+    except BaseException:
         snapshot_dir.cleanup()
         raise
 

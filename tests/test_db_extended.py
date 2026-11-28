@@ -1426,8 +1426,8 @@ def test_missing_db_returns_empty_not_crash(tmp_path):
 
 def test_unopenable_db_backs_off_two_reads_before_reconnect(tmp_path, monkeypatch):
     """A failed connect must back off for two reads before retrying, not retry every read."""
-    db_dir = tmp_path / "state.db"
-    db_dir.mkdir()  # a directory at the db path makes sqlite3.connect fail
+    bad_db = tmp_path / "state.db"
+    bad_db.write_bytes(b"not a valid sqlite database")
 
     connect_calls = 0
     original_connect = sqlite3.connect
@@ -1439,7 +1439,7 @@ def test_unopenable_db_backs_off_two_reads_before_reconnect(tmp_path, monkeypatc
 
     monkeypatch.setattr(sqlite3, "connect", counting_connect)
 
-    db = HermesDB(db_dir)  # connect attempt #1 fails
+    db = HermesDB(bad_db)  # connect attempt #1 fails
     assert connect_calls == 1
     assert db.read_sessions() == []  # backoff read 1: no reconnect
     assert db.read_sessions() == []  # backoff read 2: no reconnect
@@ -1830,19 +1830,18 @@ def test_wal_snapshot_retries_when_source_changes_mid_copy(
     db_path = tmp_path / "state.db"
     _make_wal_db(db_path)
     db_path.with_name("state.db-wal")
-    real_copy2 = db_module.shutil.copy2
+    real_copy = db_module._copy_regular_file
     copies: list[str] = []
 
-    def racing_copy2(src, dst, *args, **kwargs):
+    def racing_copy(src: Path, dst: Path) -> None:
         copies.append(Path(src).name)
-        result = real_copy2(src, dst, *args, **kwargs)
+        real_copy(src, dst)
         if len(copies) == 1:
             # A checkpoint rewrites the db after it was copied.
             with db_path.open("ab") as db_file:
                 db_file.write(b"\0" * 4096)
-        return result
 
-    monkeypatch.setattr(db_module.shutil, "copy2", racing_copy2)
+    monkeypatch.setattr(db_module, "_copy_regular_file", racing_copy)
     snapshot_dir, snapshot_db = db_module.snapshot_wal_database(db_path, prefix="hermesd-test-")
     try:
         assert copies == ["state.db", "state.db-wal", "state.db", "state.db-wal"]
@@ -1857,20 +1856,19 @@ def test_wal_snapshot_retries_when_wal_is_replaced_mid_copy(
     db_path = tmp_path / "state.db"
     _make_wal_db(db_path)
     wal_path = db_path.with_name("state.db-wal")
-    real_copy2 = db_module.shutil.copy2
+    real_copy = db_module._copy_regular_file
     copies: list[str] = []
 
-    def racing_copy2(src, dst, *args, **kwargs):
+    def racing_copy(src: Path, dst: Path) -> None:
         copies.append(Path(src).name)
-        result = real_copy2(src, dst, *args, **kwargs)
+        real_copy(src, dst)
         if len(copies) == 1:
             replacement = tmp_path / "new-wal"
             replacement.write_bytes(b"")
             os.link(wal_path, tmp_path / "old-wal")  # pin the old inode number
             replacement.replace(wal_path)
-        return result
 
-    monkeypatch.setattr(db_module.shutil, "copy2", racing_copy2)
+    monkeypatch.setattr(db_module, "_copy_regular_file", racing_copy)
     snapshot_dir, _snapshot_db = db_module.snapshot_wal_database(db_path, prefix="hermesd-test-")
     snapshot_dir.cleanup()
     assert copies == ["state.db", "state.db-wal", "state.db", "state.db-wal"]
@@ -1883,17 +1881,16 @@ def test_wal_snapshot_tolerates_frames_appended_mid_copy(
     db_path = tmp_path / "state.db"
     _make_wal_db(db_path)
     wal_path = db_path.with_name("state.db-wal")
-    real_copy2 = db_module.shutil.copy2
+    real_copy = db_module._copy_regular_file
     copies: list[str] = []
 
-    def appending_copy2(src, dst, *args, **kwargs):
+    def appending_copy(src: Path, dst: Path) -> None:
         copies.append(Path(src).name)
-        result = real_copy2(src, dst, *args, **kwargs)
+        real_copy(src, dst)
         with wal_path.open("ab") as wal:
             wal.write(b"x" * 64)
-        return result
 
-    monkeypatch.setattr(db_module.shutil, "copy2", appending_copy2)
+    monkeypatch.setattr(db_module, "_copy_regular_file", appending_copy)
     snapshot_dir, _snapshot_db = db_module.snapshot_wal_database(db_path, prefix="hermesd-test-")
     snapshot_dir.cleanup()
     assert copies == ["state.db", "state.db-wal"]
@@ -1905,7 +1902,7 @@ def test_wal_snapshot_gives_up_when_source_keeps_changing(
     db_path = tmp_path / "state.db"
     _make_wal_db(db_path)
     db_path.with_name("state.db-wal")
-    real_copy2 = db_module.shutil.copy2
+    real_copy = db_module._copy_regular_file
     created = []
     real_temporary_directory = db_module.tempfile.TemporaryDirectory
 
@@ -1914,16 +1911,73 @@ def test_wal_snapshot_gives_up_when_source_keeps_changing(
         created.append(directory)
         return directory
 
-    def always_racing_copy2(src, dst, *args, **kwargs):
-        result = real_copy2(src, dst, *args, **kwargs)
+    def always_racing_copy(src: Path, dst: Path) -> None:
+        real_copy(src, dst)
         with db_path.open("ab") as db_file:
             db_file.write(b"\0")
-        return result
 
     monkeypatch.setattr(db_module.tempfile, "TemporaryDirectory", tracking_temporary_directory)
-    monkeypatch.setattr(db_module.shutil, "copy2", always_racing_copy2)
+    monkeypatch.setattr(db_module, "_copy_regular_file", always_racing_copy)
 
     with pytest.raises(OSError, match="changed during snapshot"):
+        db_module.snapshot_wal_database(db_path, prefix="hermesd-test-")
+    assert created
+    assert all(not Path(directory.name).exists() for directory in created)
+
+
+def test_wal_snapshot_retries_on_0444_readonly_source_without_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Attempt 2 must not hit PermissionError when source DB is 0444 read-only."""
+    db_path = tmp_path / "state.db"
+    _make_wal_db(db_path)
+    db_path.chmod(0o444)
+    real_copy = db_module._copy_regular_file
+    calls = 0
+
+    def racing_once(src: Path, dst: Path) -> None:
+        nonlocal calls
+        calls += 1
+        real_copy(src, dst)
+        if calls == 1:
+            # Force retry on attempt 1 by touching mtime without chmodding dst.
+            db_path.chmod(0o644)
+            with db_path.open("ab") as handle:
+                handle.write(b"\0")
+            db_path.chmod(0o444)
+
+    monkeypatch.setattr(db_module, "_copy_regular_file", racing_once)
+    try:
+        snapshot_dir, snapshot_db = db_module.snapshot_wal_database(db_path, prefix="hermesd-test-")
+        try:
+            assert calls == 4
+            assert snapshot_db.read_bytes() == db_path.read_bytes()
+        finally:
+            snapshot_dir.cleanup()
+    finally:
+        db_path.chmod(0o644)
+
+
+def test_wal_snapshot_cleans_up_temp_dir_on_keyboard_interrupt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    db_path = tmp_path / "state.db"
+    _make_wal_db(db_path)
+    created = []
+    real_temporary_directory = db_module.tempfile.TemporaryDirectory
+
+    def tracking_temporary_directory(*args: object, **kwargs: object):
+        directory = real_temporary_directory(*args, **kwargs)
+        created.append(directory)
+        return directory
+
+    def interrupting_copy(src: Path, dst: Path) -> None:
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(db_module.tempfile, "TemporaryDirectory", tracking_temporary_directory)
+    monkeypatch.setattr(db_module, "_copy_regular_file", interrupting_copy)
+
+    with pytest.raises(KeyboardInterrupt):
         db_module.snapshot_wal_database(db_path, prefix="hermesd-test-")
     assert created
     assert all(not Path(directory.name).exists() for directory in created)

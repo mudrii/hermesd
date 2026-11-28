@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import sqlite3
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any
 
-from hermesd.collect.common import _coerce_int, _optional_int, _path_resolves_under
+from hermesd.collect.common import (
+    _coerce_int,
+    _optional_int,
+    _safe_child_path,
+)
 from hermesd.collect.redaction import _redact_secret_text, _redact_secret_url
 from hermesd.collect.sqlite_util import (
     _column_exists,
@@ -328,11 +332,14 @@ def _kanban_board_present(paths: HermesPaths, board_slug: str) -> bool:
         return False
     if board_slug in {"root", "default"}:
         path = paths.shared_path("kanban.db")
-        return (
-            path.exists() and not path.is_symlink() and _path_resolves_under(path, paths.root_home)
-        )
-    path = paths.shared_path("kanban", "boards", board_slug, "kanban.db")
-    return path.exists() and not path.is_symlink() and _path_resolves_under(path, paths.root_home)
+        return _safe_child_path(path, paths.root_home) and path.is_file()
+    if PurePath(board_slug).name != board_slug or board_slug in {".", ".."}:
+        return False
+    boards_root = paths.shared_path("kanban", "boards")
+    if not _safe_child_path(boards_root, paths.root_home):
+        return False
+    path = boards_root / board_slug / "kanban.db"
+    return _safe_child_path(path, boards_root) and path.is_file()
 
 
 # --- Notify subscriptions ---------------------------------------------------
