@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from hermesd.collect.common import (
+    _JSON_COLUMN_MAX_BYTES,
     _MAX_TEXT_READ_BYTES,
     _age_seconds,
     _as_dict,
@@ -24,17 +25,21 @@ from hermesd.collect.common import (
     _coerce_bool,
     _coerce_float,
     _coerce_int,
+    _coerce_pid,
     _excerpt,
     _exists_strict,
+    _file_signature,
     _file_size,
     _iso_to_epoch,
     _json_object_capped,
     _mtime,
     _open_regular_file,
+    _optional_epoch,
     _optional_int,
     _path_resolves_under,
     _read_tail_text,
     _read_text_capped,
+    _read_text_capped_strict,
     _safe_capped_file,
     _safe_child_path,
     _safe_mtime,
@@ -44,6 +49,8 @@ from hermesd.collect.redaction import _redact_command_string, _redact_secret_tex
 from hermesd.collect.sqlite_util import (
     _count_rows,
     _query_rows,
+    _select_columns,
+    _table_columns,
     _table_count,
     _table_count_or_zero,
     _table_exists,
@@ -137,7 +144,9 @@ def _read_verification_roots(conn: sqlite3.Connection) -> list[VerificationRootS
 
 
 def _verification_failed_count(conn: sqlite3.Connection) -> int:
-    cur = conn.execute("SELECT COUNT(*) FROM verification_events WHERE status != 'passed'")
+    cur = conn.execute(
+        "SELECT COUNT(*) FROM verification_events WHERE COALESCE(status, '') != 'passed'"
+    )
     row = cur.fetchone()
     return int(row[0] or 0) if row is not None else 0
 
@@ -225,6 +234,21 @@ def _state_db_update(
     return update
 
 
+_DELEGATION_SELECT_COLUMNS = (
+    "delegation_id",
+    "origin_session",
+    "origin_session_id",
+    "state",
+    "delivery_state",
+    "delivery_attempts",
+    "dispatched_at",
+    "completed_at",
+    "task_json",
+    "result_json",
+    "owner_pid",
+)
+
+
 def _delegation_rows(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """The 10 newest async_delegations rows; the table is absent on old agents.
 
@@ -233,9 +257,11 @@ def _delegation_rows(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """
     if not _table_exists(conn, "async_delegations"):
         return []
+    cols = _select_columns(_table_columns(conn, "async_delegations"), _DELEGATION_SELECT_COLUMNS)
+    selected = ", ".join(cols) if cols else "delegation_id"
     return _query_rows(
         conn,
-        "SELECT * FROM async_delegations ORDER BY dispatched_at DESC LIMIT 10",
+        f"SELECT {selected} FROM async_delegations ORDER BY dispatched_at DESC LIMIT 10",
     )
 
 
@@ -269,12 +295,12 @@ def _delegation_from_row(
     pid_exists: Callable[[int], bool],
 ) -> DelegationInfo:
     dispatched_at = _coerce_float(row.get("dispatched_at"))
-    completed_at = _coerce_float(row.get("completed_at")) or None
+    completed_at = _optional_epoch(row.get("completed_at"))
     task = _json_object_capped(row.get("task_json")) or {}
     result_object = _json_object_capped(row.get("result_json")) or {}
     result = _first_delegation_result(result_object)
     handed_off, orphaned, unread = _delegation_process_counts(result_object)
-    owner_pid = _coerce_int(row.get("owner_pid"))
+    owner_pid = _coerce_pid(row.get("owner_pid"))
     return DelegationInfo(
         delegation_id=str(row.get("delegation_id") or ""),
         origin_session=str(row.get("origin_session") or row.get("origin_session_id") or ""),
@@ -290,7 +316,7 @@ def _delegation_from_row(
             str(result.get("error") or "") or str(result.get("summary") or ""),
             _DELEGATION_TEXT_MAX_CHARS,
         ),
-        owner_alive=bool(owner_pid) and pid_exists(owner_pid),
+        owner_alive=owner_pid > 0 and pid_exists(owner_pid),
         handed_off_count=handed_off,
         orphaned_count=orphaned,
         unread_completion_count=unread,
@@ -330,10 +356,13 @@ def _delegation_duration(
 
 
 def _first_delegation_result(result_object: dict[str, Any]) -> dict[str, Any]:
-    results = _as_list(result_object.get("results"))
-    if results and isinstance(results[0], dict):
-        return results[0]
-    return {}
+    """Return the first failed child result if any child failed, else the first dict result."""
+    dicts = [entry for entry in _as_list(result_object.get("results")) if isinstance(entry, dict)]
+    for entry in dicts:
+        status = str(entry.get("status") or "").lower()
+        if status in _DELEGATION_FAILED_STATES or entry.get("error"):
+            return entry
+    return dicts[0] if dicts else {}
 
 
 def _state_meta_entries(conn: sqlite3.Connection) -> dict[str, str]:
@@ -389,20 +418,26 @@ def _count_delegation_live_logs(live_root: Path, home: Path) -> int:
         return 0
     count = 0
     scanned = 0
-    with contextlib.suppress(OSError):
-        for run_dir in islice(live_root.iterdir(), _BOUNDED_SCAN_LIMIT):
-            scanned += 1
+    try:
+        run_dirs = list(islice(live_root.iterdir(), _BOUNDED_SCAN_LIMIT))
+    except OSError:
+        return 0
+    for run_dir in run_dirs:
+        scanned += 1
+        with contextlib.suppress(OSError):
             if run_dir.is_symlink() or not run_dir.is_dir():
                 continue
             if not _path_resolves_under(run_dir, home):
                 continue
-            for log in islice(run_dir.glob("task-*.log"), _BOUNDED_SCAN_LIMIT - scanned):
-                if log.is_symlink() or not log.is_file():
+            for entry in islice(run_dir.iterdir(), max(0, _BOUNDED_SCAN_LIMIT - scanned)):
+                scanned += 1
+                if not (entry.name.startswith("task-") and entry.name.endswith(".log")):
+                    continue
+                if entry.is_symlink() or not entry.is_file():
                     continue
                 count += 1
-                scanned += 1
-            if scanned >= _BOUNDED_SCAN_LIMIT:
-                break
+        if scanned >= _BOUNDED_SCAN_LIMIT:
+            break
     return count
 
 
@@ -487,18 +522,18 @@ def _read_delegation_live_manifests(
         return empty
     candidates: list[tuple[float, Path]] = []
     count = 0
-    with contextlib.suppress(OSError):
-        for run_dir in islice(live_root.iterdir(), _BOUNDED_SCAN_LIMIT):
+    try:
+        run_dirs = list(islice(live_root.iterdir(), _BOUNDED_SCAN_LIMIT))
+    except OSError:
+        return empty
+    for run_dir in run_dirs:
+        with contextlib.suppress(OSError):
             if run_dir.is_symlink() or not run_dir.is_dir():
                 continue
             if not _path_resolves_under(run_dir, home):
                 continue
             manifest_file = run_dir / "manifest.json"
-            if (
-                manifest_file.is_symlink()
-                or not _safe_capped_file(manifest_file, home)
-                or not _exists_strict(manifest_file)
-            ):
+            if not _safe_capped_file(manifest_file, home):
                 continue
             count += 1
             candidates.append((_safe_mtime(run_dir), run_dir))
@@ -599,7 +634,17 @@ def _live_task_from_entry(
     )
 
 
-def _read_process_receipts(receipts_dir: Path, home: Path, *, now: float) -> ProcessReceiptsState:
+ProcessReceiptCache = dict[str, tuple[tuple[str, int, int], float | None, ProcessReceipt | None]]
+_MAX_PROCESS_RECEIPT_CACHE = 128
+
+
+def _read_process_receipts(
+    receipts_dir: Path,
+    home: Path,
+    *,
+    now: float,
+    cache: ProcessReceiptCache | None = None,
+) -> ProcessReceiptsState:
     """Bounded read of PROFILE ``logs/process-results/proc_*.json`` receipts.
 
     Upstream writes one 0600 JSON receipt per finished terminal process
@@ -619,9 +664,15 @@ def _read_process_receipts(receipts_dir: Path, home: Path, *, now: float) -> Pro
     candidates: list[tuple[float, Path]] = []
     count = 0
     newest: float | None = None
-    with contextlib.suppress(OSError):
-        for path in islice(receipts_dir.glob("proc_*.json"), _BOUNDED_SCAN_LIMIT):
-            if path.is_symlink() or not _path_resolves_under(path, home):
+    try:
+        entries = list(islice(receipts_dir.iterdir(), _BOUNDED_SCAN_LIMIT))
+    except OSError:
+        entries = []
+    for path in entries:
+        with contextlib.suppress(OSError):
+            if not (path.name.startswith("proc_") and path.name.endswith(".json")):
+                continue
+            if path.is_symlink() or not _path_resolves_under(path, home) or not path.is_file():
                 continue
             mtime = _safe_mtime(path)
             count += 1
@@ -633,7 +684,7 @@ def _read_process_receipts(receipts_dir: Path, home: Path, *, now: float) -> Pro
     for mtime, path in candidates:
         if len(receipts) >= _MAX_PROCESS_RECEIPTS:
             break
-        receipt = _process_receipt_from_file(path, home, mtime=mtime, now=now)
+        receipt = _cached_process_receipt(path, home, mtime=mtime, now=now, cache=cache)
         if receipt is not None:
             receipts.append(receipt)
     return ProcessReceiptsState(
@@ -645,6 +696,38 @@ def _read_process_receipts(receipts_dir: Path, home: Path, *, now: float) -> Pro
     )
 
 
+def _cached_process_receipt(
+    path: Path,
+    home: Path,
+    *,
+    mtime: float,
+    now: float,
+    cache: ProcessReceiptCache | None,
+) -> ProcessReceipt | None:
+    if cache is None:
+        return _process_receipt_from_file(path, home, mtime=mtime, now=now)
+    sig = _file_signature(path)
+    key = str(path)
+    cached = cache.get(key)
+    if cached is not None and sig is not None and cached[0] == sig:
+        started_at, base = cached[1], cached[2]
+        if base is None:
+            return None
+        return base.model_copy(
+            update={
+                "started_age_seconds": _age_seconds(started_at, now),
+                "finished_age_seconds": _age_seconds(mtime, now),
+            }
+        )
+    parsed = _process_receipt_with_started(path, home, mtime=mtime, now=now)
+    started_at, receipt = (None, None) if parsed is None else parsed
+    if sig is not None:
+        if len(cache) >= _MAX_PROCESS_RECEIPT_CACHE:
+            cache.clear()
+        cache[key] = (sig, started_at, receipt)
+    return receipt
+
+
 def _process_receipt_from_file(
     path: Path, home: Path, *, mtime: float, now: float
 ) -> ProcessReceipt | None:
@@ -654,18 +737,26 @@ def _process_receipt_from_file(
     can legitimately approach 200 KiB of output, so refusing at the shared cap
     keeps a worst-case file from being read whole while counting it above.
     """
+    parsed = _process_receipt_with_started(path, home, mtime=mtime, now=now)
+    return None if parsed is None else parsed[1]
+
+
+def _process_receipt_with_started(
+    path: Path, home: Path, *, mtime: float, now: float
+) -> tuple[float | None, ProcessReceipt] | None:
     data = _json_object_capped(_read_text_capped(path, home), max_bytes=_MAX_TEXT_READ_BYTES)
     if data is None:
         return None
     output = str(data.get("output") or "")
-    started_at = _coerce_float(data.get("started_at"))
-    return ProcessReceipt(
+    raw_started = _coerce_float(data.get("started_at"))
+    started_at = raw_started if raw_started > 0 else None
+    return started_at, ProcessReceipt(
         process_id=str(data.get("id") or path.stem),
         command=_redact_command_string(str(data.get("command") or "")),
         exit_code=_optional_int(data.get("exit_code")),
         completion_reason=str(data.get("completion_reason") or ""),
         termination_source=str(data.get("termination_source") or ""),
-        started_age_seconds=_age_seconds(started_at if started_at > 0 else None, now),
+        started_age_seconds=_age_seconds(started_at, now),
         finished_age_seconds=_age_seconds(mtime, now),
         # Redact first, then bound: slicing ahead of the redactor can cut the
         # "Bearer "/"key=" marker off a credential and keep the token itself.
@@ -842,6 +933,8 @@ def _cached_tree_bytes(
     if not may_walk:
         return None
     size, truncated = _bounded_tree_bytes(directory)
+    if len(cache) >= 256:
+        cache.clear()
     cache[key] = (signature, now, size, truncated)
     return size, truncated, True
 
@@ -890,6 +983,7 @@ def _read_state_snapshots(
     *,
     now: float,
     size_cache: TreeSizeCache | None = None,
+    manifest_reader: Callable[[Path, Path], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Snapshots under ROOT ``state-snapshots/``, capped at 200 top entries.
 
@@ -899,18 +993,27 @@ def _read_state_snapshots(
     ``failed_dbs``. Loose files are parked databases, grouped with their SQLite
     sidecars so ``x.db``/``x.db-wal``/``x.db-shm`` count as one snapshot.
     """
+    read_manifest = manifest_reader or _snapshot_manifest_update
     snapshots: list[StateSnapshotSummary] = []
     loose: dict[str, tuple[int, float | None]] = {}
+    walk_budget = 16
     if _safe_child_path(root, home) and root.is_dir():
         for entry in islice(root.iterdir(), _BOUNDED_SCAN_LIMIT):
             if entry.is_symlink() or not _path_resolves_under(entry, home):
                 continue
             if entry.is_dir():
-                size, truncated, _ = _cached_tree_bytes(entry, now=now, cache=size_cache) or (
-                    0,
-                    False,
-                    False,
+                walk_result = _cached_tree_bytes(
+                    entry,
+                    now=now,
+                    cache=size_cache,
+                    may_walk=walk_budget > 0,
                 )
+                if walk_result is None:
+                    size, truncated = 0, True
+                else:
+                    size, truncated, walked = walk_result
+                    if walked:
+                        walk_budget -= 1
                 snapshots.append(
                     StateSnapshotSummary(
                         name=entry.name,
@@ -918,7 +1021,7 @@ def _read_state_snapshots(
                         size_bytes=size,
                         size_truncated=truncated,
                         age_seconds=_age_seconds(_mtime(entry), now),
-                        **_snapshot_manifest_update(entry, home),
+                        **read_manifest(entry, home),
                     )
                 )
             elif entry.is_file():
@@ -990,7 +1093,8 @@ def _read_projects_state(
             "project_count": _table_count(conn, "projects"),
             "project_archived_count": _count_rows(
                 conn,
-                "SELECT COUNT(*) FROM projects WHERE archived != 0",
+                "SELECT COUNT(*) FROM projects "
+                "WHERE typeof(archived) IN ('integer', 'real') AND archived != 0",
             ),
             "project_folder_count": _table_count_or_zero(conn, "project_folders"),
             "discovered_repo_count": _table_count_or_zero(conn, "discovered_repos"),
@@ -1076,17 +1180,20 @@ def _project_verification_root_count(
 
 
 def _same_path_or_descendant(candidate: str, parent: str) -> bool:
-    candidate_path = candidate.rstrip(os.sep)
-    parent_path = parent.rstrip(os.sep)
-    if not candidate_path or not parent_path:
+    if not candidate or not parent:
         return False
+    candidate_path = os.path.normpath(candidate)
+    parent_path = os.path.normpath(parent)
+    if parent_path == os.sep:
+        return candidate_path.startswith(os.sep)
     return candidate_path == parent_path or candidate_path.startswith(parent_path + os.sep)
 
 
 def _json_list_count(value: object) -> int:
-    """Length of a JSON array column; 0 for absent, malformed or absurdly nested
-    text, which the decoder refuses with RecursionError rather than a parse error."""
+    """Length of a JSON array column; 0 for absent, oversized, malformed, or deeply nested text."""
     if not isinstance(value, str) or not value:
+        return 0
+    if len(value.encode("utf-8", errors="replace")) > _JSON_COLUMN_MAX_BYTES:
         return 0
     with contextlib.suppress(json.JSONDecodeError, RecursionError):
         decoded = json.loads(value)
@@ -1131,17 +1238,27 @@ def _model_cache_counts(data: dict[str, Any]) -> tuple[int, int]:
     return len(data), model_count
 
 
-# Pure in the command line, and the same process table is re-checked on every
-# refresh; shlex tokenizing dominated the operations source before this memo.
-@functools.lru_cache(maxsize=1024)
-def _is_dashboard_process(command: str) -> bool:
-    if "hermes dashboard" in command:
-        return True
+def _is_dashboard_process_uncached(command: str) -> bool:
     try:
         parts = shlex.split(command)
     except ValueError:
         parts = command.split()
-    return any(Path(part).name == "hermesd" for part in parts)
+    for index, part in enumerate(parts):
+        name = Path(part).name
+        if name == "hermesd":
+            return True
+        if name == "hermes" and index + 1 < len(parts) and parts[index + 1] == "dashboard":
+            return True
+    return False
+
+
+_is_dashboard_process_memo = functools.lru_cache(maxsize=512)(_is_dashboard_process_uncached)
+
+
+def _is_dashboard_process(command: str) -> bool:
+    if len(command) > 512:
+        return _is_dashboard_process_uncached(command)
+    return _is_dashboard_process_memo(command)
 
 
 # Subsystem directories and records per subsystem visited under pending/.
@@ -1154,7 +1271,20 @@ def _pending_record_created_at(path: Path, home: Path) -> float | None:
     The record carries the full staged ``payload`` (``tools/write_approval.py:
     71-86``); it is parsed only to reach ``created_at`` and never retained.
     """
-    data = _json_object_capped(_read_text_capped(path, home), max_bytes=_MAX_TEXT_READ_BYTES)
+    try:
+        text = _read_text_capped_strict(path, home)
+    except OSError:
+        return None
+    data = _json_object_capped(text, max_bytes=_MAX_TEXT_READ_BYTES)
+    if data is None:
+        return None
+    created_at = _coerce_float(data.get("created_at"))
+    return created_at if created_at > 0 else math.nan
+
+
+def _pending_record_created_at_strict(path: Path, home: Path) -> float | None:
+    """Like ``_pending_record_created_at``, propagating I/O errors so callers don't cache them."""
+    data = _json_object_capped(_read_text_capped_strict(path, home), max_bytes=_MAX_TEXT_READ_BYTES)
     if data is None:
         return None
     created_at = _coerce_float(data.get("created_at"))
@@ -1185,11 +1315,16 @@ def _read_pending_actions(
             continue
         count = unreadable = 0
         oldest: float | None = None
-        for record in islice(directory.glob("*.json"), _BOUNDED_SCAN_LIMIT):
+        for record in islice(directory.iterdir(), _BOUNDED_SCAN_LIMIT):
+            if record.suffix != ".json":
+                continue
             if record.is_symlink() or not record.is_file():
                 continue
             count += 1
-            stamp = created_at(record, home)
+            try:
+                stamp = created_at(record, home)
+            except OSError:
+                stamp = None
             if stamp is None:
                 unreadable += 1
             if stamp is None or not math.isfinite(stamp):
@@ -1253,7 +1388,7 @@ _KNOWN_DATABASES = (
 LogGrowthSamples = dict[str, list[tuple[float, int]]]
 
 
-def _read_journal_mode(path: Path) -> tuple[str, str]:
+def _read_journal_mode(path: Path, *, raise_io_error: bool = False) -> tuple[str, str]:
     """``(mode, error)`` from SQLite header byte 18: 2 = WAL, 1 = rollback.
 
     Mirrors ``hermes_cli/doctor_platform.py:64-81``: the file is opened for
@@ -1261,12 +1396,16 @@ def _read_journal_mode(path: Path) -> tuple[str, str]:
     which would create ``-wal``/``-shm`` sidecars beside the monitored file.
     hermesd holds no POSIX lock on these files (its own SQLite reads use
     ``immutable=1`` or a private snapshot), so closing this descriptor cannot
-    drop one.
+    drop one. When ``raise_io_error`` is True, transient open/read ``OSError``
+    propagates so signature-cached callers do not poison their cache on a
+    temporary ``PermissionError``.
     """
     try:
         with _open_regular_file(path) as handle:
             header = handle.read(20)
     except OSError as exc:
+        if raise_io_error:
+            raise
         return "", exc.strerror or str(exc) or type(exc).__name__
     if not header:
         return "", "file is empty"
@@ -1363,6 +1502,8 @@ def _read_databases(
     boards = home / "kanban" / "boards"
     if _safe_child_path(boards, home) and boards.is_dir():
         for board in sorted(islice(boards.iterdir(), _BOUNDED_SCAN_LIMIT)):
+            if board.is_symlink() or not board.is_dir():
+                continue
             candidates.append((f"kanban/boards/{board.name}/kanban.db", board / "kanban.db"))
     databases: list[DatabaseJournal] = []
     for name, path in candidates:
@@ -1426,10 +1567,12 @@ def _read_disk_usage(
         for entry in sorted(islice(cache_dir.iterdir(), _MAX_CACHE_DIRS)):
             if entry.is_symlink() or not entry.is_dir():
                 continue
+            if entry.name != "scratch" and entry.name in _PRUNED_CACHE_DIRS:
+                continue
             size, truncated = walk(entry)
             if entry.name == "scratch":
                 scratch_bytes, scratch_truncated = size, truncated
-            elif entry.name not in _PRUNED_CACHE_DIRS and size >= _CACHE_HOG_MIN_BYTES:
+            elif size >= _CACHE_HOG_MIN_BYTES:
                 hogs.append(
                     CacheDirUsage(name=entry.name, size_bytes=size, size_truncated=truncated)
                 )

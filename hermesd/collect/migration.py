@@ -145,7 +145,7 @@ def _manifest_schema_valid(manifest: JsonMapping) -> bool:
         isinstance(entry, dict)
         and isinstance(entry.get("profile"), str)
         and bool(entry["profile"].strip())
-        for entry in secondaries
+        for entry in islice(secondaries, 1000)
     )
 
 
@@ -183,11 +183,13 @@ def _migration_state(
     raw_secondaries = _as_list(manifest.get("secondaries"))
     retained = list(islice(raw_secondaries, _MANIFEST_SECONDARY_LIMIT))
     migrated_at = str(manifest.get("migrated_at") or "")
+    raw_version = manifest.get("version")
+    manifest_version = 0 if isinstance(raw_version, bool) else _coerce_int(raw_version)
     return MigrationState(
         manifest_present=True,
         manifest_parsed=True,
         manifest_schema_valid=_manifest_schema_valid(manifest),
-        manifest_version=_coerce_int(manifest.get("version")),
+        manifest_version=manifest_version,
         migrated_at=migrated_at,
         migrated_at_age_seconds=_age_seconds(_iso_to_epoch(migrated_at), now),
         flag_was=_coerce_bool(manifest.get("flag_was")),

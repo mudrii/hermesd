@@ -46,6 +46,7 @@ from hermesd.collect.common import (
     _iso_to_epoch,
     _mtime,
     _path_resolves_under,
+    _printable_capped,
     _read_text_capped,
     _safe_capped_file,
 )
@@ -105,6 +106,32 @@ def _read_db_recovery(db_path: Path, root: Path, *, now: float) -> DbRecoverySta
     ledger: Path | None = None
     repair_lock = False
     maintenance_lock = False
+    # Stat the 3 exact files directly so a busy home (>200 entries) never drops
+    # repair_ledger_present or lock flags due to the bounded iterdir() scan.
+    ledger_candidate = parent / exact_names[0]
+    if (
+        not ledger_candidate.is_symlink()
+        and _path_resolves_under(ledger_candidate, root)
+        and _exists_strict(ledger_candidate)
+        and ledger_candidate.is_file()
+    ):
+        ledger = ledger_candidate
+    repair_lock_candidate = parent / exact_names[1]
+    if (
+        not repair_lock_candidate.is_symlink()
+        and _path_resolves_under(repair_lock_candidate, root)
+        and _exists_strict(repair_lock_candidate)
+        and repair_lock_candidate.is_file()
+    ):
+        repair_lock = True
+    maintenance_lock_candidate = parent / exact_names[2]
+    if (
+        not maintenance_lock_candidate.is_symlink()
+        and _path_resolves_under(maintenance_lock_candidate, root)
+        and _exists_strict(maintenance_lock_candidate)
+        and maintenance_lock_candidate.is_file()
+    ):
+        maintenance_lock = True
     settled_backups: list[tuple[str, int, float]] = []
     sidecars: list[tuple[str, int]] = []
     backup_staging = 0
@@ -119,18 +146,12 @@ def _read_db_recovery(db_path: Path, root: Path, *, now: float) -> DbRecoverySta
         entry_name = entry.name
         # Name test first: it is a pure string compare, so the ~100 unrelated
         # entries in a real home cost no syscalls at all.
-        if entry_name not in exact_names and not entry_name.startswith(prefixes):
+        if not entry_name.startswith(prefixes):
             continue
         if entry.is_symlink() or not _path_resolves_under(entry, root):
             continue
 
-        if entry_name == exact_names[0]:
-            ledger = entry if entry.is_file() else None
-        elif entry_name == exact_names[1]:
-            repair_lock = entry.is_file()
-        elif entry_name == exact_names[2]:
-            maintenance_lock = entry.is_file()
-        elif entry_name.startswith(prefixes[0]):
+        if entry_name.startswith(prefixes[0]):
             if entry_name.endswith(_DB_SIDECAR_SUFFIXES):
                 if entry.is_file():
                     sidecars.append((entry_name, _file_size(entry)))
@@ -257,10 +278,8 @@ def _newest_age(settled: list[tuple[str, int, float]], now: float) -> float | No
 
 
 def _capped_str(value: object) -> str:
-    """A length-bounded rendering of an untrusted manifest value."""
-    if not isinstance(value, str):
-        return ""
-    return value[:_MAX_MANIFEST_TEXT_CHARS]
+    """A printable, length-bounded rendering of an untrusted manifest value."""
+    return _printable_capped(value, _MAX_MANIFEST_TEXT_CHARS)
 
 
 def _local_iso_to_epoch(value: object) -> float | None:

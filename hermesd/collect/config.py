@@ -15,6 +15,7 @@ from hermesd.collect.common import (
     _as_dict,
     _as_list,
     _coerce_bool,
+    _coerce_finite_float_or_none,
     _coerce_int,
     _iso_to_epoch,
     _open_regular_file,
@@ -169,7 +170,7 @@ def _profile_routes(cfg: dict[str, Any]) -> tuple[list[ProfileRouteSummary], int
         if not isinstance(entry, dict):
             skipped += 1
             continue
-        platform = entry.get("platform") or ""
+        platform = str(entry.get("platform") or "").strip()
         profile = _route_profile_name(entry.get("profile") or "")
         user_id = entry.get("user_id")
         if (
@@ -182,18 +183,18 @@ def _profile_routes(cfg: dict[str, Any]) -> tuple[list[ProfileRouteSummary], int
         bot_profile = str(entry.get("bot_profile") or "").strip()
         routes.append(
             ProfileRouteSummary(
-                name=str(entry.get("name") or ""),
-                platform=str(platform),
+                name=str(entry.get("name") or "")[:120],
+                platform=platform[:64],
                 profile=profile,
                 enabled=entry.get("enabled", True) is not False,
-                bot_profile="" if bot_profile == "default" else bot_profile,
+                bot_profile="" if bot_profile == "default" else bot_profile[:64],
                 discriminators=[
                     key for key in _ROUTE_DISCRIMINATORS if _route_id_present(entry.get(key))
                 ],
             )
         )
     routes.sort(key=_route_specificity, reverse=True)
-    return routes, skipped
+    return routes[:50], skipped
 
 
 def _route_specificity(route: ProfileRouteSummary) -> int:
@@ -320,7 +321,16 @@ def _env_platform_credential_keys(text: str) -> frozenset[str]:
         match = _ENV_ASSIGNMENT_RE.match(raw_line.strip())
         if match is None or match.group(1) not in _PLATFORM_CREDENTIAL_KEYS:
             continue
-        if match.group(2).split(" #", 1)[0].strip().strip("'\"").strip():
+        raw_val = match.group(2).strip()
+        if raw_val.startswith(('"', "'")):
+            quote = raw_val[0]
+            end_quote = raw_val.find(quote, 1)
+            val = raw_val[1:end_quote] if end_quote > 0 else raw_val[1:]
+        elif raw_val.startswith("#"):
+            val = ""
+        else:
+            val = re.split(r"\s+#", raw_val, maxsplit=1)[0]
+        if val.strip():
             keys.add(match.group(1))
     return frozenset(keys)
 
@@ -489,7 +499,7 @@ def _config_backup_stamp_epoch(stamp: str) -> float | None:
         return None
     try:
         return datetime.strptime(stamp, _BACKUP_STAMP_FORMAT).timestamp()
-    except ValueError:
+    except (OverflowError, OSError, ValueError):
         return None
 
 
@@ -701,8 +711,8 @@ def _absolute_timestamp(value: object) -> float | None:
     if isinstance(value, bool) or value is None or value == "":
         return None
     if isinstance(value, int | float):
-        numeric = float(value)
-        if numeric <= 0 or not math.isfinite(numeric):
+        numeric = _coerce_finite_float_or_none(value)
+        if numeric is None or numeric <= 0:
             return None
         return numeric / 1000.0 if numeric > 1_000_000_000_000 else numeric
     if isinstance(value, str):
@@ -776,9 +786,10 @@ def _active_model_cooldowns(entries: list[dict[str, Any]], *, now: float) -> lis
     merged: dict[str, float] = {}
     for entry in entries:
         for model, until in _as_dict(entry.get("model_cooldowns")).items():
-            if isinstance(until, bool) or not isinstance(until, int | float):
+            numeric = _coerce_finite_float_or_none(until)
+            if numeric is None:
                 continue
-            merged[str(model)] = max(float(until), merged.get(str(model), 0.0))
+            merged[str(model)] = max(numeric, merged.get(str(model), 0.0))
     return [
         ModelCooldown(model=model, remaining_seconds=until - now)
         for model, until in sorted(merged.items())

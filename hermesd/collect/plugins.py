@@ -351,7 +351,7 @@ def normalize_repo(value: object) -> str:
     respelling the URL."""
     if not isinstance(value, str):
         return ""
-    return value.strip().rstrip("/").removesuffix(".git").lower()
+    return value.strip().rstrip("/").lower().removesuffix(".git")
 
 
 def parse_catalog_cache(
@@ -404,6 +404,40 @@ def parse_catalog_cache(
     return entries, removed
 
 
+@dataclass(frozen=True, slots=True)
+class RemovedCatalogIndex:
+    """O(1) lookup index over kill-list rows by exact name and normalized repo."""
+
+    by_name: dict[str, RemovedCatalogEntry]
+    by_repo: dict[str, RemovedCatalogEntry]
+
+    @classmethod
+    def from_rows(cls, removed: list[RemovedCatalogEntry]) -> RemovedCatalogIndex:
+        by_name: dict[str, RemovedCatalogEntry] = {}
+        by_repo: dict[str, RemovedCatalogEntry] = {}
+        for row in removed:
+            by_name.setdefault(row.name, row)
+            if row.repo:
+                norm = normalize_repo(row.repo)
+                if norm:
+                    by_repo.setdefault(norm, row)
+        return cls(by_name=by_name, by_repo=by_repo)
+
+    def match(self, *candidates: str) -> RemovedCatalogEntry | None:
+        for candidate in candidates:
+            if not candidate:
+                continue
+            hit = self.by_name.get(candidate)
+            if hit is not None:
+                return hit
+            norm = normalize_repo(candidate)
+            if norm:
+                hit = self.by_repo.get(norm)
+                if hit is not None:
+                    return hit
+        return None
+
+
 def removed_catalog_match(
     *candidates: str,
     removed: list[RemovedCatalogEntry],
@@ -415,14 +449,7 @@ def removed_catalog_match(
     matches a row by exact name or by normalized repo; a row without a repo
     matches by name only.
     """
-    for candidate in candidates:
-        if not candidate:
-            continue
-        candidate_repo = normalize_repo(candidate)
-        for row in removed:
-            if candidate == row.name or (row.repo and candidate_repo == normalize_repo(row.repo)):
-                return row
-    return None
+    return RemovedCatalogIndex.from_rows(removed).match(*candidates)
 
 
 def catalog_update_available(sidecar_sha: str, cache_entry: CatalogCacheEntry | None) -> bool:

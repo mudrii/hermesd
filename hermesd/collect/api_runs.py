@@ -35,6 +35,7 @@ from typing import Any
 from hermesd.collect.common import (
     _age_seconds,
     _coerce_int,
+    _coerce_pid,
     _json_object_capped,
     _optional_epoch,
     _printable_capped,
@@ -132,7 +133,12 @@ def _read_api_runs(
             _scalar_epoch(conn, "SELECT MAX(updated_at) FROM run_idempotency"), now
         ),
         oldest_age_seconds=_age_seconds(
-            _scalar_epoch(conn, "SELECT MIN(created_at) FROM run_idempotency"), now
+            _scalar_epoch(
+                conn,
+                "SELECT MIN(created_at) FROM run_idempotency "
+                "WHERE typeof(created_at) IN ('integer', 'real') AND created_at > 0",
+            ),
+            now,
         ),
     )
 
@@ -156,7 +162,7 @@ def _reservation(
     now: float,
     pid_exists: Callable[[int], bool],
 ) -> ApiRunReservation:
-    owner_pid = _coerce_int(row.get("owner_pid"))
+    owner_pid = _coerce_pid(row.get("owner_pid"))
     return ApiRunReservation(
         run_id=_printable_capped(row.get("run_id"), MAX_API_RUN_TEXT_CHARS),
         status=_allowlisted_status(row.get("status_json")),
@@ -170,7 +176,7 @@ def _reservation(
         # api_server_runs.py:81-87), so it is reduced to "an identity was
         # recorded" and never compared against a hermesd timestamp.
         owner_started_recorded=_coerce_int(row.get("owner_started")) > 0,
-        owner_alive=bool(owner_pid) and pid_exists(owner_pid),
+        owner_alive=owner_pid > 0 and pid_exists(owner_pid),
     )
 
 

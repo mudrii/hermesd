@@ -29,6 +29,7 @@ from hermesd.collect.common import (
     _as_dict,
     _as_list,
     _coerce_bool,
+    _coerce_finite_float_or_none,
     _coerce_float,
     _coerce_int,
     _excerpt,
@@ -374,6 +375,7 @@ def _platform_status(
     state = str(info.get("state") or "unknown")
     retrying_since = str(info.get("retrying_since") or "")
     served = served_profiles or []
+    non_default_served = [p for p in served if p and p != "default"]
     # Only the default profile's bare entry owns the shared listener; a
     # namespaced ``<profile>:api_server`` key is never a mirror source upstream.
     mirrors = (
@@ -384,7 +386,7 @@ def _platform_status(
             info,
             state,
             record_current=record_current,
-            served_profiles=served,
+            served_profiles=non_default_served,
         )
     )
     return PlatformStatus(
@@ -393,7 +395,7 @@ def _platform_status(
         mirror_urls=mirrors,
         # Only a built roster can be short: an empty one means nothing was
         # mirrored, not that the profile list was cut.
-        mirror_urls_truncated=bool(mirrors) and len(served) > _MIRROR_PROFILE_LIMIT,
+        mirror_urls_truncated=bool(mirrors) and len(non_default_served) > _MIRROR_PROFILE_LIMIT,
         ingress_url=_recorded_ingress_url(info, state=state, record_current=record_current),
         state=state,
         updated_at=str(info.get("updated_at") or ""),
@@ -534,12 +536,6 @@ def _loop_tick_probe_plan(
     pid = _coerce_int(heartbeat.get("pid"))
     if pid <= 0 or gateway_pid <= 0 or pid != gateway_pid:
         return None
-    raw_port = heartbeat.get("loop_tick_tcp_port")
-    tcp_port: int | None = None
-    if raw_port is not None and not isinstance(raw_port, bool):
-        port = _coerce_int(raw_port)
-        if 0 < port <= 65535:
-            tcp_port = port
     raw_armed = heartbeat.get("loop_tick_socket")
     armed: bool | None
     if "loop_tick_socket" not in heartbeat:
@@ -547,8 +543,14 @@ def _loop_tick_probe_plan(
     elif raw_armed is True:
         armed = True
     else:
-        # Malformed or explicitly false: never a reason to escalate.
+        # Malformed or explicitly false: never a reason to probe or escalate.
         armed = False
+    raw_port = heartbeat.get("loop_tick_tcp_port")
+    tcp_port: int | None = None
+    if armed is True and raw_port is not None and not isinstance(raw_port, bool):
+        port = _coerce_int(raw_port)
+        if 0 < port <= 65535:
+            tcp_port = port
     return _LoopTickPlan(pid=pid, tcp_port=tcp_port, armed=armed)
 
 
@@ -573,10 +575,11 @@ def _loop_tick_verdict(
     """
     if plan is None or age is None:
         return current
-    if probe_result is True:
+    effective_probe = probe_result if plan.armed is True else None
+    if effective_probe is True:
         return GatewayLoopHealth.ALIVE
     if age <= _HEARTBEAT_TICKING_SECONDS:
-        return GatewayLoopHealth.UNKNOWN if probe_result is False else current
+        return GatewayLoopHealth.UNKNOWN if effective_probe is False else current
     # Past the stale budget the witness decides, exactly as upstream escalates
     # (``:465-497``): there is no milder band between the budget and the
     # old on-loop 300 s cutoff, because a gateway wedged for four minutes is
@@ -586,7 +589,7 @@ def _loop_tick_verdict(
         return GatewayLoopHealth.LEGACY
     if plan.armed is False:
         return GatewayLoopHealth.UNKNOWN
-    if probe_result is False:
+    if effective_probe is False:
         return GatewayLoopHealth.WEDGED if sustained_silence else GatewayLoopHealth.STALE
     return GatewayLoopHealth.UNKNOWN
 
@@ -911,12 +914,13 @@ def _receipt_looks_unfinished(data: JsonMapping) -> bool:
     else vouched for success — otherwise a successful update looks unfinished and
     its pre-pull plan SHAs retrigger a restart forever.
     """
-    exit_code = data.get("exit_code")
+    raw_exit_code = data.get("exit_code")
+    exit_code = None if isinstance(raw_exit_code, bool) else raw_exit_code
     outcome = data.get("outcome")
     unfinished_outcome = isinstance(outcome, str) and outcome in _UNFINISHED_OUTCOMES
-    if exit_code not in (0, None) or unfinished_outcome:
+    if isinstance(raw_exit_code, bool) or exit_code not in (0, None) or unfinished_outcome:
         return True
-    if _as_dict(data.get("gateway_restart")).get("incomplete"):
+    if _coerce_bool(_as_dict(data.get("gateway_restart")).get("incomplete")):
         return True
     succeeded = exit_code == 0 or outcome == "success"
     return bool(data.get("stop_reason")) and not succeeded
@@ -1065,8 +1069,6 @@ def _read_start_storm(
     if cap <= 0 or not path.is_file():
         return _StartStorm(cap=cap, window_seconds=window_seconds)
     text = _read_text_capped(path, root)
-    if not text and _file_size(path) > 0:
-        return _StartStorm(cap=cap, window_seconds=window_seconds)
     starts: list[float] = []
     for line in text.splitlines():
         try:
@@ -1283,7 +1285,7 @@ def _gateway_ledger_fields(
     newest_start = max(starts) if starts and running else None
     return {
         "gateway_incarnation_count": rows.incarnation_count,
-        "gateway_restarts_24h": sum(1 for start in starts if now - start <= _DAY_SECONDS),
+        "gateway_restarts_24h": sum(1 for start in starts if 0 <= now - start <= _DAY_SECONDS),
         "current_incarnation_uptime_seconds": _age_seconds(newest_start, now),
         "pending_delivery_count": sum(counts.get(state) or 0 for state in _PENDING_DELIVERY_STATES),
         "failed_delivery_count": counts.get("failed") or 0,
@@ -1365,11 +1367,8 @@ def _dead_target_platform(info: dict[str, Any]) -> str:
 
 
 def _dead_target_marked_at(info: dict[str, Any]) -> float | None:
-    raw = info.get("marked_at")
-    if isinstance(raw, bool) or not isinstance(raw, int | float):
-        return None
-    value = float(raw)
-    return value if math.isfinite(value) and value > 0 else None
+    value = _coerce_finite_float_or_none(info.get("marked_at"))
+    return value if value is not None and value > 0 else None
 
 
 def _dead_target_fields(rows: _DeadTargetRows, now: float) -> dict[str, Any]:
@@ -1421,7 +1420,7 @@ def _restart_loop_policy(cfg: JsonMapping) -> _RestartLoopPolicy:
 
     def int_or(key: str, default: int, *, positive: bool) -> int:
         value = section.get(key)
-        if isinstance(value, int) and (value > 0 or not positive):
+        if isinstance(value, int) and not isinstance(value, bool) and (value > 0 or not positive):
             return int(value)
         return default
 
@@ -1436,10 +1435,8 @@ def _restart_loop_boots(data: JsonMapping) -> list[float]:
     """Recorded boot epochs; junk entries are dropped like ``_load_boots`` does."""
     boots: list[float] = []
     for raw in _as_list(data.get("boots"))[:_RESTART_LOOP_BOOT_LIMIT]:
-        if isinstance(raw, bool) or not isinstance(raw, int | float):
-            continue
-        value = float(raw)
-        if math.isfinite(value):
+        value = _coerce_finite_float_or_none(raw)
+        if value is not None:
             boots.append(value)
     return boots
 
@@ -1496,12 +1493,7 @@ def _restart_loop_fields(
 
 
 def _restart_notice_fields(data: JsonMapping, now: float) -> dict[str, Any]:
-    raw_requested = data.get("requested_at")
-    requested = (
-        float(raw_requested)
-        if isinstance(raw_requested, int | float) and not isinstance(raw_requested, bool)
-        else None
-    )
+    requested = _coerce_finite_float_or_none(data.get("requested_at"))
     return {
         "restart_notice_pending": bool(data),
         "restart_notice_requested_age_seconds": _age_seconds(requested, now),
@@ -1528,9 +1520,13 @@ def _serve_obligation_paths(directory: Path, root: Path) -> tuple[list[Path], bo
         return [], False
     paths: list[Path] = []
     truncated = False
+    max_scanned = _SERVE_OBLIGATION_SCAN_LIMIT * 4
     with os.scandir(directory) as entries:
-        for entry in entries:
-            if not entry.name.endswith(".json"):
+        for scanned, entry in enumerate(entries):
+            if scanned >= max_scanned:
+                truncated = True
+                break
+            if not entry.name.endswith(".json") or entry.is_symlink():
                 continue
             if len(paths) >= _SERVE_OBLIGATION_SCAN_LIMIT:
                 truncated = True
@@ -1542,18 +1538,16 @@ def _serve_obligation_paths(directory: Path, root: Path) -> tuple[list[Path], bo
 def _serve_obligation_row(data: JsonMapping) -> tuple[str, str, int, float] | None:
     """``(kind, profile, pid, create_time)`` for a well-formed record, else None."""
     pid = data.get("pid")
-    created = data.get("create_time")
     if type(pid) is not int or pid <= 0:
         return None
-    if isinstance(created, bool) or not isinstance(created, int | float):
-        return None
-    if not math.isfinite(float(created)) or created <= 0:
+    created = _coerce_finite_float_or_none(data.get("create_time"))
+    if created is None or created <= 0:
         return None
     return (
         _excerpt(data.get("kind") or "unknown", _BACKEND_LABEL_CHARS),
         _excerpt(data.get("profile") or "unknown", _BACKEND_LABEL_CHARS),
         pid,
-        float(created),
+        created,
     )
 
 

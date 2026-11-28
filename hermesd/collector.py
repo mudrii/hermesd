@@ -8,6 +8,7 @@ private name it resolved before the package split.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import heapq
 import json
@@ -35,6 +36,7 @@ from hermesd.collect.common import (
     _coerce_bool,
     _coerce_float,
     _coerce_int,
+    _coerce_pid,
     _db_source_signature,
     _DbSourceSignature,
     _excerpt,
@@ -51,6 +53,7 @@ from hermesd.collect.common import (
     _printable_capped,
     _read_tail_text,
     _read_text_capped,
+    _read_text_capped_strict,
     _safe_capped_file,
     _safe_child_path,
     _safe_mtime,
@@ -196,6 +199,7 @@ from hermesd.collect.migration import (
 from hermesd.collect.operations import (
     _BOUNDED_SCAN_LIMIT,
     LogGrowthSamples,
+    ProcessReceiptCache,
     StateDbRead,
     TreeSizeCache,
     _checkpoint_prune_interval_seconds,
@@ -205,7 +209,7 @@ from hermesd.collect.operations import (
     _live_log_tail,
     _moa_latest_record_summary,
     _model_cache_counts,
-    _pending_record_created_at,
+    _pending_record_created_at_strict,
     _read_checkpoint_prune_marker,
     _read_corrupt_ledger_marker,
     _read_delegation_live_manifests,
@@ -216,6 +220,7 @@ from hermesd.collect.operations import (
     _read_projects_state,
     _read_state_snapshots,
     _read_verification_evidence,
+    _snapshot_manifest_update,
     _state_db_update,
 )
 from hermesd.collect.operations import (
@@ -230,7 +235,7 @@ from hermesd.collect.plugins import (
     CatalogCacheEntry,
     CatalogProvenance,
     ManifestChoice,
-    RemovedCatalogEntry,
+    RemovedCatalogIndex,
     catalog_provenance,
     catalog_update_available,
     category_prefix,
@@ -242,7 +247,6 @@ from hermesd.collect.plugins import (
     parse_portable_manifest,
     plugin_key,
     plugin_name_set,
-    removed_catalog_match,
     requires_hermes_spec,
     resolve_plugin_kind,
 )
@@ -731,35 +735,45 @@ _EMPTY_ACTIVE_SURFACE_READOUT = _ActiveSurfaceReadout()
 def _model_usage_from_rows(rows: list[dict[str, Any]]) -> tuple[ModelUsage, ...]:
     return tuple(
         ModelUsage(
-            model=row.get("model") or "",
-            provider=row.get("provider") or "",
-            task=row.get("task") or "",
-            api_calls=row.get("api_calls") or 0,
-            input_tokens=row.get("input_tokens") or 0,
-            output_tokens=row.get("output_tokens") or 0,
-            cache_read_tokens=row.get("cache_read_tokens") or 0,
-            cache_write_tokens=row.get("cache_write_tokens") or 0,
-            reasoning_tokens=row.get("reasoning_tokens") or 0,
+            model=str(row.get("model") or ""),
+            provider=str(row.get("provider") or ""),
+            task=str(row.get("task") or ""),
+            api_calls=_coerce_int(row.get("api_calls")),
+            input_tokens=_coerce_int(row.get("input_tokens")),
+            output_tokens=_coerce_int(row.get("output_tokens")),
+            cache_read_tokens=_coerce_int(row.get("cache_read_tokens")),
+            cache_write_tokens=_coerce_int(row.get("cache_write_tokens")),
+            reasoning_tokens=_coerce_int(row.get("reasoning_tokens")),
             estimated_cost_usd=_coerce_float(row.get("estimated_cost_usd")),
             actual_cost_usd=_coerce_float(row.get("actual_cost_usd")),
             has_actual_cost=_coerce_float(row.get("actual_cost_usd")) > 0,
             reported_cost_usd=_coerce_float(row.get("reported_cost_usd")),
             estimated_only_cost_usd=_coerce_float(row.get("estimated_only_cost_usd")),
-            reported_row_count=row.get("reported_row_count") or 0,
-            row_count=row.get("row_count") or 0,
-            last_seen=row.get("last_seen") or 0.0,
+            reported_row_count=_coerce_int(row.get("reported_row_count")),
+            row_count=_coerce_int(row.get("row_count")),
+            last_seen=_coerce_float(row.get("last_seen")),
         )
         for row in rows
     )
 
 
-def _read_blocked_scripts(root: Path, home: Path, *, now: float) -> dict[str, Any]:
+def _read_blocked_scripts(
+    root: Path, home: Path, *, now: float, had_last_good: bool = False
+) -> dict[str, Any]:
     """Stat ``cache/blocked-scripts/`` (bounded); contents are never read.
 
     These are shell scripts the agent refused to run, so only the file name,
     the count and the newest mtime are surfaced.
     """
-    if not _safe_child_path(root, home) or not root.is_dir():
+    if not _safe_child_path(root, home):
+        if had_last_good:
+            raise RuntimeError("blocked-scripts directory became unsafe")
+        return {
+            "blocked_script_count": 0,
+            "newest_blocked_script_age_seconds": None,
+            "blocked_script_names": [],
+        }
+    if not root.is_dir():
         return {
             "blocked_script_count": 0,
             "newest_blocked_script_age_seconds": None,
@@ -954,7 +968,7 @@ class Collector:
         # is what turns a shrink into a visible warning — one that stands until
         # the table recovers — instead of a silent "fewer chats than last tick".
         self._last_generation_chat_count: int | None = None
-        self._log_stream_cache: dict[str, tuple[float | None, int, LogStream]] = {}
+        self._log_stream_cache: dict[str, tuple[tuple[int, int, int], LogStream]] = {}
         # Keyed by (output root, job id): a job id may itself contain ':'.
         # Per-receipt parse cache for cron/bot_chat_pending/, by file signature.
         self._bot_chat_cache: dict[str, tuple[_BotChatSignature, _BotChatReceipt | None]] = {}
@@ -1003,6 +1017,21 @@ class Collector:
         # telemetry/shared_metrics/metrics.sqlite3 readout keyed on the db+WAL
         # signature, so an idle store is not re-queried every refresh.
         self._shared_metrics_cache: tuple[_DbSourceSignature, dict[str, Any]] | None = None
+        self._process_receipt_cache: ProcessReceiptCache = {}
+        self._plugin_catalog_cache: (
+            tuple[
+                tuple[str, int, int],
+                tuple[dict[str, CatalogCacheEntry], RemovedCatalogIndex] | None,
+            ]
+            | None
+        ) = None
+        self._update_history_cache: (
+            tuple[
+                tuple[tuple[str, tuple[str, int, int] | None], ...],
+                list[tuple[str, float | None, str, bool]],
+            ]
+            | None
+        ) = None
         # Session-row-derived values, one entry per derived name: the rows
         # list itself (compared by identity), then (local date, entry-specific
         # deps) — see _derived_from_rows.
@@ -1022,7 +1051,7 @@ class Collector:
 
     def collect(self) -> DashboardState:
         with self._lock:
-            if self._closed:
+            if self._closed or self._closing.is_set():
                 raise RuntimeError("collector is closed")
             self._prune_stale_caches()
             self._collect_pass += 1
@@ -1041,7 +1070,8 @@ class Collector:
         for db_path in [path for path in self._kanban_snapshots if _path_confirmed_gone(path)]:
             owner = self._kanban_snapshots.pop(db_path)[2]
             if owner is not None:
-                owner.cleanup()
+                with contextlib.suppress(OSError):
+                    owner.cleanup()
         self._derived_file_cache = {
             key: entry
             for key, entry in self._derived_file_cache.items()
@@ -1051,6 +1081,37 @@ class Collector:
             key: entry
             for key, entry in self._cron_excerpt_cache.items()
             if not _path_confirmed_gone(key[0] / key[1])
+        }
+        self._checkpoint_summary_cache = {
+            key: entry
+            for key, entry in self._checkpoint_summary_cache.items()
+            if not _path_confirmed_gone(Path(key))
+        }
+        profiles_dir = self._paths.shared_path("profiles")
+        self._profile_count_cache = {
+            name: entry
+            for name, entry in self._profile_count_cache.items()
+            if not _path_confirmed_gone(profiles_dir / name)
+        }
+        self._log_stream_cache = {
+            key: entry
+            for key, entry in self._log_stream_cache.items()
+            if not _path_confirmed_gone(Path(key))
+        }
+        self._session_tool_names_cache = {
+            key: entry
+            for key, entry in self._session_tool_names_cache.items()
+            if not _path_confirmed_gone(Path(key))
+        }
+        self._tree_size_cache = {
+            key: entry
+            for key, entry in self._tree_size_cache.items()
+            if not _path_confirmed_gone(Path(key))
+        }
+        self._process_receipt_cache = {
+            key: entry
+            for key, entry in self._process_receipt_cache.items()
+            if not _path_confirmed_gone(Path(key))
         }
 
     def _build_dashboard_state(
@@ -1769,11 +1830,15 @@ class Collector:
         if last is None:
             return restored
         flags = {
-            plugin.name: {name: getattr(plugin, name) for name in _PLUGIN_CATALOG_FLAGS}
+            (plugin.manifest_key or plugin.name): {
+                name: getattr(plugin, name) for name in _PLUGIN_CATALOG_FLAGS
+            }
             for plugin in last.plugins
         }
         plugins = [
-            plugin.model_copy(update=flags[plugin.name]) if plugin.name in flags else plugin
+            plugin.model_copy(update=flags[plugin.manifest_key or plugin.name])
+            if (plugin.manifest_key or plugin.name) in flags
+            else plugin
             for plugin in current.plugins
         ]
         return restored.model_copy(update={"plugins": plugins})
@@ -1928,8 +1993,16 @@ class Collector:
 
     def _collect_gateway(self) -> GatewayState:
         path = self._paths.shared_path("gateway_state.json")
+        last_gw = self._last_good_by_source.get("gateway")
+        had_gw = bool(last_gw is not None and (last_gw.state or last_gw.pid or last_gw.platforms))
+        if not self._present_or_confirmed_absent(
+            path.name,
+            path.is_symlink() or _exists_strict(path),
+            had_last_good=had_gw,
+        ):
+            return GatewayState()
         if not _safe_child_path(path, self._paths.root_home):
-            if "gateway" in self._last_good_by_source:
+            if had_gw:
                 raise RuntimeError(f"{path.name} became unsafe")
             return GatewayState()
         data = self._read_json_reporting_stale(path)
@@ -2107,9 +2180,15 @@ class Collector:
         the gateway process, so a restart starts a fresh count.
         """
         path = self._paths.shared_path("state", "gateway.heartbeat")
-        heartbeat = (
-            self._read_json_cached(path) if _safe_child_path(path, self._paths.root_home) else {}
-        )
+        last_hb = self._last_good_by_source.get("gateway_heartbeat")
+        had_hb = last_hb is not None and last_hb.loop_health is not GatewayLoopHealth.UNKNOWN
+        if not _safe_child_path(path, self._paths.root_home):
+            if had_hb:
+                raise RuntimeError(f"{path.name} became unsafe")
+            return gateway
+        heartbeat = self._read_json_cached(path)
+        if self._file_cache.last_read_was_stale(path):
+            raise RuntimeError(f"{path.name} is unreadable; keeping last-good values")
         plan = _loop_tick_probe_plan(
             heartbeat,
             gateway.pid,
@@ -2122,10 +2201,17 @@ class Collector:
         if plan.pid != self._loop_tick_strike_pid:
             self._loop_tick_strike_pid = plan.pid
             self._loop_tick_silent_strikes = 0
-        probe_result = self._loop_tick_probe(plan.pid, plan.tcp_port)
-        if probe_result is False:
-            self._loop_tick_silent_strikes += 1
+        # Only probe the witness when the gateway explicitly armed it; probing
+        # a disarmed/unadvertised port or socket risks hitting unrelated services
+        # or stalling the collector tick.
+        if plan.armed is True:
+            probe_result = self._loop_tick_probe(plan.pid, plan.tcp_port)
+            if probe_result is False:
+                self._loop_tick_silent_strikes += 1
+            else:
+                self._loop_tick_silent_strikes = 0
         else:
+            probe_result = None
             self._loop_tick_silent_strikes = 0
         health = _loop_tick_verdict(
             gateway.loop_health,
@@ -2217,7 +2303,10 @@ class Collector:
     def _with_update_receipt(self, gateway: GatewayState) -> GatewayState:
         path = self._paths.shared_path("logs", "update_receipts", "latest.json")
         last = self._last_good_by_source.get("update_receipt")
-        data = self._read_liveness_json(path, bool(last is not None and last.last_update_outcome))
+        data = self._read_liveness_json(
+            path,
+            bool(last is not None and (last.last_update_outcome or last.update_receipt_unfinished)),
+        )
         receipt = _update_receipt_status(data, self._clock(), gateway.code_sha)
         return gateway.model_copy(update=receipt.as_update())
 
@@ -2226,7 +2315,15 @@ class Collector:
         readout = self._state_db_for(
             "gateway_ledgers",
             "state.db gateway ledgers",
-            had_last_good=last is not None and bool(last.gateway_incarnation_count),
+            had_last_good=bool(
+                last is not None
+                and (
+                    last.gateway_incarnation_count
+                    or last.pending_delivery_count
+                    or last.failed_delivery_count
+                    or last.gateway_backend_groups
+                )
+            ),
         )
         if readout is None:
             return gateway
@@ -2245,12 +2342,16 @@ class Collector:
         """
         path = self._paths.profile_path("gateway", "dead_targets.json")
         last = self._last_good_by_source.get("dead_targets")
-        data = self._read_liveness_json(
+        had_last_good = bool(last is not None and last.dead_target_count)
+        # Capture signature BEFORE reading inside _signature_cached so a write
+        # racing the read cannot pin V1 rows under V2's signature.
+        rows = self._signature_cached(
+            "dead_targets",
             path,
-            bool(last is not None and last.dead_target_count),
-            root=self._paths.profile_home,
+            lambda: _dead_target_rows(
+                self._read_liveness_json(path, had_last_good, root=self._paths.profile_home)
+            ),
         )
-        rows = self._signature_cached("dead_targets", path, lambda: _dead_target_rows(data))
         return gateway.model_copy(update=_dead_target_fields(rows, self._clock()))
 
     def _with_restart_loop(self, gateway: GatewayState) -> GatewayState:
@@ -2324,18 +2425,26 @@ class Collector:
         """
         directory = self._paths.shared_path("logs", "update_receipts")
         root = self._paths.root_home
-
-        def read_rows() -> list[tuple[str, float | None, str, bool]]:
+        candidate_paths = [
+            path for path in _update_history_paths(directory, root) if _safe_child_path(path, root)
+        ]
+        # Key on per-file signatures so in-place edits or permission recoveries
+        # invalidate the cache even when the directory's own mtime is unchanged.
+        file_sigs = tuple((path.name, _file_signature(path)) for path in candidate_paths)
+        cached_hist = self._update_history_cache
+        if cached_hist is not None and cached_hist[0] == file_sigs:
+            rows = cached_hist[1]
+        else:
             rows = []
-            for path in _update_history_paths(directory, root):
-                if not _safe_child_path(path, root):
-                    continue
+            all_readable = True
+            for path in candidate_paths:
                 data = self._read_json_cached(path)
-                if data and not self._file_cache.last_read_was_stale(path):
+                if self._file_cache.last_read_was_stale(path):
+                    all_readable = False
+                elif data:
                     rows.append(_receipt_history_row(data))
-            return rows
-
-        rows = self._signature_cached("update_history", directory, read_rows)
+            if all_readable:
+                self._update_history_cache = (file_sigs, rows)
         return gateway.model_copy(update=_update_history_fields(rows, self._clock()))
 
     def _collect_migration(self, gateway: GatewayState, *, gateway_fresh: bool) -> MigrationState:
@@ -2565,12 +2674,13 @@ class Collector:
                 total_count += 1
                 if len(entries) < _ACTIVE_SURFACE_LIMIT:
                     entries.append(entry)
-        pids = sorted({_coerce_int(entry.get("pid")) for entry in entries} - {0})
+        pids = sorted({_coerce_pid(entry.get("pid")) for entry in entries} - {0})
         observed = self._process_start_times(pids) if pids else {}
         now = self._clock()
         surfaces = []
         for entry in entries:
-            pid = _coerce_int(entry.get("pid"))
+            raw_pid = entry.get("pid")
+            pid = 0 if isinstance(raw_pid, bool) else _coerce_int(raw_pid)
             raw_start = entry.get("process_start_time")
             recorded = _coerce_float(raw_start) if raw_start is not None else 0.0
             # Presence of metadata.shared_runtime_url is the whole joinable
@@ -2796,24 +2906,30 @@ class Collector:
         if self._db.last_read_tool_stats_stale:
             raise RuntimeError("tool stats are stale")
         if rows:
-            return [ToolStats(name=r["tool_name"], call_count=r["call_count"]) for r in rows]
+            return [
+                ToolStats(
+                    name=str(r.get("tool_name") or ""),
+                    call_count=_coerce_int(r.get("call_count")),
+                )
+                for r in rows
+            ]
         # Fall back to per-session tool_call_count
         if session_rows_stale:
             raise RuntimeError("session rows are stale")
         sessions = session_rows if session_rows is not None else self._db.read_sessions()
         stats = []
         for s in sessions:
-            tc = s.get("tool_call_count") or 0
+            tc = _coerce_int(s.get("tool_call_count"))
             if tc > 0:
                 sid = str(s.get("id") or "?")
-                src = s.get("source") or "?"
+                src = str(s.get("source") or "?")
                 label = f"{src}:{sid[-6:]}"
                 stats.append(ToolStats(name=label, call_count=tc))
         return sorted(stats, key=lambda t: t.call_count, reverse=True)
 
     def _collect_total_tool_calls(self, rows: list[dict[str, Any]] | None = None) -> int:
         rows = self._session_rows_or_read(rows)
-        return sum(r.get("tool_call_count") or 0 for r in rows)
+        return sum(_coerce_int(r.get("tool_call_count")) for r in rows)
 
     def _collect_background_processes(self) -> list[BackgroundProcessInfo]:
         # hermes-agent >= 0.21 registers live processes in spawn-ledger.json;
@@ -2829,8 +2945,11 @@ class Collector:
         if ledger:
             return [
                 _background_process_from_ledger(entry, self._pid_exists)
-                for entry in ledger
-                if _coerce_int(entry.get("pid")) > 0 or str(entry.get("session_id") or "")
+                for entry in ledger[:500]
+                if (
+                    (0 if isinstance(entry.get("pid"), bool) else _coerce_int(entry.get("pid"))) > 0
+                    or str(entry.get("session_id") or "")
+                )
             ]
         processes_path = self._paths.shared_path("processes.json")
         entries = (
@@ -2838,11 +2957,13 @@ class Collector:
             if _safe_child_path(processes_path, self._paths.root_home)
             else []
         )
+        if self._file_cache.last_read_was_stale(processes_path):
+            raise RuntimeError(f"{processes_path.name} is unreadable; keeping last-good values")
         return [
             BackgroundProcessInfo(
                 session_id=str(entry.get("session_id") or ""),
                 command=_redact_command_string(str(entry.get("command") or "")[:4096])[:400],
-                pid=_coerce_int(entry.get("pid")),
+                pid=(proc_pid := _coerce_pid(entry.get("pid"))),
                 pid_scope=str(entry.get("pid_scope") or ""),
                 cwd=str(entry.get("cwd") or ""),
                 started_at=_coerce_float(entry.get("started_at")),
@@ -2856,10 +2977,10 @@ class Collector:
                 watcher_thread_id=str(entry.get("watcher_thread_id") or ""),
                 watcher_message_id=str(entry.get("watcher_message_id") or ""),
                 watcher_interval=_coerce_int(entry.get("watcher_interval")),
-                watch_patterns=[str(item) for item in _as_list(entry.get("watch_patterns"))],
-                alive=self._process_alive(_coerce_int(entry.get("pid"))),
+                watch_patterns=[str(item) for item in _as_list(entry.get("watch_patterns"))[:50]],
+                alive=self._process_alive(proc_pid),
             )
-            for entry in entries
+            for entry in entries[:500]
             if str(entry.get("session_id") or "")
         ]
 
@@ -2883,13 +3004,13 @@ class Collector:
         if not _safe_child_path(ledger_path, self._paths.root_home):
             return processes
         by_pid = {
-            _coerce_int(entry.get("pid")): entry
-            for entry in self._read_json_list_cached(ledger_path)
-            if _coerce_int(entry.get("pid")) > 0
+            pid: entry
+            for entry in self._read_json_list_cached(ledger_path)[:500]
+            if (pid := _coerce_pid(entry.get("pid"))) > 0
         }
         if not by_pid:
             return processes
-        spawners = {_coerce_int(entry.get("spawner_pid")) for entry in by_pid.values()}
+        spawners = {_coerce_pid(entry.get("spawner_pid")) for entry in by_pid.values()}
         observed = self._process_start_times(sorted((set(by_pid) | spawners) - {0}))
         enriched: list[BackgroundProcessInfo] = []
         for process in processes:
@@ -2900,7 +3021,7 @@ class Collector:
             identity = _worker_identity(
                 process.pid, _optional_epoch(entry.get("create_time")), observed, self._pid_exists
             )
-            spawner_pid = _coerce_int(entry.get("spawner_pid"))
+            spawner_pid = _coerce_pid(entry.get("spawner_pid"))
             spawner_create = _optional_epoch(entry.get("spawner_create"))
             spawner = _worker_identity(
                 spawner_pid,
@@ -4031,13 +4152,27 @@ class Collector:
         return readout
 
     def _with_blocked_scripts(self, operations: OperationsState) -> OperationsState:
+        last = self._last_good_by_source.get("blocked_scripts")
+        had_last_good = bool(last is not None and last.blocked_script_count)
         return operations.model_copy(
             update=_read_blocked_scripts(
                 self._paths.shared_path("cache", "blocked-scripts"),
                 self._paths.root_home,
                 now=self._clock(),
+                had_last_good=had_last_good,
             )
         )
+
+    def _cached_pending_created_at(self, path: Path, home: Path) -> float | None:
+        """Signature-cached pending created_at that never caches transient OSError."""
+        try:
+            return self._signature_cached(
+                "pending-created-at",
+                path,
+                lambda: _pending_record_created_at_strict(path, home),
+            )
+        except OSError:
+            return None
 
     def _with_pending_actions(self, operations: OperationsState) -> OperationsState:
         """Staged writes under PROFILE ``pending/`` (``tools/write_approval.py:64-65``).
@@ -4051,13 +4186,20 @@ class Collector:
                 self._paths.profile_path("pending"),
                 self._paths.profile_home,
                 now=self._clock(),
-                created_at=lambda path, home: self._signature_cached(
-                    "pending-created-at",
-                    path,
-                    lambda: _pending_record_created_at(path, home),
-                ),
+                created_at=self._cached_pending_created_at,
             )
         )
+
+    def _cached_journal_mode(self, path: Path) -> tuple[str, str]:
+        """Signature-cached SQLite header probe that never caches transient OSError."""
+        try:
+            return self._signature_cached(
+                "journal-mode",
+                path,
+                lambda: _read_journal_mode(path, raise_io_error=True),
+            )
+        except OSError as exc:
+            return "", exc.strerror or str(exc) or type(exc).__name__
 
     def _collect_disk_usage(self) -> DiskUsageState:
         """Disk & retention readout (``hermes doctor``'s size checks, read-only)."""
@@ -4070,9 +4212,7 @@ class Collector:
             now=self._clock(),
             tree_cache=self._tree_size_cache,
             log_samples=self._log_growth_samples,
-            journal_mode=lambda path: self._signature_cached(
-                "journal-mode", path, lambda: _read_journal_mode(path)
-            ),
+            journal_mode=self._cached_journal_mode,
         )
 
     def _with_state_snapshots(self, operations: OperationsState) -> OperationsState:
@@ -4082,6 +4222,11 @@ class Collector:
                 self._paths.root_home,
                 now=self._clock(),
                 size_cache=self._tree_size_cache,
+                manifest_reader=lambda snap, home: self._signature_cached(
+                    "snapshot-manifest",
+                    snap / "manifest.json",
+                    lambda: _snapshot_manifest_update(snap, home),
+                ),
             )
         )
 
@@ -4240,6 +4385,7 @@ class Collector:
                     receipts_dir,
                     self._paths.profile_home,
                     now=self._clock(),
+                    cache=self._process_receipt_cache,
                 )
             }
         )
@@ -4367,11 +4513,16 @@ class Collector:
         for path in (suppressed, ledger, claim):
             if not _safe_or_absent_child_path(path, root):
                 raise RuntimeError(f"unsafe curator file: {path.name}")
+        strict_reader = (
+            _read_text_capped_strict
+            if self._text_reader is _read_text_capped
+            else self._text_reader
+        )
         suppressed_count = (
             self._signature_cached(
                 "curator_suppressed",
                 suppressed,
-                lambda: _suppressed_count(self._text_reader(suppressed, root)),
+                lambda: _suppressed_count(strict_reader(suppressed, root)),
             )
             if _exists_strict(suppressed)
             else 0
@@ -4452,7 +4603,7 @@ class Collector:
                     # a .bak and a .lock sibling that the *.json glob excludes.
                     "cron/state/pr_monitor*.json",
                 )
-                for path in base.glob(pattern)
+                for path in islice(base.glob(pattern), _BOUNDED_SCAN_LIMIT)
                 if path.is_file() and not path.is_symlink() and _path_resolves_under(path, base)
             }
         )
@@ -4587,7 +4738,7 @@ class Collector:
             return []
 
         hooks: list[HookInfo] = []
-        for hook_dir in sorted(hooks_dir.iterdir()):
+        for hook_dir in sorted(islice(hooks_dir.iterdir(), _BOUNDED_SCAN_LIMIT)):
             if not hook_dir.is_dir():
                 continue
             manifest_path = hook_dir / "HOOK.yaml"
@@ -4750,6 +4901,18 @@ class Collector:
         The readout is reused until the db or its WAL changes.
         """
         path = self._paths.profile_path("telemetry", "shared_metrics", "metrics.sqlite3")
+        last_metrics = self._last_good_by_source.get("shared_metrics")
+        had_metrics = bool(last_metrics is not None and last_metrics.shared_metrics_present)
+        if not self._present_or_confirmed_absent(
+            path.name,
+            path.is_symlink() or _exists_strict(path),
+            had_last_good=had_metrics,
+        ):
+            self._shared_metrics_cache = None
+            empty = IntegrationsState()
+            return current.model_copy(
+                update={name: getattr(empty, name) for name in _SHARED_METRICS_FIELDS}
+            )
         if not _safe_or_absent_child_path(path, self._paths.profile_home):
             raise RuntimeError("unsafe shared metrics database")
         if not _exists_strict(path):
@@ -4816,8 +4979,19 @@ class Collector:
             )
         if cache_path.is_symlink() or not _path_resolves_under(cache_path, self._paths.root_home):
             raise RuntimeError(f"unsafe plugin catalog cache: {cache_path.name}")
-        parsed = parse_catalog_cache(self._read_json_cached(cache_path))
-        if parsed is None:
+        raw_catalog = self._read_json_reporting_stale(cache_path)
+        sig = _file_signature(cache_path)
+        cached_catalog = self._plugin_catalog_cache
+        if cached_catalog is not None and sig is not None and cached_catalog[0] == sig:
+            indexed = cached_catalog[1]
+        else:
+            parsed = parse_catalog_cache(raw_catalog)
+            indexed = (
+                None if parsed is None else (parsed[0], RemovedCatalogIndex.from_rows(parsed[1]))
+            )
+            if sig is not None:
+                self._plugin_catalog_cache = (sig, indexed)
+        if indexed is None:
             # Present but unusable: keep the discovered plugins unevaluated and
             # make the panel say so instead of claiming a match.
             return current.model_copy(
@@ -4829,9 +5003,10 @@ class Collector:
                     "plugin_catalog_removed_count": 0,
                 }
             )
-        entries, removed = parsed
+        entries, removed_index = indexed
         plugins = [
-            self._flag_plugin_with_catalog(plugin, entries, removed) for plugin in current.plugins
+            self._flag_plugin_with_catalog(plugin, entries, removed_index)
+            for plugin in current.plugins
         ]
         return current.model_copy(
             update={
@@ -4852,13 +5027,11 @@ class Collector:
         self,
         plugin: PluginInfo,
         entries: dict[str, CatalogCacheEntry],
-        removed: list[RemovedCatalogEntry],
+        removed_index: RemovedCatalogIndex,
     ) -> PluginInfo:
         entry = entries.get(plugin.catalog_name) if plugin.catalog_name else None
         update = catalog_update_available(plugin.catalog_sha, entry)
-        match = removed_catalog_match(
-            plugin.name, plugin.catalog_name, plugin.catalog_repo, removed=removed
-        )
+        match = removed_index.match(plugin.name, plugin.catalog_name, plugin.catalog_repo)
         if not update and match is None:
             return plugin
         return plugin.model_copy(
@@ -5108,7 +5281,7 @@ class Collector:
             return []
 
         checkpoints: list[CheckpointInfo] = []
-        for repo_dir in sorted(checkpoints_dir.iterdir()):
+        for repo_dir in sorted(islice(checkpoints_dir.iterdir(), _BOUNDED_SCAN_LIMIT)):
             if repo_dir.is_symlink() or not repo_dir.is_dir():
                 continue
             checkpoints.append(self._summarize_checkpoint(repo_dir))
@@ -5482,20 +5655,34 @@ class Collector:
         # resolves elsewhere under the root is outside the profile's scope, and
         # an in-home symlink (e.g. logs/agent.log -> ../.env) must be refused.
         home = self._paths.profile_home if scope is SourceScope.PROFILE else self._paths.root_home
-        if not _safe_child_path(path, home) or not path.exists():
+        if not _safe_child_path(path, home):
             return LogStream(
                 name=name, path=path.name, scope=scope, lines=self._log_cache.get(key, [])
             )
-        size_bytes = _file_size(path)
-        mtime = _mtime(path)
+        try:
+            st = path.stat()
+        except OSError:
+            self._log_stream_cache.pop(key, None)
+            return LogStream(
+                name=name, path=path.name, scope=scope, lines=self._log_cache.get(key, [])
+            )
+        size_bytes = st.st_size
+        mtime = st.st_mtime
+        sig = (st.st_mtime_ns, size_bytes, st.st_ino)
         cached_stream = self._log_stream_cache.get(key)
-        if (
-            cached_stream is not None
-            and mtime is not None
-            and cached_stream[0] == mtime
-            and cached_stream[1] == size_bytes
-        ):
-            return cached_stream[2]
+        if cached_stream is not None and cached_stream[0] == sig:
+            return cached_stream[1]
+        if size_bytes == 0:
+            stream = LogStream(
+                name=name,
+                path=path.name,
+                scope=scope,
+                size_bytes=0,
+                mtime=mtime,
+                lines=self._log_cache.get(key, []),
+            )
+            self._log_stream_cache[key] = (sig, stream)
+            return stream
         try:
             text = _read_tail_text(path, self._log_tail_bytes)
             lines = text.strip().splitlines()[-max_lines:]
@@ -5533,7 +5720,7 @@ class Collector:
                 mtime=mtime,
                 lines=result if result else self._log_cache.get(key, []),
             )
-            self._log_stream_cache[key] = (mtime, size_bytes, stream)
+            self._log_stream_cache[key] = (sig, stream)
             return stream
         except OSError:
             return LogStream(
@@ -5621,8 +5808,10 @@ class Collector:
             self._closed = True
             for _source, snapshot in self._kanban_snapshots.items():
                 if snapshot[2] is not None:
-                    snapshot[2].cleanup()
+                    with contextlib.suppress(OSError):
+                        snapshot[2].cleanup()
             self._kanban_snapshots.clear()
-            clear_snapshot_cache()
+            with contextlib.suppress(OSError):
+                clear_snapshot_cache()
             clear_redaction_memo()
             self._db.close()

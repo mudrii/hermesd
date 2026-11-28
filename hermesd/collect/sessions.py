@@ -14,6 +14,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from hermesd.collect.common import (
+    _MAX_PID,
     _age_seconds,
     _as_list,
     _coerce_bool,
@@ -364,7 +365,10 @@ def _context_limit_for(context_lengths: Mapping[str, int], model: str, base_url:
 
 
 def _url_origin(value: str) -> str:
-    parsed = urlsplit(value)
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return ""
     if not parsed.scheme or not parsed.netloc:
         return ""
     return f"{parsed.scheme}://{parsed.netloc}"
@@ -436,7 +440,7 @@ def _background_process_from_ledger(
         purpose=purpose,
         port=_coerce_int(entry.get("port")),
         profile=str(entry.get("profile") or ""),
-        alive=pid > 0 and pid_exists(pid),
+        alive=0 < pid <= _MAX_PID and pid_exists(pid),
     )
 
 
@@ -453,7 +457,7 @@ _GENERATION_ROW_LIMIT = 10
 # Holder strings embed the owning process: "pid=N:tid=N:agent=hex:nonce=hex8"
 # (agent/conversation_compression.py:1485). Same parse upstream uses when it
 # decides a holder is reclaimable (hermes_state.py:124).
-_HOLDER_PID_RE = re.compile(r"(?:^|:)pid=(\d+)(?::|$)")
+_HOLDER_PID_RE = re.compile(r"(?:^|:)pid=(\d{1,10})(?::|$)")
 
 
 def _holder_pid(holder: str) -> int:
@@ -464,7 +468,10 @@ def _holder_pid(holder: str) -> int:
     reclaiming on a kernel guess (``hermes_state.py:119-143``).
     """
     match = _HOLDER_PID_RE.search(holder or "")
-    return int(match.group(1)) if match else 0
+    if not match:
+        return 0
+    pid = int(match.group(1))
+    return pid if 0 < pid <= 2**31 - 1 else 0
 
 
 def _holder_liveness(pid: int, pid_exists: Callable[[int], bool]) -> ProcessLiveness:
@@ -623,27 +630,42 @@ def _read_hygiene_errors(conn: Any, hygiene_rows: tuple[dict[str, Any], ...]) ->
 
 def _read_routing_rows(conn: Any) -> dict[str, Any]:
     fields: dict[str, Any] = {}
+    routing_rows: tuple[dict[str, Any], ...] = ()
     if _table_exists(conn, "gateway_routing"):
-        fields["routing_rows"] = tuple(
+        routing_rows = tuple(
             _query_rows(
                 conn,
                 "SELECT scope, session_key, entry_json, updated_at FROM gateway_routing "
                 f"ORDER BY COALESCE(updated_at, 0) DESC LIMIT {_ROUTE_ROW_LIMIT}",
             )
         )
+        fields["routing_rows"] = routing_rows
         fields["routing_total"] = _table_count_or_zero(conn, "gateway_routing")
-    # Route targets: the *unfiltered* id set. Upstream hides a session from the
-    # default listing while keeping it resumable (``hermes_state_sessions.py:898-900``;
-    # ``get_session`` ``:737-746`` selects by id with no hidden filter), and
-    # canonical bot chats are born hidden — so a route to a hidden session is a
-    # live route, not a dangling one. Only ids are read: 64-bit integers plus the
-    # id string, one indexed column scan on the same cached connection.
-    if _table_exists(conn, "sessions"):
-        fields["session_ids"] = frozenset(
-            str(row.get("id"))
-            for row in _query_rows(conn, "SELECT id FROM sessions")
-            if row.get("id")
+    # Route targets: probe only the <=_ROUTE_ROW_LIMIT session_ids referenced by
+    # the loaded routing rows instead of scanning the entire sessions table.
+    # Unfiltered by `hidden`: upstream keeps hidden sessions resumable.
+    if routing_rows and _table_exists(conn, "sessions"):
+        target_ids = sorted(
+            {
+                sid
+                for row in routing_rows
+                if (entry := _json_object_capped(row.get("entry_json"))) is not None
+                and (sid := str(entry.get("session_id") or ""))
+            }
         )
+        if target_ids:
+            placeholders = ", ".join("?" for _ in target_ids)
+            fields["session_ids"] = frozenset(
+                str(row.get("id"))
+                for row in _query_rows(
+                    conn,
+                    f"SELECT id FROM sessions WHERE id IN ({placeholders})",
+                    tuple(target_ids),
+                )
+                if row.get("id")
+            )
+        else:
+            fields["session_ids"] = frozenset()
     return fields
 
 

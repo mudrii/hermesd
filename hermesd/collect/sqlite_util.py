@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from hermesd.collect.common import (
+    _coerce_int,
     _db_source_signature,
     _DbSourceSignature,
     _exists_strict,
@@ -125,9 +126,12 @@ class _SnapshotCache:
         if wal_path.is_symlink():
             raise OSError(f"Refusing to open database with unsafe SQLite WAL sidecar: {wal_path}")
         # Strict, not Path.exists(): see _snapshot_wal_if_present.
-        if not _exists_strict(wal_path):
-            return None
         key = str(db_path)
+        if not _exists_strict(wal_path):
+            with self._lock:
+                if key in self._entries:
+                    self._retire(key)
+            return None
         signature = _db_source_signature(db_path)
         with self._lock:
             entry = self._entries.get(key)
@@ -155,7 +159,8 @@ class _SnapshotCache:
         with self._lock:
             entry.users -= 1
             if entry.superseded and entry.users <= 0:
-                entry.owner.cleanup()
+                with contextlib.suppress(OSError):
+                    entry.owner.cleanup()
 
     def clear(self) -> None:
         with self._lock:
@@ -166,7 +171,8 @@ class _SnapshotCache:
         entry = self._entries.pop(key)
         entry.superseded = True
         if entry.users <= 0:
-            entry.owner.cleanup()
+            with contextlib.suppress(OSError):
+                entry.owner.cleanup()
 
 
 _SNAPSHOTS = _SnapshotCache()
@@ -314,12 +320,16 @@ def _count_rows(conn: sqlite3.Connection, sql: str, params: tuple[Any, ...] = ()
     """
     cur = conn.execute(sql, params)
     row = cur.fetchone()
-    return int(row[0] or 0) if row is not None else 0
+    return _coerce_int(row[0]) if row is not None else 0
 
 
 def _count_by(conn: sqlite3.Connection, sql: str, params: tuple[Any, ...] = ()) -> dict[str, int]:
     cur = conn.execute(sql, params)
-    return {str(row[0] or "unknown"): int(row[1] or 0) for row in cur.fetchall()}
+    counts: dict[str, int] = {}
+    for row in cur.fetchall():
+        key = str(row[0] or "unknown")
+        counts[key] = counts.get(key, 0) + _coerce_int(row[1])
+    return counts
 
 
 def _scalar_epoch(conn: sqlite3.Connection, sql: str) -> float | None:

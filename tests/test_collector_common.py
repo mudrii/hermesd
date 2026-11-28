@@ -201,7 +201,8 @@ def test_file_swapped_for_non_regular_after_type_check_is_refused(
 def test_printable_capped_strips_controls_caps_and_rejects_non_str():
     from hermesd.collect.common import _printable_capped
 
-    assert _printable_capped("ab\x1b[31mcd\nef", 6) == "ab[31m"
+    assert _printable_capped("ab\x1b[31mcd\nef", 6) == "abcdef"
+    assert _printable_capped("a\x1b]8;;https://evil.test\x07click\x1b]8;;\x07z", 10) == "aclickz"
     assert _printable_capped("abcdef", 3) == "abc"
     assert _printable_capped(42, 10) == ""
     assert _printable_capped(None, 10) == ""

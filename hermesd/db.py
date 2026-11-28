@@ -92,6 +92,7 @@ class HermesDB:
         self._messages_fts_available: bool | None = None
         self._session_column_names: set[str] | None = None
         self._message_column_names: set[str] | None = None
+        self._model_usage_column_names: set[str] | None = None
         self._snapshot_dir: tempfile.TemporaryDirectory[str] | None = None
         self._closed = False
         # An unreadable parent directory (chmod 000 home) makes the existence
@@ -114,6 +115,9 @@ class HermesDB:
             self._mark_cached_reads_stale()
             return
         try:
+            # Capture the source signature BEFORE copying/opening so a write
+            # racing the open cannot stamp the newer signature onto older data.
+            source_signature = self._source_signature()
             db_path, immutable = self._open_target()
             uri = readonly_sqlite_uri(db_path, immutable=immutable)
             conn = sqlite3.connect(
@@ -141,11 +145,12 @@ class HermesDB:
             self._model_usage_available = None
             self._consecutive_errors = 0
             self._connect_backoff_reads = 0
-            self._connected_signature = self._source_signature()
+            self._connected_signature = source_signature
             self._messages_fts_supports_session_id = None
             self._messages_fts_available = None
             self._session_column_names = None
             self._message_column_names = None
+            self._model_usage_column_names = None
         except (OSError, sqlite3.Error):
             self._close_connection()
             self._connected_signature = None
@@ -428,46 +433,68 @@ class HermesDB:
             self._model_usage_available = cur.fetchone() is not None
         return self._model_usage_available
 
+    def _model_usage_columns(self, conn: sqlite3.Connection) -> set[str]:
+        if self._model_usage_column_names is None:
+            cur = conn.execute("PRAGMA table_info(session_model_usage)")
+            self._model_usage_column_names = {str(row["name"]) for row in cur.fetchall()}
+        return self._model_usage_column_names
+
     def _aggregate_model_usage(
         self,
         conn: sqlite3.Connection,
         cutoff: float | None,
     ) -> list[dict[str, Any]]:
-        where_clause = "" if cutoff is None else "WHERE last_seen >= ? "
-        parameters: tuple[Any, ...] = () if cutoff is None else (cutoff,)
+        cols = self._model_usage_columns(conn)
+        if "model" not in cols:
+            return []
+        has_last_seen = "last_seen" in cols
+        where_clause = "" if cutoff is None or not has_last_seen else "WHERE last_seen >= ? "
+        parameters: tuple[Any, ...] = () if not where_clause else (cutoff,)
+        provider_col = "billing_provider" if "billing_provider" in cols else "''"
+        task_col = "task" if "task" in cols else "''"
+        api_calls_col = "api_call_count" if "api_call_count" in cols else "0"
+        input_col = "input_tokens" if "input_tokens" in cols else "0"
+        output_col = "output_tokens" if "output_tokens" in cols else "0"
+        cache_read_col = "cache_read_tokens" if "cache_read_tokens" in cols else "0"
+        cache_write_col = "cache_write_tokens" if "cache_write_tokens" in cols else "0"
+        reasoning_col = "reasoning_tokens" if "reasoning_tokens" in cols else "0"
+        est_col = "estimated_cost_usd" if "estimated_cost_usd" in cols else "0"
+        actual_col = "actual_cost_usd" if "actual_cost_usd" in cols else "0"
+        status_col = "cost_status" if "cost_status" in cols else "''"
+        last_seen_expr = "MAX(last_seen)" if has_last_seen else "0"
         cur = conn.execute(
-            "SELECT model, billing_provider AS provider, task, "
-            "SUM(api_call_count) AS api_calls, "
-            "SUM(input_tokens) AS input_tokens, "
-            "SUM(output_tokens) AS output_tokens, "
-            "SUM(cache_read_tokens) AS cache_read_tokens, "
-            "SUM(cache_write_tokens) AS cache_write_tokens, "
-            "SUM(reasoning_tokens) AS reasoning_tokens, "
-            "SUM(estimated_cost_usd) AS estimated_cost_usd, "
-            "SUM(actual_cost_usd) AS actual_cost_usd, "
+            f"SELECT model, {provider_col} AS provider, {task_col} AS task, "
+            f"SUM({api_calls_col}) AS api_calls, "
+            f"SUM({input_col}) AS input_tokens, "
+            f"SUM({output_col}) AS output_tokens, "
+            f"SUM({cache_read_col}) AS cache_read_tokens, "
+            f"SUM({cache_write_col}) AS cache_write_tokens, "
+            f"SUM({reasoning_col}) AS reasoning_tokens, "
+            f"SUM({est_col}) AS estimated_cost_usd, "
+            f"SUM({actual_col}) AS actual_cost_usd, "
             # Per-row cost split: a row with a provider-billed cost, or an
             # authoritative zero/known one (reported/exact/included), counts
             # toward the reported side; every other row toward the estimated
             # side. A billed row's own estimate is never double-counted.
             # NULL comparisons evaluate falsy, so NULL actual/cost_status rows
             # land on the estimated side.
-            f"SUM(CASE WHEN actual_cost_usd > 0 THEN actual_cost_usd "
-            f"WHEN cost_status IN ({_AUTHORITATIVE_COST_STATUS_SQL}) "
-            f"THEN COALESCE(actual_cost_usd, estimated_cost_usd, 0) "
+            f"SUM(CASE WHEN {actual_col} > 0 THEN {actual_col} "
+            f"WHEN {status_col} IN ({_AUTHORITATIVE_COST_STATUS_SQL}) "
+            f"THEN COALESCE({actual_col}, {est_col}, 0) "
             f"ELSE 0 END) AS reported_cost_usd, "
-            f"SUM(CASE WHEN actual_cost_usd > 0 "
-            f"OR cost_status IN ({_AUTHORITATIVE_COST_STATUS_SQL}) "
-            f"THEN 0 ELSE COALESCE(estimated_cost_usd, 0) END) AS estimated_only_cost_usd, "
-            f"SUM(CASE WHEN actual_cost_usd > 0 "
-            f"OR cost_status IN ({_AUTHORITATIVE_COST_STATUS_SQL}) "
+            f"SUM(CASE WHEN {actual_col} > 0 "
+            f"OR {status_col} IN ({_AUTHORITATIVE_COST_STATUS_SQL}) "
+            f"THEN 0 ELSE COALESCE({est_col}, 0) END) AS estimated_only_cost_usd, "
+            f"SUM(CASE WHEN {actual_col} > 0 "
+            f"OR {status_col} IN ({_AUTHORITATIVE_COST_STATUS_SQL}) "
             f"THEN 1 ELSE 0 END) AS reported_row_count, "
             "COUNT(*) AS row_count, "
-            "MAX(last_seen) AS last_seen "
+            f"{last_seen_expr} AS last_seen "
             f"FROM session_model_usage {where_clause}"
-            "GROUP BY model, billing_provider, task "
-            "ORDER BY COALESCE(SUM(input_tokens), 0) + COALESCE(SUM(output_tokens), 0) "
-            "+ COALESCE(SUM(cache_read_tokens), 0) + COALESCE(SUM(cache_write_tokens), 0) "
-            "+ COALESCE(SUM(reasoning_tokens), 0) DESC, model ASC "
+            f"GROUP BY model, {provider_col}, {task_col} "
+            f"ORDER BY COALESCE(SUM({input_col}), 0) + COALESCE(SUM({output_col}), 0) "
+            f"+ COALESCE(SUM({cache_read_col}), 0) + COALESCE(SUM({cache_write_col}), 0) "
+            f"+ COALESCE(SUM({reasoning_col}), 0) DESC, model ASC "
             f"LIMIT {_MODEL_USAGE_ROW_LIMIT}",
             parameters,
         )
@@ -592,10 +619,12 @@ class HermesDB:
             if conn is None:
                 raise sqlite3.OperationalError(f"database unavailable: {self._path}")
             try:
-                return fn(conn)
+                result = fn(conn)
             except sqlite3.Error:
                 self._record_read_error()
                 raise
+            self._consecutive_errors = 0
+            return result
 
     def _read_cached(
         self,

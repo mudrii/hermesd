@@ -6,6 +6,7 @@ import contextlib
 import ctypes
 import ctypes.util
 import functools
+import math
 import os
 import struct
 import subprocess
@@ -131,6 +132,7 @@ def _ps_start_times(pids: Sequence[int]) -> dict[int, float]:
             text=True,
             encoding="utf-8",
             errors="replace",
+            env={**os.environ, "LC_ALL": "C"},
             timeout=_PS_START_TIMEOUT_SECONDS,
         )
     except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
@@ -154,8 +156,18 @@ def _darwin_libc() -> ctypes.CDLL | None:
     if path is None:
         return None
     try:
-        return ctypes.CDLL(path, use_errno=True)
-    except OSError:
+        libc = ctypes.CDLL(path, use_errno=True)
+        libc.sysctl.argtypes = [
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        libc.sysctl.restype = ctypes.c_int
+        return libc
+    except (OSError, AttributeError):
         return None
 
 
@@ -200,7 +212,7 @@ def _observed_process_start_times(pids: Sequence[int]) -> dict[int, float]:
     Linux reads ``/proc``, macOS asks the kernel via sysctl, and only pids
     neither could answer fall back to one ``ps`` call.
     """
-    unique = sorted({pid for pid in pids if pid > 0})
+    unique = sorted({pid for pid in pids if 0 < pid <= _MAX_PID})
     if not unique:
         return {}
     observed = _proc_start_times(unique)
@@ -228,7 +240,7 @@ def _surface_liveness(
     recorded, or that this host cannot observe, leaves the entry unverifiable
     rather than silently counting it as live.
     """
-    if pid <= 0 or not pid_exists(pid):
+    if not (0 < pid <= _MAX_PID) or not pid_exists(pid):
         return ProcessLiveness.DEAD
     if recorded_start is None:
         return ProcessLiveness.UNVERIFIABLE
@@ -252,15 +264,24 @@ def _lease_age_seconds(raw: object, now: float) -> float | None:
     return _age_seconds(_optional_epoch(raw), now)
 
 
+_GIT_REF_SCAN_LIMIT = 500
+
+
 def _git_ref_signature(repo_dir: Path) -> tuple[int, ...]:
-    """Cheap fingerprint of a bare repo's ref state (HEAD, refs tree, packed-refs)."""
+    """Cheap bounded fingerprint of a bare repo's ref state (HEAD, refs tree, packed-refs)."""
     refs_dir = repo_dir / "refs"
     latest_ref = _mtime_ns(refs_dir)
+    scanned = 0
     with contextlib.suppress(OSError):
         for root, dir_names, file_names in os.walk(refs_dir):
             root_path = Path(root)
             for name in (*dir_names, *file_names):
                 latest_ref = max(latest_ref, _mtime_ns(root_path / name))
+                scanned += 1
+                if scanned >= _GIT_REF_SCAN_LIMIT:
+                    break
+            if scanned >= _GIT_REF_SCAN_LIMIT:
+                break
     return (
         _mtime_ns(repo_dir / "HEAD"),
         _mtime_ns(repo_dir / "packed-refs"),
@@ -270,11 +291,24 @@ def _git_ref_signature(repo_dir: Path) -> tuple[int, ...]:
 
 def _git_checkpoint_summary(repo_dir: Path) -> tuple[int, float | None, str]:
     commit_count = 0
+    git_env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C"}
+    git_prefix = [
+        "git",
+        "-c",
+        "safe.directory=*",
+        "-c",
+        "core.fsmonitor=false",
+        "--git-dir",
+        str(repo_dir),
+    ]
     try:
         count_result = subprocess.run(
-            ["git", "--git-dir", str(repo_dir), "rev-list", "--count", "HEAD"],
+            [*git_prefix, "rev-list", "--count", "HEAD"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=git_env,
             check=False,
             timeout=_GIT_SUBPROCESS_TIMEOUT_SECONDS,
         )
@@ -288,9 +322,12 @@ def _git_checkpoint_summary(repo_dir: Path) -> tuple[int, float | None, str]:
 
     try:
         log_result = subprocess.run(
-            ["git", "--git-dir", str(repo_dir), "log", "-1", "--format=%ct%x09%s", "HEAD"],
+            [*git_prefix, "log", "-1", "--format=%ct%x09%s", "HEAD"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=git_env,
             check=False,
             timeout=_GIT_SUBPROCESS_TIMEOUT_SECONDS,
         )
@@ -313,6 +350,7 @@ def _git_checkpoint_summary(repo_dir: Path) -> tuple[int, float | None, str]:
 def _latest_runtime_activity_age(paths: HermesPaths, now: float) -> float | None:
     candidates = [
         paths.profile_path("state.db"),
+        paths.profile_path("state.db-wal"),
         paths.profile_path("sessions", "sessions.json"),
         paths.profile_path("logs", "agent.log"),
         paths.shared_path("gateway_state.json"),
@@ -396,7 +434,11 @@ def _fingerprint_start_epoch(fingerprint: str) -> float | None:
     if value <= 0:
         return None
     if value >= _EPOCH_CENTISECONDS_FLOOR:
-        return value / 100.0
+        try:
+            epoch = value / 100.0
+        except OverflowError:
+            return None
+        return epoch if math.isfinite(epoch) else None
     boot = _proc_boot_epoch()
     try:
         tick = os.sysconf("SC_CLK_TCK")
@@ -404,7 +446,11 @@ def _fingerprint_start_epoch(fingerprint: str) -> float | None:
         return None
     if boot is None or tick <= 0:
         return None
-    return boot + value / tick
+    try:
+        epoch = boot + value / tick
+    except OverflowError:
+        return None
+    return epoch if math.isfinite(epoch) else None
 
 
 def _worker_identity(

@@ -119,14 +119,17 @@ def _room_fields(conn: sqlite3.Connection, *, now: float) -> dict[str, Any]:
     )
     return {
         # Upstream's active-room predicate is `disbanded_at IS NULL`
-        # (gateway/hosted_rooms.py:867). Spelled as a COALESCE comparison so a
-        # stored 0 cannot count as a tombstone here while reading as
-        # not-disbanded in HostedRoomSummary.disbanded.
+        # (gateway/hosted_rooms.py:867). Guard against SQLite TEXT-in-numeric
+        # ordering (`'' > 0` is true in SQLite) by checking typeof().
         "active_room_count": _count_rows(
-            conn, "SELECT COUNT(*) FROM hosted_rooms WHERE COALESCE(disbanded_at, 0) <= 0"
+            conn,
+            "SELECT COUNT(*) FROM hosted_rooms "
+            "WHERE NOT (typeof(disbanded_at) IN ('integer', 'real') AND disbanded_at > 0)",
         ),
         "disbanded_room_count": _count_rows(
-            conn, "SELECT COUNT(*) FROM hosted_rooms WHERE COALESCE(disbanded_at, 0) > 0"
+            conn,
+            "SELECT COUNT(*) FROM hosted_rooms "
+            "WHERE typeof(disbanded_at) IN ('integer', 'real') AND disbanded_at > 0",
         ),
         "accounted_event_bytes": (
             _count_rows(conn, "SELECT COALESCE(SUM(event_bytes), 0) FROM hosted_rooms")
@@ -212,18 +215,21 @@ def _peer_reservation_fields(conn: sqlite3.Connection, *, now: float) -> dict[st
         return {}
     live = (
         "SELECT COUNT(*) FROM hosted_room_peer_reservations "
-        "WHERE COALESCE(revoked_at, 0) <= 0 AND COALESCE(expires_at, 0) > ?"
+        "WHERE NOT (typeof(revoked_at) IN ('integer', 'real') AND revoked_at > 0) "
+        "AND typeof(expires_at) IN ('integer', 'real') AND expires_at > ?"
     )
     expired = (
         "SELECT COUNT(*) FROM hosted_room_peer_reservations "
-        "WHERE COALESCE(revoked_at, 0) <= 0 AND COALESCE(expires_at, 0) <= ?"
+        "WHERE NOT (typeof(revoked_at) IN ('integer', 'real') AND revoked_at > 0) "
+        "AND NOT (typeof(expires_at) IN ('integer', 'real') AND expires_at > ?)"
     )
     return {
         "live_peer_reservation_count": _count_rows(conn, live, (now,)),
         "expired_peer_reservation_count": _count_rows(conn, expired, (now,)),
         "revoked_peer_reservation_count": _count_rows(
             conn,
-            "SELECT COUNT(*) FROM hosted_room_peer_reservations WHERE COALESCE(revoked_at, 0) > 0",
+            "SELECT COUNT(*) FROM hosted_room_peer_reservations "
+            "WHERE typeof(revoked_at) IN ('integer', 'real') AND revoked_at > 0",
         ),
     }
 

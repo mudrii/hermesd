@@ -83,10 +83,11 @@ def _cache_number(value: object) -> float | None:
     """
     if isinstance(value, int | float):
         try:
-            return float(value)
+            number = float(value)
         except OverflowError:
             # A JSON integer past float range; upstream's arithmetic raises too.
             return None
+        return number if math.isfinite(number) else None
     return None
 
 

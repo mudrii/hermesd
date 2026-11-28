@@ -20,6 +20,7 @@ from typing import Any
 from hermesd.collect.common import (
     _age_seconds,
     _coerce_bool,
+    _coerce_finite_float_or_none,
     _coerce_int,
     _iso_to_epoch,
     _printable_capped,
@@ -50,11 +51,9 @@ def _curator_with_scheduler_state(
 
 
 def _duration_or_none(value: object) -> float | None:
-    """A recorded non-negative duration; None when absent or not a number."""
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return None
-    number = float(value)
-    return number if math.isfinite(number) and number >= 0 else None
+    """A recorded non-negative duration; None when absent or not a finite number."""
+    number = _coerce_finite_float_or_none(value)
+    return number if number is not None and number >= 0 else None
 
 
 # skills/.curator_ledger.jsonl is append-only telemetry (tools/skill_ledger.py:
@@ -98,10 +97,10 @@ def _ledger_recent(text: str) -> tuple[CuratorLedgerAction, ...]:
 def _claim_pid(text: str) -> int | None:
     """The pid ``_claim_run`` writes into skills/.locks/curator-run."""
     stripped = text.strip()
-    if not stripped.isdecimal():
+    if not (stripped and len(stripped) <= 10 and stripped.isascii() and stripped.isdigit()):
         return None
     pid = int(stripped)
-    return pid if pid > 0 else None
+    return pid if 0 < pid <= 2**31 - 1 else None
 
 
 # Curator transition thresholds, agent/curator.py:29 — 14 days to stale, 30 to
@@ -225,9 +224,13 @@ def _skill_curation_hygiene(
 
 def _days_remaining(age_seconds: float | None, threshold_days: int) -> float | None:
     """Days left before a threshold, from the last activity; None with no activity."""
-    if age_seconds is None:
+    if age_seconds is None or not math.isfinite(age_seconds):
         return None
-    return threshold_days - age_seconds / _SECONDS_PER_DAY
+    try:
+        remaining = float(threshold_days) - age_seconds / _SECONDS_PER_DAY
+    except OverflowError:
+        return None
+    return remaining if math.isfinite(remaining) else None
 
 
 def _window_sort_key(window: SkillCurationWindow) -> tuple[bool, float, str]:

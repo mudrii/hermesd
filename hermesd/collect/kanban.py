@@ -66,6 +66,45 @@ def _kanban_claim_ttl_seconds(cfg: dict[str, Any]) -> int:
     return _DEFAULT_CLAIM_TTL_SECONDS
 
 
+_TASK_SELECT_COLUMNS = (
+    "id",
+    "title",
+    "assignee",
+    "status",
+    "priority",
+    "consecutive_failures",
+    "worker_pid",
+    "session_id",
+    "last_failure_error",
+    "last_heartbeat_at",
+    "claim_expires",
+    "current_run_id",
+    "model_override",
+    "branch_name",
+    "skills",
+    "completed_at",
+    "workspace_path",
+    "goal_mode",
+    "current_step_key",
+    "completion_contract",
+    "max_retries",
+    "worker_started_at",
+)
+_TASK_RUN_SELECT_COLUMNS = (
+    "id",
+    "task_id",
+    "profile",
+    "status",
+    "outcome",
+    "worker_pid",
+    "worker_started_at",
+    "started_at",
+    "ended_at",
+    "error",
+    "summary",
+)
+
+
 def _read_kanban_state(
     db_path: Path, base_state: KanbanState, *, now: float, resolved: bool = False
 ) -> KanbanState:
@@ -77,6 +116,10 @@ def _read_kanban_state(
     """
     with _connect_readonly_sqlite(db_path, resolved=resolved) as conn:
         conn.row_factory = sqlite3.Row
+        task_cols = _table_columns(conn, "tasks")
+        selected_task_cols = ", ".join(_select_columns(task_cols, _TASK_SELECT_COLUMNS)) or "id"
+        run_cols = _table_columns(conn, "task_runs")
+        selected_run_cols = ", ".join(_select_columns(run_cols, _TASK_RUN_SELECT_COLUMNS)) or "id"
         status_counts = _count_by(conn, "SELECT status, COUNT(*) FROM tasks GROUP BY status")
         assignee_counts = _count_by(
             conn,
@@ -85,23 +128,23 @@ def _read_kanban_state(
         )
         active_rows = _query_rows(
             conn,
-            "SELECT * FROM tasks "
+            f"SELECT {selected_task_cols} FROM tasks "
             f"WHERE status IN ({_ACTIVE_TASK_STATUS_SQL}) "
             "OR current_run_id IS NOT NULL OR worker_pid IS NOT NULL "
             "ORDER BY COALESCE(last_heartbeat_at, started_at, created_at, 0) DESC LIMIT 10",
         )
         problem_rows = _query_rows(
             conn,
-            "SELECT * FROM tasks "
+            f"SELECT {selected_task_cols} FROM tasks "
             "WHERE status IN ('blocked', 'failed', 'error') "
             "OR consecutive_failures > 0 OR COALESCE(last_failure_error, '') != '' "
             "ORDER BY COALESCE(last_heartbeat_at, started_at, created_at, 0) DESC LIMIT 10",
         )
         run_rows = _query_rows(
             conn,
-            "SELECT * FROM task_runs ORDER BY started_at DESC, id DESC LIMIT 10",
+            f"SELECT {selected_run_cols} FROM task_runs ORDER BY started_at DESC, id DESC LIMIT 10",
         )
-        recent_task_rows = _read_recent_enriched_tasks(conn)
+        recent_task_rows = _read_recent_enriched_tasks(conn, selected_task_cols)
         return base_state.model_copy(
             update={
                 "db_present": True,
@@ -238,7 +281,9 @@ def _breaker_limit(max_retries: int | None, failure_limit: int) -> int:
     return _DEFAULT_FAILURE_LIMIT
 
 
-def _read_recent_enriched_tasks(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+def _read_recent_enriched_tasks(
+    conn: sqlite3.Connection, selected_task_cols: str = "*"
+) -> list[dict[str, Any]]:
     """Recent tasks with completion/workspace enrichment, [] when no enrichment
     column exists; read errors propagate to the kanban source's last-good fallback.
 
@@ -261,7 +306,7 @@ def _read_recent_enriched_tasks(conn: sqlite3.Connection) -> list[dict[str, Any]
     # Column names are module-level constants, never caller-supplied text.
     return _query_rows(
         conn,
-        "SELECT * FROM tasks WHERE "
+        f"SELECT {selected_task_cols} FROM tasks WHERE "
         + " OR ".join(conditions)
         + f" ORDER BY COALESCE({', '.join(order_columns)}, 0) DESC LIMIT 10",
     )
@@ -412,17 +457,6 @@ def _read_kanban_notify_fields(
     # upstream selects this task's rows with id > cursor
     # (kanban_db_notify.py:310-337).
     has_events = _table_exists(conn, "task_events")
-    max_event_expr = (
-        "COALESCE((SELECT MAX(e.id) FROM task_events e WHERE e.task_id = s.task_id), 0)"
-        if has_events
-        else "0"
-    )
-    unseen_expr = (
-        "COALESCE((SELECT COUNT(*) FROM task_events e WHERE e.task_id = s.task_id "
-        "AND e.id > s.last_event_id), 0)"
-        if has_events
-        else "0"
-    )
     # Totals first, from aggregates over the whole table.
     sub_count = _count_rows(conn, "SELECT COUNT(*) FROM kanban_notify_subs")
     platform_counts: dict[str, int] = {}
@@ -449,19 +483,6 @@ def _read_kanban_notify_fields(
             :_NOTIFY_PLATFORM_LIMIT
         ]
     )
-    backlog_totals = (
-        _query_rows(
-            conn,
-            "SELECT COALESCE(SUM(u), 0) AS total, COALESCE(MAX(u), 0) AS peak "
-            f"FROM (SELECT {unseen_expr} AS u FROM kanban_notify_subs s)",
-        )
-        or [{}]
-    )[0]
-    # The count behind the worst-ten list's "showing 10 of N" label: subs with
-    # an unseen event, aggregated over the whole table like the other totals.
-    backlog_sub_count = _count_rows(
-        conn, f"SELECT COUNT(*) FROM kanban_notify_subs s WHERE {unseen_expr} > 0"
-    )
     orphan_names: set[str] = set()
     if known_profiles is not None and "notifier_profile" in wanted:
         # Distinct stamps only: profile names are a handful, not one per sub.
@@ -469,27 +490,58 @@ def _read_kanban_notify_fields(
             profile = str(row.get("notifier_profile") or "").strip()
             if profile and profile != _DEFAULT_PROFILE_NAME and profile not in known_profiles:
                 orphan_names.add(profile)
-    # The displayed slice: the worst backlogs, capped. Only these rows carry the
-    # per-row correlated reads, so the cost is bounded by the cap, not the table.
-    tie_break = "s.task_id, s.platform" if "platform" in wanted else "s.task_id"
-    backlog_subs = [
-        _kanban_notify_from_row(row)
-        for row in _query_rows(
-            conn,
-            f"SELECT {select_list}, {max_event_expr} AS max_event_id, "
-            f"{unseen_expr} AS unseen_event_count "
-            f"FROM kanban_notify_subs s WHERE {unseen_expr} > 0 "
-            f"ORDER BY unseen_event_count DESC, {tie_break} "
-            f"LIMIT {_NOTIFY_BACKLOG_SUB_LIMIT}",
-        )
-    ]
+
+    backlog_total = 0
+    max_backlog = 0
+    backlog_sub_count = 0
+    backlog_subs: list[KanbanNotifySubSummary] = []
+    if has_events and sub_count > 0:
+        # Single-pass JOIN over task_events with COALESCE(s.last_event_id, 0)
+        # so NULL cursors count all events instead of evaluating NULL (falsy).
+        totals_row = (
+            _query_rows(
+                conn,
+                "WITH sub_unseen AS ("
+                "  SELECT sub.rowid, COUNT(e.id) AS u "
+                "  FROM kanban_notify_subs sub "
+                "  LEFT JOIN task_events e "
+                "    ON e.task_id = sub.task_id AND e.id > COALESCE(sub.last_event_id, 0) "
+                "  GROUP BY sub.rowid"
+                ") "
+                "SELECT COALESCE(SUM(u), 0) AS total, "
+                "       COALESCE(MAX(u), 0) AS peak, "
+                "       COALESCE(SUM(CASE WHEN u > 0 THEN 1 ELSE 0 END), 0) AS active_subs "
+                "FROM sub_unseen",
+            )
+            or [{}]
+        )[0]
+        backlog_total = _coerce_int(totals_row.get("total"))
+        max_backlog = _coerce_int(totals_row.get("peak"))
+        backlog_sub_count = _coerce_int(totals_row.get("active_subs"))
+        if backlog_sub_count > 0:
+            tie_break = "s.task_id, s.platform" if "platform" in wanted else "s.task_id"
+            backlog_subs = [
+                _kanban_notify_from_row(row)
+                for row in _query_rows(
+                    conn,
+                    f"SELECT {select_list}, "
+                    "MAX(e.id) AS max_event_id, "
+                    "COUNT(e.id) AS unseen_event_count "
+                    "FROM kanban_notify_subs s "
+                    "JOIN task_events e "
+                    "  ON e.task_id = s.task_id AND e.id > COALESCE(s.last_event_id, 0) "
+                    "GROUP BY s.rowid "
+                    f"ORDER BY unseen_event_count DESC, {tie_break} "
+                    f"LIMIT {_NOTIFY_BACKLOG_SUB_LIMIT}",
+                )
+            ]
     orphans = sorted(orphan_names)
     return {
         "notify_sub_count": sub_count,
         "notify_platform_counts": platform_counts,
         "notify_platforms_truncated": platforms_truncated,
-        "notify_backlog_total": _coerce_int(backlog_totals.get("total")),
-        "notify_max_backlog": _coerce_int(backlog_totals.get("peak")),
+        "notify_backlog_total": backlog_total,
+        "notify_max_backlog": max_backlog,
         "notify_backlog_sub_count": backlog_sub_count,
         "notify_backlog_subs": backlog_subs,
         "notify_orphan_profile_count": len(orphans),

@@ -335,6 +335,31 @@ def _coerce_int(value: object) -> int:
 
 
 _TRUTHY_STATE_VALUES = frozenset({"1", "true", "yes", "on"})
+# os.kill() passes pid as a C pid_t; reject out-of-range ints everywhere.
+_MAX_PID = 2**31 - 1
+
+
+def _coerce_pid(value: object) -> int:
+    """A valid positive POSIX PID (rejecting booleans and out-of-range ints), else 0."""
+    if isinstance(value, bool):
+        return 0
+    pid = _coerce_int(value)
+    return pid if 0 < pid <= _MAX_PID else 0
+
+
+def _coerce_finite_float_or_none(value: object) -> float | None:
+    """Convert an untrusted JSON/YAML number to a finite float, or None.
+
+    Rejects booleans, non-numeric types, NaN/±inf, and arbitrary-precision ints
+    that overflow IEEE-754 double range.
+    """
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _coerce_bool(value: object) -> bool:
@@ -355,7 +380,10 @@ def _coerce_bool(value: object) -> bool:
     """
     if isinstance(value, bool):
         return value
-    if isinstance(value, int | float):
+    if isinstance(value, int):
+        # Handle arbitrary-precision ints directly so 10**400 never overflows float.
+        return value != 0
+    if isinstance(value, float):
         # NaN and the infinities are not booleans any writer produces, and both
         # compare unequal to zero: a JSON ``NaN`` would otherwise read as set.
         return math.isfinite(value) and value != 0

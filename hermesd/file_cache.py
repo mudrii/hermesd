@@ -5,7 +5,7 @@ import os
 import threading
 from collections.abc import Callable
 from pathlib import Path
-from typing import TypeGuard, TypeVar
+from typing import Any, TypeGuard, TypeVar
 
 import yaml
 
@@ -23,6 +23,9 @@ _Signature = tuple[int, int, int]
 # the cap has to clear that with headroom while still refusing a file large
 # enough to stall a refresh or exhaust memory.
 _MAX_PARSED_FILE_BYTES = 8 * 1024 * 1024
+# Upper bound on distinct paths retained per cache table so ephemeral/rotated
+# files cannot accumulate unboundedly in a long-running TUI session.
+_MAX_CACHED_PATHS = 1024
 
 
 class _OversizedFileError(OSError):
@@ -130,6 +133,7 @@ class LastGoodFileCache:
                 # Treated exactly like a malformed file: remembered as bad for
                 # this signature so the size is not re-checked every refresh.
                 bad_signatures[key] = signature
+                self._trim_dict(bad_signatures)
                 return self._stale(key, values, default_factory)
             try:
                 value = load()
@@ -145,9 +149,11 @@ class LastGoodFileCache:
                 if isinstance(exc, OSError) and not isinstance(exc, _OversizedFileError):
                     return self._stale(key, values, default_factory)
                 bad_signatures[key] = signature
+                self._trim_dict(bad_signatures)
                 return self._stale(key, values, default_factory)
             if not is_valid(value):
                 bad_signatures[key] = signature
+                self._trim_dict(bad_signatures)
                 return self._stale(key, values, default_factory)
             try:
                 post_read_signature = _signature(path.stat())
@@ -165,7 +171,28 @@ class LastGoodFileCache:
             # is_valid is a TypeGuard, so `value` is narrowed to T here: the
             # runtime shape check and the static type stay in lock step.
             values[key] = value
+            self._trim_tables(signatures, values, bad_signatures)
             return values[key]
+
+    def _trim_dict(self, mapping: dict[str, Any]) -> None:
+        while len(mapping) > _MAX_CACHED_PATHS:
+            oldest = next(iter(mapping))
+            mapping.pop(oldest, None)
+
+    def _trim_tables(
+        self,
+        signatures: dict[str, _Signature],
+        values: dict[str, T],
+        bad_signatures: dict[str, _Signature],
+    ) -> None:
+        while len(values) > _MAX_CACHED_PATHS:
+            oldest = next(iter(values))
+            values.pop(oldest, None)
+            signatures.pop(oldest, None)
+            bad_signatures.pop(oldest, None)
+            self._stale_reads.pop(oldest, None)
+        if len(self._stale_reads) > _MAX_CACHED_PATHS * 4:
+            self._trim_dict(self._stale_reads)
 
     def _stale(
         self,

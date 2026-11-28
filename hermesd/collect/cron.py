@@ -250,9 +250,9 @@ def _cron_suggestion_count(cron_dir: Path) -> int:
             with contextlib.suppress(OSError):
                 total += sum(
                     1
-                    for child in path.iterdir()
-                    if child.is_file()
-                    and not child.is_symlink()
+                    for child in islice(path.iterdir(), 500)
+                    if not child.is_symlink()
+                    and child.is_file()
                     and child.suffix.lower() in {".json", ".yaml", ".yml", ".md"}
                     and _path_resolves_under(child, cron_dir.parent)
                 )
@@ -665,22 +665,23 @@ def _read_cron_incidents(
         conn,
         f"SELECT COUNT(*) FROM cron_incidents {open_clause} AND acked_at IS NULL",
     )
+    conn.create_function("hermes_epoch", 1, _memo_iso_to_epoch, deterministic=True)
     # ``alerted_at`` was added in place for older ledgers (``:83,90``).
     has_alerted = _column_exists(conn, "cron_incidents", "alerted_at")
     alerted = "alerted_at" if has_alerted else "NULL AS alerted_at"
     rows = _query_rows(
         conn,
         f"SELECT id, job_id, state, failure_type, first_seen_at, last_seen_at, {alerted}, error "
-        f"FROM cron_incidents {open_clause} ORDER BY last_seen_at DESC, id DESC "
+        f"FROM cron_incidents {open_clause} ORDER BY COALESCE(hermes_epoch(last_seen_at), 0) DESC, id DESC "
         f"LIMIT {_INCIDENTS_LIMIT}",
     )
-    conn.create_function("hermes_epoch", 1, _memo_iso_to_epoch, deterministic=True)
     resolved = _query_rows(
         conn,
         "SELECT COUNT(*) AS total, "
-        "SUM(CASE WHEN hermes_epoch(closed_at) >= ? THEN 1 ELSE 0 END) AS recent "
+        "SUM(CASE WHEN hermes_epoch(closed_at) >= ? AND hermes_epoch(closed_at) <= ? "
+        "THEN 1 ELSE 0 END) AS recent "
         "FROM cron_incidents WHERE state = 'resolved'",
-        (now - _EXECUTIONS_WINDOW_SECONDS,),
+        (now - _EXECUTIONS_WINDOW_SECONDS, now),
     )[0]
     return {
         "open_incident_count": open_count,
@@ -785,7 +786,10 @@ def _cron_catch_up_occurrences(cron_dir: Path, root: Path) -> tuple[int, bool]:
     """
     if not _cron_marker_present(cron_dir, _CATCH_UP_OCCURRENCES_MARKER, root):
         return 0, False
-    raw = _read_cron_marker_text_strict(cron_dir / _CATCH_UP_OCCURRENCES_MARKER, root).strip()
+    try:
+        raw = _read_cron_marker_text_strict(cron_dir / _CATCH_UP_OCCURRENCES_MARKER, root).strip()
+    except FileNotFoundError:
+        return 0, False
     try:
         # Upstream clamps with max(0, ...); a negative marker is still a marker.
         return max(0, int(raw)), True
@@ -815,7 +819,10 @@ def _cron_ticker_last_error(
     """
     if not _cron_marker_present(cron_dir, _TICKER_ERROR_MARKER, root):
         return "", None
-    lines = _read_cron_marker_text_strict(cron_dir / _TICKER_ERROR_MARKER, root).splitlines()
+    try:
+        lines = _read_cron_marker_text_strict(cron_dir / _TICKER_ERROR_MARKER, root).splitlines()
+    except FileNotFoundError:
+        return "", None
     if len(lines) < _TICKER_ERROR_MIN_LINES:
         return "", None
     message = _cron_error_excerpt("\n".join(lines[1:]))
@@ -901,11 +908,17 @@ def _claim_owner_pid(claim: dict[str, Any], hostname: str) -> int | None:
     ``HERMES_MACHINE_ID`` or an unparseable owner never shortens the TTL.
     """
     parts = str(claim.get("by") or "").split(":")
-    # isdigit() alone admits "²" and other digits int() refuses.
+    # isdigit() alone admits "²" and other digits int() refuses; also bound
+    # digit length to stay below Python 3.11's 4300-digit int conversion cap
+    # and reject pid <= 0 / > _MAX_PID.
     pid_text = parts[1] if len(parts) >= 2 else ""
-    if not (pid_text.isascii() and pid_text.isdigit()) or parts[0] != hostname:
+    if (
+        not (pid_text and len(pid_text) <= 10 and pid_text.isascii() and pid_text.isdigit())
+        or parts[0] != hostname
+    ):
         return None
-    return int(parts[1])
+    pid = int(pid_text)
+    return pid if 0 < pid <= 2**31 - 1 else None
 
 
 def _cron_job_fire_claim(
@@ -1213,6 +1226,10 @@ def _read_cron_delivery_queue(db_path: Path, *, now: float) -> CronDeliveryQueue
         }
         pending = ", ".join(f"'{status}'" for status in _DELIVERY_PENDING_STATUSES)
         failed = ", ".join(f"'{status}'" for status in _DELIVERY_FAILED_STATUSES)
+        # Count pending rows directly rather than summing the 8-key capped map.
+        pending_count = _count_rows(
+            conn, f"SELECT COUNT(*) FROM deliveries WHERE status IN ({pending})"
+        )
         oldest = _query_rows(
             conn,
             f"SELECT MIN(hermes_epoch(created_at)) AS oldest FROM deliveries "
@@ -1221,8 +1238,8 @@ def _read_cron_delivery_queue(db_path: Path, *, now: float) -> CronDeliveryQueue
         failed_24h = _count_rows(
             conn,
             f"SELECT COUNT(*) FROM deliveries WHERE status IN ({failed}) "
-            "AND hermes_epoch(finished_at) >= ?",
-            (now - _EXECUTIONS_WINDOW_SECONDS,),
+            "AND hermes_epoch(finished_at) >= ? AND hermes_epoch(finished_at) <= ?",
+            (now - _EXECUTIONS_WINDOW_SECONDS, now),
         )
         for_failure = (
             "for_failure"
@@ -1239,7 +1256,7 @@ def _read_cron_delivery_queue(db_path: Path, *, now: float) -> CronDeliveryQueue
     return CronDeliveryQueueState(
         db_present=True,
         status_counts=dict(sorted(counts.items())),
-        pending_count=sum(counts.get(status, 0) for status in _DELIVERY_PENDING_STATUSES),
+        pending_count=pending_count,
         oldest_pending_age_seconds=_age_seconds(oldest, now),
         failed_24h=failed_24h,
         recent_failures=[
@@ -1322,6 +1339,7 @@ def _read_cron_bot_chat(
     entries = list(islice(root_dir.iterdir(), _BOT_CHAT_SCAN_LIMIT + 1))
     truncated = len(entries) > _BOT_CHAT_SCAN_LIMIT
     counts: dict[str, int] = {}
+    unsettled_count = 0
     unreadable = 0
     oldest_unsettled: float | None = None
     attention: list[tuple[float, _BotChatReceipt]] = []
@@ -1348,6 +1366,7 @@ def _read_cron_bot_chat(
             counts[receipt.status] = counts.get(receipt.status, 0) + 1
         age = max(0.0, now - stat.st_mtime)
         if receipt.status in _BOT_CHAT_UNSETTLED_STATUSES:
+            unsettled_count += 1
             oldest_unsettled = age if oldest_unsettled is None else max(oldest_unsettled, age)
         if receipt.status in _BOT_CHAT_ATTENTION_STATUSES:
             attention.append((age, receipt))
@@ -1357,7 +1376,7 @@ def _read_cron_bot_chat(
     return CronBotChatState(
         present=True,
         status_counts=dict(sorted(counts.items())),
-        unsettled_count=sum(counts.get(status, 0) for status in _BOT_CHAT_UNSETTLED_STATUSES),
+        unsettled_count=unsettled_count,
         oldest_unsettled_age_seconds=oldest_unsettled,
         attention=[
             CronBotChatReceipt(
@@ -1439,9 +1458,10 @@ def _recovery_ledger(
 ) -> CronRecoveryLedger:
     """24h/7d counts and the newest entry of one parsed ledger at ``now``."""
     week_start = now - _USAGE_WINDOW_7D_SECONDS
-    in_window = [entry for entry in read.entries if week_start <= entry.epoch <= now]
-    newest = max(read.entries, key=lambda entry: entry.epoch, default=None)
-    oldest = min((entry.epoch for entry in read.entries), default=None)
+    past_entries = [entry for entry in read.entries if entry.epoch <= now]
+    in_window = [entry for entry in past_entries if entry.epoch >= week_start]
+    newest = max(past_entries, key=lambda entry: entry.epoch, default=None)
+    oldest = min((entry.epoch for entry in past_entries), default=None)
     return CronRecoveryLedger(
         kind=kind,
         label=label,

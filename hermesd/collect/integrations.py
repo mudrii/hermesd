@@ -9,11 +9,15 @@ only shape already-read data.
 
 from __future__ import annotations
 
-import math
 import sqlite3
 from typing import Any
 
-from hermesd.collect.common import _age_seconds, _as_dict
+from hermesd.collect.common import (
+    _age_seconds,
+    _as_dict,
+    _coerce_finite_float_or_none,
+    _printable_capped,
+)
 from hermesd.collect.sqlite_util import _column_exists, _count_by, _count_rows, _table_exists
 from hermesd.models import PairingPlatformSummary, RateLimitHold
 
@@ -27,10 +31,7 @@ _MAX_LISTED_NAMES = 20
 
 
 def _finite_number(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return None
-    number = float(value)
-    return number if math.isfinite(number) else None
+    return _coerce_finite_float_or_none(value)
 
 
 def pairing_platforms(file_names: list[str]) -> list[str]:
@@ -61,12 +62,12 @@ def pairing_summary(
     live_pending = 0
     for entry in pending.values():
         created = _finite_number(_as_dict(entry).get("created_at"))
-        if created is not None and now - created <= _PAIRING_CODE_TTL_SECONDS:
+        if created is not None and created > 0 and now - created <= _PAIRING_CODE_TTL_SECONDS:
             live_pending += 1
     approved_stamps = [
         stamp
         for entry in approved.values()
-        if (stamp := _finite_number(_as_dict(entry).get("approved_at"))) is not None
+        if (stamp := _finite_number(_as_dict(entry).get("approved_at"))) is not None and stamp > 0
     ]
     return PairingPlatformSummary(
         platform=platform,
@@ -100,10 +101,11 @@ def rate_limit_hold(name: str, data: dict[str, Any], *, now: float) -> RateLimit
     reset_at = _finite_number(data.get("reset_at"))
     if reset_at is None or reset_at - now <= 0:
         return None
+    recorded = _finite_number(data.get("recorded_at"))
     return RateLimitHold(
         name=name,
         remaining_seconds=reset_at - now,
-        recorded_age_seconds=_age_seconds(_finite_number(data.get("recorded_at")), now),
+        recorded_age_seconds=_age_seconds(recorded if recorded and recorded > 0 else None, now),
     )
 
 
@@ -134,11 +136,15 @@ def shared_metrics_readout(conn: sqlite3.Connection) -> dict[str, Any]:
     outbox_errors = 0
     if _table_exists(conn, "package_outbox"):
         if _column_exists(conn, "package_outbox", "send_state"):
-            outbox = _count_by(
+            raw_outbox = _count_by(
                 conn,
                 "SELECT COALESCE(NULLIF(send_state, ''), 'pending'), COUNT(*)"
-                " FROM package_outbox GROUP BY 1",
+                " FROM package_outbox GROUP BY 1 ORDER BY 2 DESC LIMIT 16",
             )
+            outbox = {
+                _printable_capped(state, 64) or "unknown": count
+                for state, count in raw_outbox.items()
+            }
         else:
             total = _count_rows(conn, "SELECT COUNT(*) FROM package_outbox")
             outbox = {"pending": total} if total else {}
@@ -151,7 +157,11 @@ def shared_metrics_readout(conn: sqlite3.Connection) -> dict[str, Any]:
     marks: dict[str, str] = {}
     if _table_exists(conn, "consent_marks"):
         rows = conn.execute("SELECT name, stamp FROM consent_marks ORDER BY name LIMIT 8")
-        marks = {str(name or ""): str(stamp or "") for name, stamp in rows.fetchall() if name}
+        marks = {
+            _printable_capped(str(name or ""), 64): _printable_capped(str(stamp or ""), 64)
+            for name, stamp in rows.fetchall()
+            if name
+        }
     return {
         "shared_metrics_counter_rows": counter_rows,
         "shared_metrics_pending_periods": pending_periods,

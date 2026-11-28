@@ -6,7 +6,7 @@ import stat
 from itertools import islice
 from pathlib import Path
 
-from hermesd.collect.common import _exists_strict, _path_resolves_under
+from hermesd.collect.common import _exists_strict, _path_resolves_under, _printable_capped
 from hermesd.models import DesktopPluginInfo
 
 # One lstat for each retained directory and its entry file on every refresh.
@@ -15,21 +15,23 @@ DESKTOP_PLUGIN_LIMIT = 200
 
 
 def _confined_directory(path: Path, root: Path) -> bool:
-    if path.is_symlink() or not _path_resolves_under(path, root):
-        return False
     try:
-        return stat.S_ISDIR(path.stat().st_mode)
+        st = path.stat(follow_symlinks=False)
     except (FileNotFoundError, NotADirectoryError):
         return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return False
+    return _path_resolves_under(path, root)
 
 
 def _confined_regular_file(path: Path, root: Path) -> bool:
-    if path.is_symlink() or not _path_resolves_under(path, root):
-        return False
     try:
-        return stat.S_ISREG(path.stat().st_mode)
+        st = path.stat(follow_symlinks=False)
     except (FileNotFoundError, NotADirectoryError):
         return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return False
+    return _path_resolves_under(path, root)
 
 
 def read_desktop_plugins(root: Path, hermes_home: Path) -> tuple[list[DesktopPluginInfo], bool]:
@@ -56,5 +58,5 @@ def read_desktop_plugins(root: Path, hermes_home: Path) -> tuple[list[DesktopPlu
             continue
         if not _confined_regular_file(child / "plugin.js", root):
             continue
-        plugins.append(DesktopPluginInfo(name=child.name))
+        plugins.append(DesktopPluginInfo(name=_printable_capped(child.name, 120)))
     return plugins, truncated
