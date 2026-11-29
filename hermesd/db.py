@@ -312,20 +312,35 @@ class HermesDB:
 
     def _read_all_sessions(self, conn: sqlite3.Connection) -> list[dict[str, Any]]:
         select_cols = list(self._session_columns(conn))
-        # Extract only the boolean yolo_mode flag from model_config in SQL so the
-        # private model_config JSON column itself never leaves SQLite.
-        if "model_config" in self._session_column_set(conn):
+        session_cols = self._session_column_set(conn)
+        has_cache_clock = "prompt_cache_clock" in session_cols
+        # Extract just the fields consumers need without reading the private JSON document.
+        if "model_config" in session_cols:
             select_cols.append(
                 "CASE WHEN json_valid(model_config) "
                 "AND json_extract(model_config, '$.yolo_mode') = 1 "
                 "THEN 1 ELSE 0 END AS yolo_mode"
+            )
+            if has_cache_clock:
+                select_cols.extend(
+                    f"CASE WHEN prompt_cache_clock IS NOT NULL AND json_valid(model_config) "
+                    f"THEN json_extract(model_config, '$.{key}') END AS cache_route_{key}"
+                    for key in ("provider", "base_url")
+                )
+        if has_cache_clock and {"session_id", "active", "compacted"} <= self._message_columns(conn):
+            # Agent's durable generation is the count of messages archived by compaction.
+            select_cols.append(
+                "CASE WHEN prompt_cache_clock IS NOT NULL THEN "
+                "(SELECT COUNT(*) FROM messages m "
+                "WHERE m.session_id = sessions.id AND m.active = 0 AND m.compacted = 1) "
+                "END AS cache_generation"
             )
         columns = ", ".join(select_cols)
         # last_activity_at only exists on newer hermes-agent schemas; older
         # databases must keep the original started_at ordering.
         order_by = (
             "COALESCE(last_activity_at, started_at)"
-            if "last_activity_at" in self._session_column_set(conn)
+            if "last_activity_at" in session_cols
             else "started_at"
         )
         where = self._hidden_session_filter(conn)

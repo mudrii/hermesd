@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from hermesd.collect.common import (
     _MAX_PID,
@@ -1142,18 +1142,87 @@ def _format_cache_route(raw_route: object) -> str:
     return ""
 
 
-def _parse_prompt_cache_clock(raw: object) -> dict[str, Any]:
-    """Extract redacted prompt-cache clock fields from ``sessions.prompt_cache_clock``."""
+def _cache_route_url(value: str) -> str:
+    """Normalize endpoint syntax that Hermes Agent treats as equivalent."""
+    if any(ord(char) <= 0x20 for char in value):
+        return value
+    try:
+        parsed = urlsplit(value)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return value
+    if not parsed.scheme or not host:
+        return value
+    userinfo, separator, host_port = parsed.netloc.rpartition("@")
+    if host_port.startswith("[") or ":" in host:
+        host = f"[{host}]"
+    if port is not None and (parsed.scheme, port) not in {("http", 80), ("https", 443)}:
+        host = f"{host}:{port}"
+    has_query = "?" in value.split("#", 1)[0]
+    path = parsed.path if has_query else parsed.path.removesuffix("/")
+    result = urlunsplit((parsed.scheme, f"{userinfo}{separator}{host}", path, parsed.query, ""))
+    return result + "?" if has_query and not parsed.query else result
+
+
+def _cache_route_changed(route: object, row: Mapping[str, Any]) -> bool:
+    if not isinstance(route, list) or len(route) != 3:
+        return False
+    provider, base_url, model = route
+    saved_provider = row.get("cache_route_provider")
+    saved_base_url = row.get("cache_route_base_url")
+    if not (saved_provider or saved_base_url):
+        saved_provider = row.get("billing_provider")
+        saved_base_url = row.get("billing_base_url")
+    saved_model = row.get("model")
+    return bool(
+        (saved_model and model and model != saved_model)
+        or (saved_provider and provider and provider not in ("custom", saved_provider))
+        or (
+            isinstance(saved_base_url, str)
+            and isinstance(base_url, str)
+            and saved_base_url
+            and base_url
+            and _cache_route_url(base_url) != _cache_route_url(saved_base_url)
+        )
+    )
+
+
+def _parse_prompt_cache_clock(
+    raw: object, *, session: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    """Project the redacted clock and keep deadlines only while the saved evidence agrees."""
     data = _json_object_capped(raw)
     if not data:
         return {}
+    confidence = _excerpt(data.get("confidence") or "", 32)
+    generation = data.get("generation")
+    if session is not None:
+        current_generation = session.get("cache_generation")
+        recorded_id = data.get("session_id")
+        if (
+            (recorded_id and recorded_id != session.get("id"))
+            or generation == -1
+            or (
+                generation is not None
+                and current_generation is not None
+                and generation != current_generation
+            )
+            or _cache_route_changed(data.get("route"), session)
+        ):
+            confidence = "unknown"
+    eligible = confidence != "unknown"
     return {
-        "prompt_cache_tier": _excerpt(data.get("tier") or "", 32),
-        "prompt_cache_confidence": _excerpt(data.get("confidence") or "", 32),
+        "prompt_cache_tier": _excerpt(data.get("tier") or "", 32) if eligible else "",
+        "prompt_cache_confidence": confidence,
         "prompt_cache_route_class": _excerpt(data.get("route_class") or "", 32),
         "prompt_cache_route": _format_cache_route(data.get("route") or data.get("destination")),
-        "prompt_cache_guaranteed_until": _optional_epoch(data.get("guaranteed_until")),
-        "prompt_cache_estimated_until": _optional_epoch(data.get("estimated_until")),
+        "prompt_cache_guaranteed_until": (
+            _optional_epoch(data.get("guaranteed_until")) if eligible else None
+        ),
+        "prompt_cache_estimated_until": (
+            _optional_epoch(data.get("estimated_until")) if eligible else None
+        ),
     }
 
 

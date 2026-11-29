@@ -701,14 +701,15 @@ class SessionInfo(BaseModel):
 
     def prompt_cache_warm_remaining(self, now: float) -> float | None:
         """Seconds remaining until the guaranteed prompt-cache deadline, else None."""
+        if self.prompt_cache_confidence == "unknown":
+            return None
         return _remaining_seconds(self.prompt_cache_guaranteed_until, now)
 
     def prompt_cache_status(self, now: float) -> str:
         """Live prompt-cache temperature at ``now``: warm/maybe_warm/cold/resident/''."""
-        if (
-            self.prompt_cache_guaranteed_until is not None
-            and self.prompt_cache_guaranteed_until > now
-        ):
+        if self.prompt_cache_confidence == "unknown":
+            return ""
+        if self.prompt_cache_warm_remaining(now) is not None:
             return "warm"
         if self.prompt_cache_estimated_until is not None:
             return "maybe_warm" if self.prompt_cache_estimated_until > now else "cold"

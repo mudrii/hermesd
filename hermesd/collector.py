@@ -3563,7 +3563,7 @@ class Collector:
                 compression_recovery_deadline=_optional_epoch(
                     r.get("compression_recovery_deadline")
                 ),
-                **_parse_prompt_cache_clock(r.get("prompt_cache_clock")),
+                **_parse_prompt_cache_clock(r.get("prompt_cache_clock"), session=r),
                 yolo_mode=_coerce_bool(r.get("yolo_mode")),
             )
             for r in rows
