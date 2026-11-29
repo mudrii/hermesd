@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import stat
 from itertools import islice
@@ -15,8 +14,6 @@ from hermesd.collect.common import (
     _open_regular_file,
     _path_resolves_under,
     _printable_capped,
-    _read_text_capped,
-    _safe_capped_file,
     _safe_or_absent_child_path,
 )
 from hermesd.collect.redaction import _redact_url_capped
@@ -48,32 +45,39 @@ def _confined_regular_file(path: Path, root: Path) -> bool:
 
 
 def _read_sidecar_json(path: Path, root: Path) -> dict[str, object]:
-    if not _safe_capped_file(path, root) or not _exists_strict(path):
+    try:
+        data = _read_desktop_json(path, root, "desktop plugin metadata")
+    except FileNotFoundError:
         return {}
-    with contextlib.suppress(json.JSONDecodeError, RecursionError, ValueError):
-        data = json.loads(_read_text_capped(path, root))
-        if isinstance(data, dict):
-            return data
-    return {}
+    if not isinstance(data, dict):
+        raise RuntimeError("desktop plugin metadata is not an object")
+    return data
 
 
-def read_desktop_installed_app_count(path: Path, root: Path) -> int:
-    """Count entries without retaining or exporting desktop application paths."""
+def _read_desktop_json(path: Path, root: Path, description: str) -> object:
     if not _safe_or_absent_child_path(path, root):
-        raise RuntimeError("desktop installed-app registry is unsafe")
+        raise RuntimeError(f"{description} is unsafe")
     try:
         with _open_regular_file(path) as handle:
             raw = handle.read(_MAX_TEXT_READ_BYTES + 1)
     except FileNotFoundError:
-        return 0
+        raise
     except OSError:
-        raise RuntimeError("desktop installed-app registry is unreadable") from None
+        raise RuntimeError(f"{description} is unreadable") from None
     if len(raw) > _MAX_TEXT_READ_BYTES:
-        raise RuntimeError("desktop installed-app registry exceeds the byte limit")
+        raise RuntimeError(f"{description} exceeds the byte limit")
     try:
-        data = json.loads(raw.decode("utf-8-sig"))
+        return json.loads(raw.decode("utf-8-sig"))
     except (ValueError, RecursionError):
-        raise RuntimeError("desktop installed-app registry is malformed") from None
+        raise RuntimeError(f"{description} is malformed") from None
+
+
+def read_desktop_installed_app_count(path: Path, root: Path) -> int:
+    """Count entries without retaining or exporting desktop application paths."""
+    try:
+        data = _read_desktop_json(path, root, "desktop installed-app registry")
+    except FileNotFoundError:
+        return 0
     apps = data.get("apps") if isinstance(data, dict) else data
     if not isinstance(apps, list | dict):
         raise RuntimeError("desktop installed-app registry is not a list or map")

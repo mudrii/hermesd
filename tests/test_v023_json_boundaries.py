@@ -112,6 +112,31 @@ def test_desktop_registry_detects_an_atomic_same_timestamp_replacement(hermes_ho
         assert collector.collect().skills_memory.desktop_installed_app_count == 2
 
 
+@pytest.mark.parametrize("sidecar_name", [".hermes-package.json", ".hermes-origin.json"])
+def test_desktop_sidecar_failure_preserves_last_good_plugin_metadata(
+    hermes_home: Path, sidecar_name: str
+) -> None:
+    extension = hermes_home / "desktop-plugins" / "fixture"
+    extension.mkdir(parents=True)
+    (extension / "plugin.js").touch()
+    sidecar = extension / sidecar_name
+    sidecar.write_text('{"sha":"sample-sha"}')
+
+    with closing(Collector(hermes_home)) as collector:
+        initial = collector.collect()
+        assert initial.skills_memory.desktop_plugins[0].package_version == "sample-sha"
+        for payload in ("{", "null"):
+            sidecar.write_text(payload)
+            degraded = collector.collect()
+            assert "desktop_plugins" in degraded.health.failed_sources
+            assert degraded.skills_memory.desktop_plugins[0].package_version == "sample-sha"
+
+        sidecar.unlink()
+        recovered = collector.collect()
+        assert "desktop_plugins" not in recovered.health.failed_sources
+        assert not recovered.skills_memory.desktop_plugins[0].package_version
+
+
 @pytest.mark.parametrize("replacement", ["symlink", "oversized"])
 def test_unsafe_desktop_registry_keeps_last_good_count(
     hermes_home: Path, monkeypatch: pytest.MonkeyPatch, replacement: str
