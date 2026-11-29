@@ -125,6 +125,12 @@ class LastGoodFileCache:
     ) -> T:
         with self._lock:
             key = str(path)
+            cached_signature = signatures.get(key)
+            cached = (
+                values.get(key)
+                if cached_signature is not None and cached_signature[1] <= max_bytes
+                else None
+            )
             try:
                 stat = path.stat() if follow_symlinks else path.lstat()
             except FileNotFoundError:
@@ -136,23 +142,23 @@ class LastGoodFileCache:
                 self._failed_reads.pop(key, None)
                 return default_factory()
             except OSError:
-                return self._stale(key, values, default_factory)
+                return self._stale(key, cached, default_factory)
             if not follow_symlinks and stat_mod.S_ISLNK(stat.st_mode):
                 # A symlink where a regular file is expected (including a
                 # dangling symlink swapped in place of a previously good file)
                 # must not follow the target or silently evict last-good state.
-                return self._stale(key, values, default_factory)
+                return self._stale(key, cached, default_factory)
             signature = _signature(stat)
             if stat.st_size > max_bytes:
                 # O(1) size check before opening or caching as permanently bad,
                 # so a caller with a larger explicit max_bytes (e.g. 16 MiB
                 # plugin-catalog.json) can still read the file cleanly.
-                return self._stale(key, values, default_factory)
-            if signatures.get(key) == signature and key in values:
+                return self._stale(key, cached, default_factory)
+            if cached is not None and cached_signature == signature:
                 self._failed_reads.pop(key, None)
-                return values[key]
+                return cached
             if bad_signatures.get(key) == signature:
-                return self._stale(key, values, default_factory)
+                return self._stale(key, cached, default_factory)
             try:
                 value = load()
             except load_errors as exc:
@@ -165,14 +171,14 @@ class LastGoodFileCache:
                 # _OversizedFileError subclasses OSError and is handled without
                 # poisoning larger-cap callers.
                 if isinstance(exc, OSError):
-                    return self._stale(key, values, default_factory)
+                    return self._stale(key, cached, default_factory)
                 bad_signatures[key] = signature
                 self._trim_dict(bad_signatures)
-                return self._stale(key, values, default_factory)
+                return self._stale(key, cached, default_factory)
             if not is_valid(value):
                 bad_signatures[key] = signature
                 self._trim_dict(bad_signatures)
-                return self._stale(key, values, default_factory)
+                return self._stale(key, cached, default_factory)
             try:
                 post_stat = path.stat() if follow_symlinks else path.lstat()
                 post_read_signature = _signature(post_stat)
@@ -183,7 +189,7 @@ class LastGoodFileCache:
                 # the pre-read stat, so drop them uncached and let the next
                 # refresh re-read a stable file. Not recorded as a bad
                 # signature — the file is changing, not malformed.
-                return self._stale(key, values, default_factory)
+                return self._stale(key, cached, default_factory)
             self._failed_reads.pop(key, None)
             signatures[key] = signature
             bad_signatures.pop(key, None)
@@ -214,12 +220,12 @@ class LastGoodFileCache:
     def _stale(
         self,
         key: str,
-        values: dict[str, T],
+        cached: T | None,
         default_factory: Callable[[], T],
     ) -> T:
-        self._failed_reads[key] = key in values
+        self._failed_reads[key] = cached is not None
         self._trim_dict(self._failed_reads)
-        return values.get(key, default_factory())
+        return cached if cached is not None else default_factory()
 
 
 def _signature(stat: os.stat_result) -> _Signature:

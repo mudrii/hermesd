@@ -32,6 +32,26 @@ def test_cache_hit_reuses_value_until_mtime_changes(tmp_path):
     assert cache.read_json_mapping(path) == {"v": 2}
 
 
+def test_json_fallback_respects_the_current_callers_byte_limit(tmp_path: Path) -> None:
+    cache = LastGoodFileCache()
+    path = tmp_path / "data.json"
+    payload = {"value": "sample data"}
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    assert cache.read_json_mapping(path, max_bytes=64) == payload
+
+    assert cache.read_json_mapping(path, max_bytes=16) == {}
+    assert cache.last_read_failed(path) is True
+    assert cache.last_read_was_stale(path) is False
+    assert cache.read_json_mapping(path, max_bytes=64) == payload
+    assert cache.last_read_failed(path) is False
+
+    path.write_text("{", encoding="utf-8")
+    assert cache.read_json_mapping(path, max_bytes=16) == {}
+    assert cache.last_read_was_stale(path) is False
+    assert cache.read_json_mapping(path, max_bytes=64) == payload
+    assert cache.last_read_was_stale(path) is True
+
+
 def test_json_mapping_invalid_shape_reuses_bad_mtime(tmp_path, monkeypatch):
     cache = LastGoodFileCache()
     path = tmp_path / "data.json"
