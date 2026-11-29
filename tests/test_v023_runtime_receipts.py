@@ -87,6 +87,7 @@ def test_plugin_update_checks_match_current_profile_install(tmp_path: Path) -> N
         metadata.write_text(json.dumps(installs), encoding="utf-8")
         results.write_text("[", encoding="utf-8")
         second = collector.collect()
+        assert "plugin_updates" in second.health.failed_sources
         assert second.skills_memory.plugin_update_available_names == [
             "catalog-current",
             "catalog-legacy",

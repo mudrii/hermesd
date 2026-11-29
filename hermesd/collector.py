@@ -597,6 +597,16 @@ _PROCESS_MARKER_FIELDS = (
     "process_marker_crash",
     "process_marker_watchdog",
 )
+_GATEWAY_UPDATE_MARKER_FIELDS = (
+    "update_in_progress",
+    "update_in_progress_pid",
+    "update_in_progress_live",
+    "update_in_progress_age_seconds",
+    "paused_gateways_record_count",
+    "paused_gateways_orphaned_count",
+    "bootstrap_pending_count",
+    "bootstrap_failed_count",
+)
 _FLEET_RELAY_FIELDS = ("fleet_relay",)
 _FLEET_CONNECTION_FIELDS = (
     "connections_present",
@@ -1496,6 +1506,15 @@ class Collector:
                 ToolsetAvailability,
             ),
             _SourceSpec("gateway", "gateway", self._collect_gateway, GatewayState),
+            _SourceSpec(
+                "gateway",
+                "gateway_update_markers",
+                lambda: self._with_gateway_update_markers(results["gateway"]),
+                lambda: results["gateway"],
+                fallback=lambda: self._last_source_fields(
+                    "gateway_update_markers", results["gateway"], _GATEWAY_UPDATE_MARKER_FIELDS
+                ),
+            ),
             # Four sources enrich the same `gateway` field in place: each one
             # fails (and falls back) independently, so a corrupt heartbeat file
             # cannot discard the freshly read gateway_state.json.
@@ -2064,7 +2083,7 @@ class Collector:
             _SourceSpec(
                 "skills_memory",
                 "plugin_updates",
-                lambda: self._with_plugin_updates(results["skills_memory"]),
+                lambda: self._with_plugin_updates(results["skills_memory"], health),
                 lambda: results["skills_memory"],
                 fallback=lambda: self._last_source_fields(
                     "plugin_updates", results["skills_memory"], _PLUGIN_UPDATE_FIELDS
@@ -2726,6 +2745,16 @@ class Collector:
         observed = self._process_start_times((pid,)).get(pid)
         return None if observed is None else abs(observed - expected) <= 2.0
 
+    def _with_gateway_update_markers(self, current: GatewayState) -> GatewayState:
+        return current.model_copy(
+            update=_read_update_runtime_markers(
+                self._paths.shared_path(),
+                now=self._clock(),
+                pid_exists=self._pid_exists,
+                process_start_times=self._process_start_times,
+            )
+        )
+
     def _collect_gateway(self) -> GatewayState:
         launch_home, launch_profile = self._gateway_launch_home()
         now = self._clock()
@@ -2736,12 +2765,6 @@ class Collector:
             "hermes_version": version,
             "gateway_launch_profile": _printable_capped(launch_profile, 64),
             **source_check,
-            **_read_update_runtime_markers(
-                self._paths.shared_path(),
-                now=now,
-                pid_exists=self._pid_exists,
-                process_start_times=self._process_start_times,
-            ),
         }
         path = launch_home / "gateway_state.json"
         had_gw = self._gateway_last_good_state_path == path
@@ -5826,7 +5849,6 @@ class Collector:
                 "fleet_relay": _read_fleet_relay(
                     root_home=self._paths.shared_path(),
                     now=self._clock(),
-                    read_json=self._read_json_cached,
                 )
             }
         )
@@ -6457,13 +6479,23 @@ class Collector:
             }
         )
 
-    def _with_plugin_updates(self, current: SkillsMemory) -> SkillsMemory:
+    def _with_plugin_updates(
+        self, current: SkillsMemory, health: _CollectionHealth
+    ) -> SkillsMemory:
         """Read PROFILE update checks against the installs in the same home."""
+
+        def read_results(path: Path) -> JsonObjectList:
+            rows = self._read_json_list_cached(path)
+            if self._file_cache.last_read_failed(path):
+                # Cached results can still be checked against freshly read installs.
+                health.mark_failed("plugin_updates", "Plugin check results are unreadable")
+            return rows
+
         return current.model_copy(
             update=_read_plugin_update_checks(
                 self._paths.profile_path(),
                 now=self._clock(),
-                read_json_list=self._read_json_list_cached,
+                read_json_list=read_results,
                 read_install_metadata=lambda: self._read_install_metadata(
                     self._paths.profile_path("plugins"), root=self._paths.profile_home
                 ),
@@ -6476,7 +6508,7 @@ class Collector:
         return current.model_copy(
             update=_read_default_plugins_preflight(
                 self._paths.shared_path(),
-                self._read_json_cached,
+                lambda path: self._read_json_reporting_stale(path, max_bytes=_MAX_TEXT_READ_BYTES),
                 pid_exists=self._pid_exists,
             )
         )
