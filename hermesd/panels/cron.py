@@ -536,6 +536,10 @@ def _job_flags_line(j: CronJob, theme: Theme) -> Text | None:
             f"fire forward failed {_fmt_error_age(j.last_fire_error_age_seconds)}: "
             f"{sanitize_terminal_text(j.last_fire_error)}"
         )
+    if j.last_failure_detail:
+        age = _fmt_error_age(j.last_failure_age_seconds)
+        detail = truncate_terminal_text(j.last_failure_detail, 80)
+        parts.append(f"last failure {age}: {detail}")
     if j.failure_streak:
         parts.append(f"streak {j.failure_streak}")
     if j.paused:
@@ -548,6 +552,10 @@ def _job_flags_line(j: CronJob, theme: Theme) -> Text | None:
         )
     if j.last_delivery_error:
         parts.append(f"delivery: {truncate_terminal_text(j.last_delivery_error, 80)}")
+    if j.unreachable_retry_count:
+        parts.append(f"unreachable retry {j.unreachable_retry_count}")
+    if j.last_delivery_unverified:
+        parts.append("delivery unverified")
     if j.preflight_alerted:
         parts.append("config-block alert sent (alert-once)")
     if j.effective_model and j.model_source is not None:
@@ -662,12 +670,15 @@ def _recent_executions_table(executions: CronExecutionsState, theme: Theme) -> T
     # when there is something to say, and never let an empty column imply that a
     # completed run was delivered.
     show_delivery = any(run.delivery_outcome or run.handoff_pending for run in executions.recent)
+    show_progress = any(run.progress_age_seconds is not None for run in executions.recent)
     table = Table(box=None, show_header=True, padding=(0, 2))
     table.add_column("Job", style=theme.banner_text)
     table.add_column("Status", style=theme.ui_label)
     if show_delivery:
         table.add_column("Delivery", style=theme.ui_label)
     table.add_column("Started", style=theme.banner_dim)
+    if show_progress:
+        table.add_column("Progress Ago", style=theme.banner_dim)
     table.add_column("Duration", style=theme.banner_dim)
     table.add_column("Error", style=theme.ui_error)
 
@@ -686,6 +697,7 @@ def _recent_executions_table(executions: CronExecutionsState, theme: Theme) -> T
             Text(sanitize_terminal_text(run.status) or "—", style=status_color),
             *delivery,
             fmt_age_seconds(run.started_age_seconds),
+            *([fmt_age_seconds(run.progress_age_seconds)] if show_progress else []),
             fmt_age_seconds(run.duration_seconds),
             escape(run.error_excerpt) if run.error_excerpt else "—",
         )
