@@ -941,13 +941,19 @@ def _billing_table(sessions: list[SessionInfo], theme: Theme) -> Table | None:
     return table
 
 
-def _prompt_cache_table(sessions: list[SessionInfo], theme: Theme, *, now: float) -> Table | None:
+def _prompt_cache_table(
+    sessions: list[SessionInfo], theme: Theme, *, now: float
+) -> Table | Text | None:
+    scan_limit_reached = len(sessions) > _DETAIL_MAX_SESSION_ROWS
+    scan_notice = f"first {_DETAIL_MAX_SESSION_ROWS} sessions checked"
     rows = [
         (session, status)
         for session in sessions[:_DETAIL_MAX_SESSION_ROWS]
         if (status := session.prompt_cache_status(now))
     ]
     if not rows:
+        if scan_limit_reached:
+            return Text(f"  No clock readouts in the {scan_notice}", style=theme.banner_dim)
         return None
     table = Table(box=None, show_header=True, padding=(0, 1))
     table.add_column("ID", style=theme.session_label)
@@ -970,8 +976,8 @@ def _prompt_cache_table(sessions: list[SessionInfo], theme: Theme, *, now: float
     notes = []
     if len(rows) > _DETAIL_MAX_PROMPT_CACHE_ROWS:
         notes.append(f"(+{len(rows) - _DETAIL_MAX_PROMPT_CACHE_ROWS} more)")
-    if len(sessions) > _DETAIL_MAX_SESSION_ROWS:
-        notes.append(f"first {_DETAIL_MAX_SESSION_ROWS} sessions checked")
+    if scan_limit_reached:
+        notes.append(scan_notice)
     if notes:
         table.caption = " · ".join(notes)
     return table
