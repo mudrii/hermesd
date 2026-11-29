@@ -11,6 +11,9 @@ import pytest
 import hermesd.collect.hosted_rooms as hosted_rooms
 import hermesd.collector as collector_module
 from hermesd.collector import Collector
+from hermesd.panels import render_panel
+from hermesd.theme import Theme
+from tests.conftest import create_state_db_tables, render_to_str
 from tests.test_collector_hosted_rooms import (
     create_shared_state_db,
     insert_hosted_room,
@@ -111,6 +114,87 @@ def test_default_rooms_remain_visible_when_both_stores_fail_at_once(hermes_home:
 
     assert current.operations.hosted_rooms == initial
     assert "hosted_rooms" in current.health.failed_sources
+
+
+@pytest.mark.parametrize("profile", [None, "coding"])
+@pytest.mark.parametrize("target_exists", [False, True])
+def test_fenced_room_is_visible_as_pending_until_default_store_knows_it(
+    profiled_hermes_home: Path, profile: str | None, target_exists: bool
+) -> None:
+    shared = profiled_hermes_home / "shared-state.db"
+    target = profiled_hermes_home / "state.db"
+    if not target_exists:
+        target.unlink()
+    _seed_room(shared, "moving", initialize=True)
+    with closing(sqlite3.connect(shared)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE hosted_room_driver_leases "
+            "(room_id TEXT PRIMARY KEY, expires_at REAL, released_at REAL)"
+        )
+        conn.execute(
+            "INSERT INTO hosted_room_driver_leases VALUES ('moving', ?, NULL)", (_NOW + 60,)
+        )
+
+    with closing(
+        Collector(profiled_hermes_home, profile_name=profile, clock=lambda: _NOW)
+    ) as collector:
+        initial = collector.collect().operations.hosted_rooms
+        assert initial.active_room_count == 1
+        assert initial.driver_active_lease_count == 1
+        with closing(sqlite3.connect(shared)) as conn, conn:
+            conn.execute(
+                "UPDATE hosted_rooms SET authority_gateway_id = 'install:gateway-store' "
+                "WHERE room_id = 'moving'"
+            )
+            conn.execute(
+                "CREATE TABLE hosted_room_gateway_handoffs "
+                "(room_id TEXT PRIMARY KEY, handed_at REAL NOT NULL)"
+            )
+
+        fenced = collector.collect()
+        text = render_to_str(
+            render_panel(12, fenced, Theme(), detail=True), width=160, no_color=True
+        )
+        assert "Pending Handoffs" in text
+        assert fenced.operations.hosted_rooms.pending_handoff_count == 1
+        assert fenced.operations.hosted_rooms.active_room_count == 0
+        assert fenced.operations.hosted_rooms.driver_active_lease_count == 0
+        assert "hosted_rooms" not in fenced.health.failed_sources
+
+        if not target_exists:
+            with closing(sqlite3.connect(target)) as conn, conn:
+                create_state_db_tables(conn)
+        _seed_room(target, "moving", initialize=True)
+        copied = collector.collect().operations.hosted_rooms
+        assert copied.pending_handoff_count == 0
+        assert copied.active_room_count == 1
+        assert [room.room_id for room in copied.rooms] == ["moving"]
+        assert copied.event_count == 1
+
+        with closing(sqlite3.connect(shared)) as conn, conn:
+            conn.execute("INSERT INTO hosted_room_gateway_handoffs VALUES ('moving', ?)", (_NOW,))
+        completed = collector.collect().operations.hosted_rooms
+        assert completed == copied
+
+
+def test_fenced_room_already_retired_at_target_is_not_pending(profiled_hermes_home: Path) -> None:
+    shared = profiled_hermes_home / "shared-state.db"
+    target = profiled_hermes_home / "state.db"
+    _seed_room(shared, "retired", initialize=True, handed_off=True)
+    with closing(sqlite3.connect(target)) as conn, conn:
+        create_shared_state_db(conn)
+        conn.execute(
+            "INSERT INTO hosted_room_retired_ids (room_id, retired_at) VALUES ('retired', ?)",
+            (_NOW - 1,),
+        )
+    with closing(
+        Collector(profiled_hermes_home, profile_name="coding", clock=lambda: _NOW)
+    ) as collector:
+        current = collector.collect()
+
+    assert current.operations.hosted_rooms.pending_handoff_count == 0
+    assert current.operations.hosted_rooms.active_room_count == 0
+    assert "hosted_rooms" not in current.health.failed_sources
 
 
 def test_named_profile_only_reads_handoff_ids(

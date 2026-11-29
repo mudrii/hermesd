@@ -84,6 +84,7 @@ _WORK_RECORD_TYPES = ("source", "target", "pending", "invalid")
 _STANDALONE_ROOM_ID_LIMIT = 1024
 _HANDOFF_ROOM_ID_LIMIT = 1024
 _ROOM_ID_BYTES_LIMIT = 512
+_FENCED_AUTHORITY_SQL = "authority_gateway_id LIKE '%:gateway-store'"
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +99,12 @@ class _RoomFilter:
             if self.imported_only:
                 return "0"
         return ""
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingRoomHandoffs:
+    room_ids: frozenset[str] = frozenset()
+    lease_expiries: tuple[tuple[str, float], ...] = ()
 
 
 def _room_where(*conditions: str) -> str:
@@ -474,15 +481,17 @@ def _handoff_room_selection(conn: sqlite3.Connection) -> str:
     ):
         queries.append(
             "SELECT room_id FROM hosted_rooms "
-            "WHERE room_id IS NOT NULL AND authority_gateway_id LIKE '%:gateway-store'"
+            f"WHERE room_id IS NOT NULL AND {_FENCED_AUTHORITY_SQL}"
         )
     return " UNION ".join(queries)
 
 
 def _read_handoff_room_ids(conn: sqlite3.Connection) -> frozenset[str]:
     sql = _handoff_room_selection(conn)
-    if not sql:
-        return frozenset()
+    return _bounded_handoff_ids(conn, sql) if sql else frozenset()
+
+
+def _bounded_handoff_ids(conn: sqlite3.Connection, sql: str) -> frozenset[str]:
     rows = conn.execute(
         "SELECT CASE WHEN typeof(room_id) = 'text' AND length(CAST(room_id AS BLOB)) <= ? "
         f"THEN room_id END FROM ({sql}) LIMIT ?",
@@ -491,6 +500,54 @@ def _read_handoff_room_ids(conn: sqlite3.Connection) -> frozenset[str]:
     if len(rows) > _HANDOFF_ROOM_ID_LIMIT or any(row[0] is None for row in rows):
         raise RuntimeError("hosted room handoff IDs exceed the safe read limit")
     return frozenset(room_id for (room_id,) in rows)
+
+
+def _read_pending_room_handoffs(conn: sqlite3.Connection) -> _PendingRoomHandoffs:
+    columns = _table_columns(conn, "hosted_rooms")
+    if not {"room_id", "authority_gateway_id"} <= columns:
+        return _PendingRoomHandoffs()
+    conditions = ["room_id IS NOT NULL", _FENCED_AUTHORITY_SQL]
+    if "disbanded_at" in columns:
+        conditions.append("disbanded_at IS NULL")
+    if _table_exists(conn, "hosted_room_gateway_handoffs"):
+        conditions.append(
+            "NOT EXISTS (SELECT 1 FROM hosted_room_gateway_handoffs AS completed "
+            "WHERE completed.room_id = hosted_rooms.room_id)"
+        )
+    room_ids = _bounded_handoff_ids(
+        conn, "SELECT room_id FROM hosted_rooms" + _room_where(*conditions)
+    )
+    lease_columns = _table_columns(conn, "hosted_room_driver_leases") if room_ids else frozenset()
+    if not {"room_id", "expires_at", "released_at"} <= lease_columns:
+        return _PendingRoomHandoffs(room_ids)
+    rows = conn.execute(
+        "SELECT lease.room_id, lease.expires_at "
+        "FROM json_each(?) AS pending JOIN hosted_room_driver_leases AS lease "
+        "ON lease.room_id = pending.value "
+        "WHERE lease.released_at IS NULL AND typeof(lease.expires_at) IN ('integer', 'real') "
+        "LIMIT ?",
+        (json.dumps(sorted(room_ids)), _HANDOFF_ROOM_ID_LIMIT + 1),
+    ).fetchall()
+    if len(rows) > _HANDOFF_ROOM_ID_LIMIT:
+        raise RuntimeError("hosted room handoff leases exceed the safe read limit")
+    return _PendingRoomHandoffs(room_ids, tuple((room_id, expiry) for room_id, expiry in rows))
+
+
+def _known_room_handoff_ids(conn: sqlite3.Connection, room_ids: frozenset[str]) -> frozenset[str]:
+    """Check pending IDs against both current rooms and retired IDs at the target."""
+    if not room_ids:
+        return frozenset()
+    candidates = json.dumps(sorted(room_ids))
+    return frozenset(
+        row[0]
+        for table in ("hosted_rooms", "hosted_room_retired_ids")
+        if "room_id" in _table_columns(conn, table)
+        for row in conn.execute(
+            "SELECT pending.value FROM json_each(?) AS pending "
+            f"WHERE EXISTS (SELECT 1 FROM {table} AS known WHERE known.room_id = pending.value)",
+            (candidates,),
+        )
+    )
 
 
 def _read_standalone_room_ids(conn: sqlite3.Connection) -> frozenset[str] | None:

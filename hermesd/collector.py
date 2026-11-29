@@ -204,11 +204,14 @@ from hermesd.collect.gateway import (
 from hermesd.collect.hosted_rooms import (
     _hosted_rooms_from_raw,
     _HostedRoomsRaw,
+    _known_room_handoff_ids,
     _merge_hosted_rooms,
+    _PendingRoomHandoffs,
     _read_handoff_room_ids,
     _read_hosted_rooms,
     _read_hosted_rooms_raw,
     _read_hosted_rooms_readout,
+    _read_pending_room_handoffs,
     _read_standalone_room_ids,
 )
 from hermesd.collect.integrations import (
@@ -963,6 +966,8 @@ class _StandaloneRoomsReadout:
     rooms: HostedRoomState
     handed_off: frozenset[str]
     standalone: frozenset[str] | None
+    pending: _PendingRoomHandoffs
+    observed_at: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -973,12 +978,15 @@ class _StandaloneRoomsCache:
     db_size_bytes: int
     handed_off: frozenset[str]
     standalone: frozenset[str] | None
+    pending: _PendingRoomHandoffs
 
     def at(self, now: float) -> _StandaloneRoomsReadout:
         return _StandaloneRoomsReadout(
             _hosted_rooms_from_raw(self.raw, now=now, db_size_bytes=self.db_size_bytes),
             self.handed_off,
             self.standalone,
+            self.pending,
+            now,
         )
 
 
@@ -1220,6 +1228,7 @@ class Collector:
         self._hosted_rooms_shared: _StandaloneRoomsReadout | None = None
         self._hosted_rooms_shared_cache: _StandaloneRoomsCache | None = None
         self._hosted_rooms_imported: tuple[frozenset[str], HostedRoomState | None] | None = None
+        self._hosted_rooms_resolved_pending: frozenset[str] = frozenset()
         self._hosted_rooms_default_projection: HostedRoomState | None = None
         self._file_cache = file_cache if file_cache is not None else LastGoodFileCache()
         self._log_cache: dict[str, list[LogLine]] = {}
@@ -5650,6 +5659,8 @@ class Collector:
             errors.append(f"shared-state.db: {_safe_exception_text(exc)}")
         shared = self._hosted_rooms_shared
         standalone = shared.rooms if shared is not None else None
+        pending = shared.pending if shared is not None else _PendingRoomHandoffs()
+        known_pending_ids = self._hosted_rooms_resolved_pending & pending.room_ids
 
         imported = None
         if profile_db == root_db:
@@ -5669,11 +5680,27 @@ class Collector:
                         errors.append(f"handoff projection: {_safe_exception_text(exc)}")
                 if primary is not None:
                     primary = self._hosted_rooms_default_projection
+            if pending.room_ids and shared_fresh and primary_fresh:
+                try:
+                    if _exists_strict(root_db):
+                        # Membership and room totals must use the same target snapshot.
+                        primary, known_pending_ids = self._db.run_readout(
+                            lambda conn: (
+                                _read_hosted_rooms(conn, now=now, db_size_bytes=0),
+                                _known_room_handoff_ids(conn, pending.room_ids),
+                            )
+                        )
+                    else:
+                        known_pending_ids = frozenset()
+                except (OSError, sqlite3.Error, RuntimeError) as exc:
+                    errors.append(f"pending room handoffs: {_safe_exception_text(exc)}")
             self._hosted_rooms_default_projection = primary
         elif shared is not None and shared.handed_off:
             handed_off = shared.handed_off
             try:
-                imported = self._read_imported_hosted_rooms(root_db, handed_off, now=now)
+                imported, known_pending_ids = self._read_imported_hosted_rooms(
+                    root_db, handed_off, pending_ids=pending.room_ids, now=now
+                )
                 self._hosted_rooms_imported = (handed_off, imported)
             except (OSError, sqlite3.Error, RuntimeError) as exc:
                 errors.append(f"default state.db: {_safe_exception_text(exc)}")
@@ -5683,10 +5710,27 @@ class Collector:
         else:
             self._hosted_rooms_imported = None
 
+        self._hosted_rooms_resolved_pending = known_pending_ids
+        remaining_pending_ids = pending.room_ids - known_pending_ids
+        if shared is not None and remaining_pending_ids:
+            pending_leases = sum(
+                room_id in remaining_pending_ids and expiry > shared.observed_at
+                for room_id, expiry in pending.lease_expiries
+            )
+            standalone = shared.rooms.model_copy(
+                update={
+                    "driver_active_lease_count": max(
+                        0, shared.rooms.driver_active_lease_count - pending_leases
+                    )
+                }
+            )
         if errors:
             health.mark_failed("hosted_rooms", "; ".join(errors))
         rooms = _merge_hosted_rooms(primary, standalone)
-        return operations.model_copy(update={"hosted_rooms": _merge_hosted_rooms(rooms, imported)})
+        all_rooms = _merge_hosted_rooms(rooms, imported).model_copy(
+            update={"pending_handoff_count": len(remaining_pending_ids)}
+        )
+        return operations.model_copy(update={"hosted_rooms": all_rooms})
 
     def _read_standalone_hosted_rooms(
         self, db_path: Path, *, now: float, include_standalone_ids: bool
@@ -5727,14 +5771,15 @@ class Collector:
                 standalone=_read_standalone_room_ids(conn)
                 if include_standalone_ids
                 else frozenset(),
+                pending=_read_pending_room_handoffs(conn),
             )
         if raw.peer_counts_at_read is None and _read_db_source_signature(db_path) == signature:
             self._hosted_rooms_shared_cache = readout
         return readout.at(now)
 
     def _read_imported_hosted_rooms(
-        self, root_db: Path, room_ids: frozenset[str], *, now: float
-    ) -> HostedRoomState | None:
+        self, root_db: Path, room_ids: frozenset[str], *, pending_ids: frozenset[str], now: float
+    ) -> tuple[HostedRoomState | None, frozenset[str]]:
         prior = self._hosted_rooms_imported
         had_last_good = prior is not None and prior[1] is not None
         if not self._present_or_confirmed_absent(
@@ -5742,14 +5787,17 @@ class Collector:
             root_db.is_symlink() or _exists_strict(root_db),
             had_last_good=had_last_good,
         ):
-            return None
+            return None, frozenset()
         if root_db.is_symlink() or not _path_resolves_under(root_db, self._paths.root_home):
             if had_last_good:
                 raise RuntimeError("default hosted rooms state.db replaced by unsafe path")
-            return None
+            return None, frozenset()
         with _connect_readonly_sqlite(root_db, protected_home=self._paths.root_home) as conn:
             conn.row_factory = sqlite3.Row
-            return _read_hosted_rooms(conn, now=now, db_size_bytes=0, imported_room_ids=room_ids)
+            return (
+                _read_hosted_rooms(conn, now=now, db_size_bytes=0, imported_room_ids=room_ids),
+                _known_room_handoff_ids(conn, pending_ids),
+            )
 
     def _with_api_runs(self, operations: OperationsState) -> OperationsState:
         """Retained API run reservations from ``runs_idempotency.db``.

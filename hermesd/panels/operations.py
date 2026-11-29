@@ -716,6 +716,10 @@ def _hosted_room_summary_table(hosted: HostedRoomState, theme: Theme) -> Table:
         "Rooms",
         f"{hosted.active_room_count} active · {hosted.disbanded_room_count} disbanded",
     )
+    if hosted.pending_handoff_count:
+        table.add_row(
+            "Pending Handoffs", Text(str(hosted.pending_handoff_count), style=theme.ui_warn)
+        )
     table.add_row(
         "Events",
         f"{hosted.event_count} · {_size_label(hosted.accounted_event_bytes)} accounted · "

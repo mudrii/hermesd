@@ -2994,6 +2994,7 @@ class HostedRoomState(BaseModel):
     # cannot disagree about a stored 0.
     active_room_count: int = 0
     disbanded_room_count: int = 0
+    pending_handoff_count: int = 0
     rooms: list[HostedRoomSummary] = Field(default_factory=list)
     # True when ``rooms`` was cut short by the display cap. The counts here are
     # whole-table aggregates and are never affected by that cap.
