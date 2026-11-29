@@ -6231,10 +6231,10 @@ class Collector:
             and provider not in {".", ".."}
         ):
             failed_marker = self._paths.profile_path("cache", f"left-core-{provider}.failed")
-            if _safe_child_path(failed_marker, root) and failed_marker.is_file():
-                provider_migration_failures = max(
-                    0, _coerce_int(_read_text_capped(failed_marker, root).strip())
-                )
+            if _safe_capped_file(failed_marker, root):
+                with contextlib.suppress(OSError):
+                    stamp = _read_text_capped_strict(failed_marker, root).lstrip("\ufeff").strip()
+                    provider_migration_failures = _coerce_int(stamp) if stamp.isdecimal() else 1
 
         return MemoryOverview(
             provider=provider,
