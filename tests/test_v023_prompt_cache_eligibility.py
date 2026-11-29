@@ -54,6 +54,18 @@ def cache_db(hermes_home: Path) -> Path:
             "",
             "warm",
         ),
+        (
+            {"route": ["openai", "https://cache.example/v1/", "chat-model"]},
+            {"base_url": "https://cache.example/v1//"},
+            "",
+            "warm",
+        ),
+        (
+            {"route": ["openai", "https://cache.example/v1/", "chat-model"]},
+            {"base_url": "https://cache.example/v1/"},
+            "",
+            "",
+        ),
         ({"session_id": "", "generation": None, "route": "legacy-route"}, {}, "", ""),
     ],
 )

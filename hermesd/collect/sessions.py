@@ -1175,7 +1175,8 @@ def _cache_route_changed(route: object, row: Mapping[str, Any]) -> bool:
     return bool(
         (saved_model and model != saved_model)
         or (saved_provider and provider not in ("custom", saved_provider))
-        or (saved_base_url and saved_base_url != _cache_route_url(str(base_url or "")))
+        # The writer already normalized event.route when it saved the clock.
+        or (saved_base_url and saved_base_url != base_url)
     )
 
 
