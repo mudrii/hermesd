@@ -25,6 +25,7 @@ import json
 import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from sys import float_info
 from typing import Any
 
 from hermesd.collect.common import (
@@ -855,14 +856,15 @@ def _peer_reservation_fields(
     base = "SELECT COUNT(*) FROM hosted_room_peer_reservations"
     revoked = "typeof(revoked_at) IN ('integer', 'real') AND revoked_at > 0"
     unrevoked = f"NOT ({revoked})"
-    numeric = "typeof(expires_at) IN ('integer', 'real')"
+    finite_expiry = "typeof(expires_at) IN ('integer', 'real') AND expires_at BETWEEN ? AND ?"
+    finite_range = (-float_info.max, float_info.max)
     revoked_count = _count_rows(conn, base + _room_where(scoped, revoked))
     if retain_expiries:
         rows = conn.execute(
             "SELECT expires_at FROM hosted_room_peer_reservations"
-            + _room_where(scoped, unrevoked, numeric)
+            + _room_where(scoped, unrevoked, finite_expiry)
             + " LIMIT ?",
-            (_PEER_EXPIRY_ROW_LIMIT + 1,),
+            (*finite_range, _PEER_EXPIRY_ROW_LIMIT + 1),
         ).fetchall()
         if len(rows) <= _PEER_EXPIRY_ROW_LIMIT:
             return {
@@ -870,12 +872,13 @@ def _peer_reservation_fields(
                 "non_revoked_peer_total": _count_rows(conn, base + _room_where(scoped, unrevoked)),
                 "non_revoked_peer_expiries": tuple(row[0] for row in rows),
             }
-    live = f"{numeric} AND expires_at > ?"
+    live = f"{finite_expiry} AND expires_at > ?"
+    params = (*finite_range, now)
     return {
         "revoked_peer_reservation_count": revoked_count,
         "peer_counts_at_read": (
-            _count_rows(conn, base + _room_where(scoped, unrevoked, live), (now,)),
-            _count_rows(conn, base + _room_where(scoped, unrevoked, f"NOT ({live})"), (now,)),
+            _count_rows(conn, base + _room_where(scoped, unrevoked, live), params),
+            _count_rows(conn, base + _room_where(scoped, unrevoked, f"NOT ({live})"), params),
         ),
     }
 

@@ -14,6 +14,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
+from sys import float_info
 from unittest.mock import patch
 
 import pytest
@@ -712,6 +713,52 @@ def test_primary_peer_reservation_counts_age_without_a_database_change(
         assert readout.call_count <= 3
         if not extra_rows:
             assert readout.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "fillers", [0, hosted_rooms_module._PEER_EXPIRY_ROW_LIMIT], ids=["cached", "exact"]
+)
+def test_primary_peer_counts_treat_nonfinite_expiries_as_expired(
+    hermes_home: Path, fillers: int
+) -> None:
+    with closing(sqlite3.connect(hermes_home / "state.db")) as conn, conn:
+        # Permit NULL here to check fallback behavior with older or incomplete data.
+        conn.execute(
+            "CREATE TABLE hosted_room_peer_reservations "
+            "(room_id TEXT, expires_at REAL, revoked_at REAL)"
+        )
+        conn.executemany(
+            "INSERT INTO hosted_room_peer_reservations VALUES ('room', ?, ?)",
+            [
+                (_NOW + 30, None),
+                (float_info.max, None),
+                (_NOW - 30, None),
+                (float("inf"), None),
+                (float("-inf"), None),
+                (None, None),
+                (float("inf"), _NOW - 1),
+                *((0, None) for _ in range(fillers)),
+            ],
+        )
+
+    now = _NOW
+    with closing(Collector(hermes_home, clock=lambda: now)) as collector:
+        first_state = collector.collect()
+        first = first_state.operations.hosted_rooms
+        assert "hosted_rooms" not in first_state.health.failed_sources
+        assert first.live_peer_reservation_count == 2
+        assert first.expired_peer_reservation_count == fillers + 4
+        assert first.revoked_peer_reservation_count == 1
+        assert first.peer_reservation_count == fillers + 7
+
+        now += 30
+        refreshed_state = collector.collect()
+        refreshed = refreshed_state.operations.hosted_rooms
+        assert "hosted_rooms" not in refreshed_state.health.failed_sources
+        assert refreshed.live_peer_reservation_count == 1
+        assert refreshed.expired_peer_reservation_count == fillers + 5
+        assert refreshed.revoked_peer_reservation_count == 1
+        assert refreshed.peer_reservation_count == fillers + 7
 
 
 def test_hosted_rooms_tolerates_a_legacy_schema_without_event_bytes(hermes_home: Path):
