@@ -52,7 +52,9 @@ from hermesd.collect.common import (
     _as_list,
     _coerce_bool,
     _coerce_int,
+    _excerpt,
     _iso_to_epoch,
+    _printable_capped,
 )
 from hermesd.file_cache import JsonMapping
 from hermesd.models import GatewayState, MigrationProfileRecord, MigrationState
@@ -99,8 +101,8 @@ def _multiplex_flag_on(cfg: JsonMapping) -> bool:
 
 
 def _recorded_home(value: object) -> str:
-    """A recorded path, whitespace-collapsed and length-capped — never resolved."""
-    return " ".join(str(value or "").split())[:_RECORDED_HOME_CHARS]
+    """A recorded path, whitespace-collapsed, redacted, and length-capped — never resolved."""
+    return _excerpt(value or "", _RECORDED_HOME_CHARS)
 
 
 def _profile_record(
@@ -114,11 +116,12 @@ def _profile_record(
     """
     info = _as_dict(entry)
     service = _as_dict(info.get("service"))
-    profile = str(info.get("profile") or "") or fallback_name
+    raw_profile = str(info.get("profile") or "") or fallback_name
+    profile = _printable_capped(raw_profile, 120)
     return MigrationProfileRecord(
         profile=profile,
         home=_recorded_home(info.get("home")),
-        service_kind=str(service.get("kind") or ""),
+        service_kind=_printable_capped(str(service.get("kind") or ""), 64),
         # The manifest is machine-written with real booleans
         # (``_service_dict``, ``gateway_migrate.py:95-96``).
         service_system=_coerce_bool(service.get("system")),
@@ -142,8 +145,30 @@ def _manifest_schema_valid(manifest: JsonMapping) -> bool:
         isinstance(entry, dict)
         and isinstance(entry.get("profile"), str)
         and bool(entry["profile"].strip())
-        for entry in secondaries
+        for entry in islice(secondaries, 1000)
     )
+
+
+def _standalone_shim(cfg: JsonMapping) -> bool:
+    """True when ``gateway.standalone`` temporary compatibility shim is enabled."""
+    gateway_section = _as_dict(cfg.get("gateway"))
+    value = gateway_section.get("standalone")
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return value.strip().lower() not in _FALSY_TOKENS and bool(value.strip())
+    return bool(value)
+
+
+def _auto_multiplex_migration_disabled(cfg: JsonMapping) -> bool:
+    """True when ``gateway.auto_multiplex_migration`` explicitly opts out."""
+    gateway_section = _as_dict(cfg.get("gateway"))
+    value = gateway_section.get("auto_multiplex_migration")
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return value.strip().lower() in _FALSY_TOKENS
+    return value is False
 
 
 def _migration_state(
@@ -152,6 +177,7 @@ def _migration_state(
     now: float,
     cfg: JsonMapping,
     gateway: GatewayState,
+    manifest_present: bool = True,
 ) -> MigrationState:
     """Recorded intent from ``manifest`` judged against the live gateway and config.
 
@@ -164,13 +190,17 @@ def _migration_state(
     # Retired: parsed, logged and resolved like an unset key at boot
     # (hermes_cli/gateway_multiplex_mode.py:161-191, RETIRED_OPT_OUT_REASON :43-46).
     retired_off = explicit_flag is False
+    standalone_shim = _standalone_shim(cfg)
+    auto_disabled = _auto_multiplex_migration_disabled(cfg)
     gateway_live = gateway.running
     served_recorded = gateway.served_profiles_recorded
     if not manifest:
         return MigrationState(
-            manifest_present=True,
+            manifest_present=manifest_present,
             multiplex_flag_on=flag_on,
             multiplex_flag_retired_off=retired_off,
+            standalone_shim=standalone_shim,
+            auto_multiplex_migration_disabled=auto_disabled,
             default_gateway_live=gateway_live,
             served_recorded=served_recorded,
         )
@@ -180,11 +210,13 @@ def _migration_state(
     raw_secondaries = _as_list(manifest.get("secondaries"))
     retained = list(islice(raw_secondaries, _MANIFEST_SECONDARY_LIMIT))
     migrated_at = str(manifest.get("migrated_at") or "")
+    raw_version = manifest.get("version")
+    manifest_version = 0 if isinstance(raw_version, bool) else _coerce_int(raw_version)
     return MigrationState(
         manifest_present=True,
         manifest_parsed=True,
         manifest_schema_valid=_manifest_schema_valid(manifest),
-        manifest_version=_coerce_int(manifest.get("version")),
+        manifest_version=manifest_version,
         migrated_at=migrated_at,
         migrated_at_age_seconds=_age_seconds(_iso_to_epoch(migrated_at), now),
         flag_was=_coerce_bool(manifest.get("flag_was")),
@@ -194,6 +226,8 @@ def _migration_state(
         secondaries_truncated=len(raw_secondaries) > len(retained),
         multiplex_flag_on=flag_on,
         multiplex_flag_retired_off=retired_off,
+        standalone_shim=standalone_shim,
+        auto_multiplex_migration_disabled=auto_disabled,
         default_gateway_live=gateway_live,
         served_recorded=served_recorded,
     )

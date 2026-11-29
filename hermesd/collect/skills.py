@@ -16,11 +16,16 @@ from hermesd.collect.common import (
     _EXCERPT_MAX_CHARS,
     _as_dict,
     _as_list,
+    _bounded_directory_paths,
     _coerce_bool,
+    _coerce_int,
     _exists_strict,
+    _load_bounded_yaml,
+    _path_resolves_under,
     _read_text_capped_strict,
 )
 from hermesd.collect.config import _MAX_LISTED_NAMES
+from hermesd.collect.redaction import _redact_secret_text
 from hermesd.models import (
     MCPCacheEntry,
     MCPCacheEntryState,
@@ -81,10 +86,11 @@ def _cache_number(value: object) -> float | None:
     """
     if isinstance(value, int | float):
         try:
-            return float(value)
+            number = float(value)
         except OverflowError:
             # A JSON integer past float range; upstream's arithmetic raises too.
             return None
+        return number if math.isfinite(number) else None
     return None
 
 
@@ -169,10 +175,12 @@ def _mcp_schema_cache_summary(
 
 
 def _skills_prompt_summary(data: dict[str, Any], age_seconds: float | None) -> SkillsPromptSnapshot:
-    """Summarize ``.skills_prompt_snapshot.json``: prompted skill count and age."""
+    """Summarize ``.skills_prompt_snapshot.json``: prompted skill count, version, desc_limit, age."""
     return SkillsPromptSnapshot(
         prompted_skill_count=len(_as_list(data.get("skills"))),
         prompt_snapshot_age_seconds=age_seconds,
+        snapshot_version=_coerce_int(data.get("version")),
+        desc_limit=_coerce_int(data.get("desc_limit")),
     )
 
 
@@ -188,7 +196,7 @@ class _SkillEntry:
     parent: str
 
 
-def _skill_entries(skills_dir: Path) -> list[_SkillEntry]:
+def _skill_entries(skills_dir: Path, *, root: Path | None = None) -> list[_SkillEntry]:
     """Every skill under ``skills_dir``, sorted by relative path.
 
     Mirrors upstream's ``iter_skill_index_files`` (``agent/skill_utils.py:785-809``):
@@ -199,6 +207,8 @@ def _skill_entries(skills_dir: Path) -> list[_SkillEntry]:
     unreadable skills root raises so the source fails to last-good; an unreadable
     nested directory is skipped.
     """
+    if skills_dir.is_symlink() or (root is not None and not _path_resolves_under(skills_dir, root)):
+        return []
     if not skills_dir.is_dir():
         return []
     entries: list[tuple[tuple[str, ...], _SkillEntry]] = []
@@ -214,7 +224,9 @@ def _skill_entries(skills_dir: Path) -> list[_SkillEntry]:
             if directory == skills_dir:
                 raise
             continue
-        is_skill = directory != skills_dir and any(c.name == "SKILL.md" for c in children)
+        is_skill = directory != skills_dir and any(
+            c.name == "SKILL.md" and c.is_file(follow_symlinks=False) for c in children
+        )
         if is_skill:
             parts = directory.relative_to(skills_dir).parts
             entries.append(
@@ -239,19 +251,32 @@ def _skill_entries(skills_dir: Path) -> list[_SkillEntry]:
     return [entry for _, entry in sorted(entries, key=lambda item: item[0])]
 
 
-def _count_skills(skills_dir: Path) -> int:
-    return len(_skill_entries(skills_dir))
+def _count_skills(skills_dir: Path, *, root: Path | None = None) -> int:
+    return len(_skill_entries(skills_dir, root=root))
 
 
 def _word_count(path: Path, root: Path | None = None) -> int:
-    # Strict on both legs: a stat failure or a failed read on a *present* file
-    # must propagate so the signature cache never records it as a genuine zero.
+    # Check confinement before stat so symlinks to unreadable external targets
+    # read as absent instead of failing the source.
+    if path.is_symlink() or (root is not None and not _path_resolves_under(path, root)):
+        return 0
     if not _exists_strict(path):
         return 0
     return len(_read_text_capped_strict(path, root).split())
 
 
+def _char_count(path: Path, root: Path | None = None) -> int:
+    """Character count of a confined regular memory document, 0 when absent/unsafe."""
+    if path.is_symlink() or (root is not None and not _path_resolves_under(path, root)):
+        return 0
+    if not _exists_strict(path):
+        return 0
+    return len(_read_text_capped_strict(path, root))
+
+
 def _read_soul_excerpt(path: Path, root: Path | None = None) -> str:
+    if path.is_symlink() or (root is not None and not _path_resolves_under(path, root)):
+        return ""
     if not _exists_strict(path):
         return ""
     for line in _read_text_capped_strict(path, root).splitlines():
@@ -271,10 +296,11 @@ def _learning_summary(
     usage: dict[str, Any],
     *,
     frontmatter: _FrontmatterReader | None = None,
+    root: Path | None = None,
 ) -> dict[str, int]:
     read_frontmatter = frontmatter if frontmatter is not None else _skill_frontmatter
     usage_metadata = {str(name): _as_dict(raw) for name, raw in usage.items()}
-    learned = set(_learned_skill_names(skills_dir))
+    learned: set[str] = set()
     pinned = set()
     agent_created = set()
 
@@ -289,20 +315,20 @@ def _learning_summary(
         if str(metadata.get("created_by") or metadata.get("source") or "") == "agent":
             agent_created.add(name)
 
-    learned_dir = skills_dir / "learned"
-    if learned_dir.is_dir() and not learned_dir.is_symlink():
-        for skill_dir in sorted(learned_dir.iterdir()):
-            if not skill_dir.is_dir() or skill_dir.is_symlink():
-                continue
-            name = skill_dir.name
-            metadata = read_frontmatter(skill_dir / "SKILL.md", skills_dir)
-            learned.add(name)
-            # Frontmatter is human-authored, like a config value: read the way
-            # upstream reads its own settings, not with the state-payload rule.
-            if bool(metadata.get("pinned")):
-                pinned.add(name)
-            if str(metadata.get("created_by") or metadata.get("source") or "") == "agent":
-                agent_created.add(name)
+    confinement_root = root if root is not None else skills_dir
+    if not skills_dir.is_symlink() and _path_resolves_under(skills_dir, confinement_root):
+        learned_dir = skills_dir / "learned"
+        if learned_dir.is_dir() and not learned_dir.is_symlink():
+            for name in _learned_skill_names(skills_dir):
+                skill_dir = learned_dir / name
+                metadata = read_frontmatter(skill_dir / "SKILL.md", confinement_root)
+                learned.add(name)
+                # Frontmatter is human-authored, like a config value: read the way
+                # upstream reads its own settings, not with the state-payload rule.
+                if bool(metadata.get("pinned")):
+                    pinned.add(name)
+                if str(metadata.get("created_by") or metadata.get("source") or "") == "agent":
+                    agent_created.add(name)
 
     return {
         "used": len(usage_metadata),
@@ -328,18 +354,23 @@ def _usage_indicates_learned(metadata: dict[str, Any]) -> bool:
     )
 
 
+_LEARNED_SKILL_SCAN_LIMIT = 200
+
+
 def _learned_skill_names(skills_dir: Path) -> list[str]:
     learned_dir = skills_dir / "learned"
     if not learned_dir.is_dir() or learned_dir.is_symlink():
         return []
     return [
         skill_dir.name
-        for skill_dir in sorted(learned_dir.iterdir())
+        for skill_dir in sorted(_bounded_directory_paths(learned_dir, _LEARNED_SKILL_SCAN_LIMIT))
         if skill_dir.is_dir() and not skill_dir.is_symlink()
     ]
 
 
 def _skill_frontmatter(path: Path, root: Path | None = None) -> dict[str, Any]:
+    if path.is_symlink() or (root is not None and not _path_resolves_under(path, root)):
+        return {}
     if not _exists_strict(path):
         return {}
     # Nesting deep enough to exhaust the YAML composer is just more junk; an
@@ -351,13 +382,15 @@ def _skill_frontmatter(path: Path, root: Path | None = None) -> dict[str, Any]:
         frontmatter: list[str] = []
         for line in lines[1:]:
             if line.strip() == "---":
-                data = yaml.safe_load("\n".join(frontmatter)) or {}
+                data = _load_bounded_yaml("\n".join(frontmatter)) or {}
                 return data if isinstance(data, dict) else {}
             frontmatter.append(line)
     return {}
 
 
 def _memory_card_count(path: Path, root: Path | None = None) -> int:
+    if path.is_symlink() or (root is not None and not _path_resolves_under(path, root)):
+        return 0
     if not _exists_strict(path):
         return 0
     return sum(
@@ -366,6 +399,8 @@ def _memory_card_count(path: Path, root: Path | None = None) -> int:
 
 
 def _skill_description(path: Path, root: Path | None = None) -> str:
-    """The `description` field of a SKILL.md frontmatter block, or ""."""
+    """The `description` field of a SKILL.md frontmatter block, redacted and capped, or ""."""
     description = _skill_frontmatter(path, root).get("description")
-    return description if isinstance(description, str) else ""
+    if not isinstance(description, str):
+        return ""
+    return _redact_secret_text(description[:4096])[:400]

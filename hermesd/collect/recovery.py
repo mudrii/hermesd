@@ -13,6 +13,9 @@ hermes-agent's own repair code:
   generation whose inode was retired underneath a writer
   (``RETIRED_GENERATION_DIR_SUFFIX``, ``hermes_state_dbfile.py:228``,
   ``capture_retired_wal_generation`` ``:334-425``);
+* ``state.db.pre-update-emergency-<utc stamp>-<pid>.bak`` — checked snapshots
+  from the updater, published from ``.partial`` staging files
+  (``hermes_cli/backup_sqlite.py:224-283``);
 * ``state.db.repair.lock`` and ``state.db.auto-maintenance.lock``
   (``_open_lock_file``, ``hermes_state_repair.py:176-229``).
 
@@ -33,19 +36,21 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from itertools import islice
 from pathlib import Path
+from stat import S_ISREG
 from typing import Any
 
 from hermesd.collect.common import (
     _age_seconds,
     _as_dict,
+    _bounded_directory_paths,
     _coerce_int,
     _exists_strict,
     _file_size,
     _iso_to_epoch,
     _mtime,
     _path_resolves_under,
+    _printable_capped,
     _read_text_capped,
     _safe_capped_file,
 )
@@ -55,6 +60,8 @@ from hermesd.models import DbRecoveryState, RetiredWalGeneration
 _LEDGER_SUFFIX = ".repair-attempts.json"
 _REPAIR_LOCK_SUFFIX = ".repair.lock"
 _AUTO_MAINTENANCE_LOCK_SUFFIX = ".auto-maintenance.lock"
+_FTS_REBUILD_LOCK_SUFFIX = ".fts_rebuild.lock"
+_PRE_UPDATE_EMERGENCY_INFIX = ".pre-update-emergency-"
 _MALFORMED_BACKUP_INFIX = ".malformed-backup-"
 _BACKUP_STAGING_INFIX = ".backup-staging-"
 _RETIRED_WAL_INFIX = ".retired-wal-"
@@ -64,6 +71,9 @@ _RETIRED_WAL_INFIX = ".retired-wal-"
 # the ``.malformed-backup-`` prefix on purpose (``hermes_state_repair.py:487-501``).
 _INCOMPLETE_INFIX = ".incomplete"
 _PARTIAL_SUFFIX = ".partial"
+# The updater reclaims staging and its rollback journal after this age.
+_PRE_UPDATE_ABANDONED_SECONDS = 2 * 3600
+_PRE_UPDATE_STAGING_SUFFIXES = (".partial", ".partial-journal")
 _MANIFEST_NAME = "manifest.json"
 # Copied with a damaged database and pruned with it
 # (``_DB_SIDECAR_SUFFIXES``, ``hermes_state_repair.py:51``).
@@ -83,8 +93,8 @@ def _read_db_recovery(db_path: Path, root: Path, *, now: float) -> DbRecoverySta
 
     ``root`` is the profile home: every matched entry is skipped when it is a
     symlink or resolves outside it, so a link swapped into the home cannot steer
-    a read. ``iterdir`` and ``stat`` errors propagate rather than reading as an
-    empty all-clear.
+    a read. Directory enumeration and ``stat`` errors propagate instead of
+    returning an empty all-clear.
     """
     parent = db_path.parent
     if not _exists_strict(parent):
@@ -95,42 +105,76 @@ def _read_db_recovery(db_path: Path, root: Path, *, now: float) -> DbRecoverySta
         f"{name}{_LEDGER_SUFFIX}",
         f"{name}{_REPAIR_LOCK_SUFFIX}",
         f"{name}{_AUTO_MAINTENANCE_LOCK_SUFFIX}",
+        f"{name}{_FTS_REBUILD_LOCK_SUFFIX}",
     )
     prefixes = (
         f"{name}{_MALFORMED_BACKUP_INFIX}",
         f"{name}{_BACKUP_STAGING_INFIX}",
         f"{name}{_RETIRED_WAL_INFIX}",
+        f"{name}{_PRE_UPDATE_EMERGENCY_INFIX}",
     )
 
     ledger: Path | None = None
     repair_lock = False
     maintenance_lock = False
+    fts_rebuild_lock = False
+    # Stat exact files directly so a busy home (>200 entries) never drops
+    # repair_ledger_present or lock flags due to the bounded directory scan.
+    ledger_candidate = parent / exact_names[0]
+    if (
+        not ledger_candidate.is_symlink()
+        and _path_resolves_under(ledger_candidate, root)
+        and _exists_strict(ledger_candidate)
+        and ledger_candidate.is_file()
+    ):
+        ledger = ledger_candidate
+    repair_lock_candidate = parent / exact_names[1]
+    if (
+        not repair_lock_candidate.is_symlink()
+        and _path_resolves_under(repair_lock_candidate, root)
+        and _exists_strict(repair_lock_candidate)
+        and repair_lock_candidate.is_file()
+    ):
+        repair_lock = True
+    maintenance_lock_candidate = parent / exact_names[2]
+    if (
+        not maintenance_lock_candidate.is_symlink()
+        and _path_resolves_under(maintenance_lock_candidate, root)
+        and _exists_strict(maintenance_lock_candidate)
+        and maintenance_lock_candidate.is_file()
+    ):
+        maintenance_lock = True
+    fts_lock_candidate = parent / exact_names[3]
+    if (
+        not fts_lock_candidate.is_symlink()
+        and _path_resolves_under(fts_lock_candidate, root)
+        and _exists_strict(fts_lock_candidate)
+        and fts_lock_candidate.is_file()
+    ):
+        fts_rebuild_lock = True
     settled_backups: list[tuple[str, int, float]] = []
     sidecars: list[tuple[str, int]] = []
     backup_staging = 0
     generations: list[str] = []
     generation_staging = 0
+    pre_update_emergency_count = 0
+    pre_update_abandoned_count = 0
+    abandoned_before = now - _PRE_UPDATE_ABANDONED_SECONDS
     truncated = False
 
-    for index, entry in enumerate(islice(parent.iterdir(), _RECOVERY_SCAN_LIMIT + 1)):
+    for index, entry in enumerate(_bounded_directory_paths(parent, _RECOVERY_SCAN_LIMIT + 1)):
         if index == _RECOVERY_SCAN_LIMIT:
             truncated = True
             break
         entry_name = entry.name
         # Name test first: it is a pure string compare, so the ~100 unrelated
         # entries in a real home cost no syscalls at all.
-        if entry_name not in exact_names and not entry_name.startswith(prefixes):
+        if not entry_name.startswith(prefixes):
             continue
         if entry.is_symlink() or not _path_resolves_under(entry, root):
             continue
 
-        if entry_name == exact_names[0]:
-            ledger = entry if entry.is_file() else None
-        elif entry_name == exact_names[1]:
-            repair_lock = entry.is_file()
-        elif entry_name == exact_names[2]:
-            maintenance_lock = entry.is_file()
-        elif entry_name.startswith(prefixes[0]):
+        if entry_name.startswith(prefixes[0]):
             if entry_name.endswith(_DB_SIDECAR_SUFFIXES):
                 if entry.is_file():
                     sidecars.append((entry_name, _file_size(entry)))
@@ -145,6 +189,20 @@ def _read_db_recovery(db_path: Path, root: Path, *, now: float) -> DbRecoverySta
                 generation_staging += 1
             else:
                 generations.append(entry_name)
+        elif entry_name.startswith(prefixes[3]):
+            is_backup = entry_name.endswith(".bak")
+            if not is_backup and not entry_name.endswith(_PRE_UPDATE_STAGING_SUFFIXES):
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue  # The updater may have just published or removed it.
+            if not S_ISREG(info.st_mode):
+                continue
+            if is_backup:
+                pre_update_emergency_count += 1
+            elif info.st_mtime < abandoned_before:
+                pre_update_abandoned_count += 1
 
     # The directory name embeds a UTC ``%Y%m%d-%H%M%S`` stamp, so a reverse
     # lexical sort is chronological — the same ordering upstream uses for its
@@ -164,6 +222,9 @@ def _read_db_recovery(db_path: Path, root: Path, *, now: float) -> DbRecoverySta
         newest_retired_wal=newest,
         repair_lock_file_present=repair_lock,
         auto_maintenance_lock_file_present=maintenance_lock,
+        fts_rebuild_lock_present=fts_rebuild_lock,
+        pre_update_emergency_backup_count=pre_update_emergency_count,
+        pre_update_emergency_abandoned_staging_count=pre_update_abandoned_count,
         scan_truncated=truncated,
     )
 
@@ -225,7 +286,7 @@ def _read_json_object(path: Path, root: Path) -> dict[str, Any]:
         raise RuntimeError(f"{path.name} is present but could not be read")
     try:
         decoded = json.loads(text)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise RuntimeError(f"{path.name} is not valid JSON") from exc
     if not isinstance(decoded, dict):
         raise RuntimeError(f"{path.name} is not a JSON object")
@@ -257,10 +318,8 @@ def _newest_age(settled: list[tuple[str, int, float]], now: float) -> float | No
 
 
 def _capped_str(value: object) -> str:
-    """A length-bounded rendering of an untrusted manifest value."""
-    if not isinstance(value, str):
-        return ""
-    return value[:_MAX_MANIFEST_TEXT_CHARS]
+    """A printable, length-bounded rendering of an untrusted manifest value."""
+    return _printable_capped(value, _MAX_MANIFEST_TEXT_CHARS)
 
 
 def _local_iso_to_epoch(value: object) -> float | None:

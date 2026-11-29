@@ -977,6 +977,55 @@ def test_skills_detail_has_a_provenance_column():
     assert "Provenance" in text
 
 
+def test_plugin_activation_explains_both_lists_and_current_update_disable():
+    text = _plugins_text(
+        PluginInfo(
+            name="parked",
+            activation=PluginActivation.DISABLED,
+            in_both_lists=True,
+            disabled_by_update=True,
+            activation_reason="private-provenance-reason",
+        ),
+        PluginInfo(name="re-enabled", activation=PluginActivation.ENABLED, disabled_by_update=True),
+    )
+
+    assert "in both lists" in text
+    assert text.count("disabled by update") == 1
+    assert "re-enabled" in text
+    assert "private-provenance-reason" not in text
+
+
+def test_plugin_lifecycle_and_desktop_app_count_appear_in_detail_only():
+    state = _plugins_state(
+        plugin_auto_update_check_hours=12.5,
+        plugin_update_check_age_seconds=3600,
+        default_plugins_lock_present=True,
+        default_plugins_rerun_requested=True,
+        desktop_installed_app_count=3,
+    )
+    expected = (
+        "checks every 12.5h",
+        "last check attempt 1h ago",
+        "default plugin lock holder observed",
+        "default plugin rerun requested",
+        "3 installed apps recorded",
+    )
+    detail = render_to_str(render_panel(7, state, Theme(), detail=True), width=200, no_color=True)
+    compact = render_to_str(render_panel(7, state, Theme()), width=200, no_color=True)
+
+    for label in expected:
+        assert label in detail
+        assert label not in compact
+
+
+def test_plugin_lifecycle_shows_explicit_zero_cadence_as_off():
+    text = _plugins_text(plugin_auto_update_check_hours=0)
+
+    assert "automatic checks off" in text
+    assert "last check" not in text
+    assert "installed apps" not in text
+
+
 def test_a_catalog_install_renders_upstreams_own_annotation():
     text = _section(
         _plugins_text(PluginInfo(name="weather", catalog_sha=CATALOG_SHA, catalog_tier="official"))

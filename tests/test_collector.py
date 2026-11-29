@@ -7,8 +7,10 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
 import threading
 import time
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -31,6 +33,40 @@ from hermesd.collector import (
 )
 from hermesd.models import DashboardState, GatewayLoopHealth
 from tests.conftest import create_kanban_db_tables, create_state_db_tables
+
+
+def test_cold_start_reports_invalid_sources_and_recovers(hermes_home: Path):
+    """Given invalid inputs on first launch, report failures and clear them after repair."""
+    config = hermes_home / "config.yaml"
+    gateway = hermes_home / "gateway_state.json"
+    with closing(Collector(hermes_home, pid_exists=lambda pid: pid == 12345)) as collector:
+        absent = collector.collect()
+        assert {"config", "gateway"}.isdisjoint(absent.health.failed_sources)
+
+        config.write_text("model: [")
+        gateway.write_text('{"pid":')
+        invalid = collector.collect()
+        assert {"config", "gateway"}.issubset(invalid.health.failed_sources)
+        assert invalid.config.model == ""
+        assert invalid.gateway.pid == 0
+
+        config.write_text("model:\n  default: repaired-model\n")
+        gateway.write_text(json.dumps({"pid": 12345, "gateway_state": "running"}))
+        recovered = collector.collect()
+        assert {"config", "gateway"}.isdisjoint(recovered.health.failed_sources)
+        assert recovered.config.model == "repaired-model"
+        assert recovered.gateway.pid == 12345
+
+
+def test_true_cold_start_reports_preexisting_invalid_sources_on_first_collect(hermes_home: Path):
+    """Given pre-existing corrupt config/gateway files before Collector starts, report them on tick 1."""
+    (hermes_home / "config.yaml").write_text("model: [")
+    (hermes_home / "gateway_state.json").write_text('{"pid":')
+    with closing(Collector(hermes_home, pid_exists=lambda pid: pid == 12345)) as collector:
+        first = collector.collect()
+        assert {"config", "gateway"}.issubset(first.health.failed_sources)
+        assert first.config.model == ""
+        assert first.gateway.pid == 0
 
 
 def test_collect_full(populated_hermes_home: Path):
@@ -75,6 +111,7 @@ def test_collect_missing_files(hermes_home: Path):
 def test_stale_path_caches_are_evicted_when_targets_disappear(hermes_home: Path):
     board_dir = hermes_home / "kanban" / "boards" / "alpha"
     board_dir.mkdir(parents=True)
+    (board_dir / "board.json").write_text("{}")
     conn = sqlite3.connect(str(board_dir / "kanban.db"))
     create_kanban_db_tables(conn)
     conn.commit()
@@ -237,6 +274,49 @@ def test_collect_checkpoints(populated_hermes_home: Path):
     assert checkpoint.workdir_name == "project-alpha"
     assert checkpoint.last_checkpoint_at is not None
     c.close()
+
+
+def test_checkpoints_retry_after_git_becomes_available(
+    populated_hermes_home: Path,
+    tmp_path: Path,
+    monkeypatch,
+):
+    """Given an unavailable Git executable, a later poll retries the unchanged repository."""
+    with closing(Collector(populated_hermes_home)) as collector:
+        with monkeypatch.context() as unavailable:
+            unavailable.setenv("PATH", str(tmp_path))
+            failed = collector.collect()
+        assert "checkpoints" in failed.health.failed_sources
+
+        recovered = collector.collect()
+        assert "checkpoints" not in recovered.health.failed_sources
+        assert recovered.checkpoints[0].commit_count == 2
+        assert recovered.checkpoints[0].last_reason == "Refine config panel"
+
+
+def test_checkpoints_use_local_metadata_only(
+    populated_hermes_home: Path,
+    monkeypatch,
+):
+    """Given an inherited Git configuration, inspect checkpoint metadata in isolation."""
+    real_run = subprocess.run
+    calls = []
+
+    def record_git(args, *pos, **kwargs):
+        if args[0] == "git":
+            calls.append((args, kwargs["env"]))
+        return real_run(args, *pos, **kwargs)
+
+    monkeypatch.setenv("GIT_TRACE", "1")
+    monkeypatch.setattr(subprocess, "run", record_git)
+    with closing(Collector(populated_hermes_home)) as collector:
+        assert collector.collect().checkpoints[0].commit_count == 2
+
+    assert len(calls) == 2
+    assert all("GIT_TRACE" not in env for _, env in calls)
+    assert all(env.get("GIT_ALLOW_PROTOCOL") == "" for _, env in calls)
+    assert all(env.get("GIT_NO_LAZY_FETCH") == "1" for _, env in calls)
+    assert "--no-show-signature" in calls[1][0]
 
 
 def test_collect_sessions_with_null_columns(hermes_home: Path):

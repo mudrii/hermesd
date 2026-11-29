@@ -3441,3 +3441,88 @@ def test_collect_cron_recent_failures_survive_a_run_of_newer_successes(hermes_ho
     assert failures[0].error_excerpt.startswith("boom 0")
     assert "sk-abcdef" not in failures[0].error_excerpt
     assert "second line" not in failures[0].error_excerpt
+
+
+def test_notepad_retains_last_good_while_cron_jobs_refresh(hermes_home: Path) -> None:
+    db_path = hermes_home / "cron" / "notepad.db"
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        conn.executescript(
+            "CREATE TABLE cron_notepad (job_id TEXT, key TEXT, value TEXT, updated_at REAL);"
+        )
+        conn.execute("INSERT INTO cron_notepad VALUES ('job-1', 'k', 'fixture', 0)")
+        conn.commit()
+    _write_jobs_json(hermes_home, [{"id": "job-1", "name": "First"}])
+
+    with contextlib.closing(Collector(hermes_home)) as collector:
+        first = collector.collect()
+        assert first.cron.notepad_key_count == 1
+        good_db = db_path.read_bytes()
+        db_path.write_bytes(b"bad fixture database")
+        _write_jobs_json(hermes_home, [{"id": "job-1", "name": "Changed"}])
+
+        stale = collector.collect()
+        assert stale.cron.notepad_key_count == 1
+        assert stale.cron.jobs[0].name == "Changed"
+        assert "cron_notepad" in stale.health.failed_sources
+        assert "cron" not in stale.health.failed_sources
+
+        db_path.write_bytes(good_db)
+        restored = collector.collect()
+        assert restored.cron.notepad_key_count == 1
+        assert "cron_notepad" not in restored.health.failed_sources
+
+        db_path.unlink()
+        assert collector.collect().cron.notepad_present
+        assert not collector.collect().cron.notepad_present
+
+
+def test_notepad_reports_exact_byte_cap_separately_from_overage(hermes_home: Path) -> None:
+    with contextlib.closing(sqlite3.connect(hermes_home / "cron" / "notepad.db")) as conn:
+        conn.execute("CREATE TABLE cron_notepad (job_id TEXT, key TEXT, value TEXT)")
+        conn.executemany(
+            "INSERT INTO cron_notepad VALUES (?, ?, ?)",
+            [("at-cap", f"k{idx}", "é" * 8191) for idx in range(4)]
+            + [("over-cap", "k", "x" * 65536)],
+        )
+        conn.commit()
+
+    with contextlib.closing(Collector(hermes_home)) as collector:
+        state = collector.collect()
+
+    assert state.cron.notepad_bytes == (2 * 65536) + 1
+    assert state.cron.notepad_at_cap_count == 1
+    assert state.cron.notepad_over_cap_count == 1
+
+
+def test_recent_ticker_heartbeat_from_dead_pid_is_stale(hermes_home: Path) -> None:
+    now = 1_800_000_000.0
+    cron = hermes_home / "cron"
+    (cron / "ticker_heartbeat").write_text(f"{now - 3} 123", encoding="utf-8")
+    (cron / "ticker_last_success").write_text(str(now - 3), encoding="utf-8")
+
+    with contextlib.closing(
+        Collector(hermes_home, pid_exists=lambda pid: False, clock=lambda: now)
+    ) as collector:
+        state = collector.collect().cron
+
+    assert state.ticker_heartbeat_pid_alive is False
+    assert state.ticker_health == CronTickerHealth.STALE
+
+
+def test_cron_reads_canonical_retry_and_counts_only_recent_cancel_markers(
+    hermes_home: Path,
+) -> None:
+    now = 1_800_000_000.0
+    markers = hermes_home / "cron" / "cancels"
+    markers.mkdir()
+    for filename, age in (("new.cancel", 60), ("staged.cancel.123.tmp", 60), ("old.cancel", 86401)):
+        path = markers / filename
+        path.touch()
+        os.utime(path, (now - age, now - age))
+    _write_jobs_json(hermes_home, [{"id": "retry", "unreachable_retry": {"attempt": 2}}])
+
+    with contextlib.closing(Collector(hermes_home, clock=lambda: now)) as collector:
+        state = collector.collect().cron
+
+    assert state.jobs[0].unreachable_retry_count == 2
+    assert state.cancel_pending_count == 1

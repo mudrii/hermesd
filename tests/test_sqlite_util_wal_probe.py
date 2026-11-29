@@ -1,7 +1,7 @@
-"""The ``-wal`` sidecar probe must fail the source, not silently downgrade.
+"""The ``-wal`` sidecar probe must fail closed when the sidecar is unreadable.
 
-``_connect_readonly_sqlite`` chooses between a temporary WAL snapshot and a direct
-``mode=ro&immutable=1`` open. If the sidecar probe swallows an ``EACCES`` — which
+``_connect_readonly_sqlite`` chooses between a temporary WAL snapshot and a source
+connection. If the sidecar probe swallows an ``EACCES`` — which
 ``Path.exists()`` does from Python 3.14 onward, when ``_ignore_error`` was widened
 — an unreadable sidecar reads as *absent*, and the connection silently falls
 through to ``immutable=1``. That serves checkpoint-lagging data as though it were
@@ -49,10 +49,11 @@ def test_unreadable_wal_sidecar_propagates_instead_of_downgrading(
 
 
 def test_absent_wal_sidecar_still_uses_the_immutable_open(tmp_path: Path) -> None:
-    """A genuinely absent sidecar is not an error — that is the normal read path."""
+    """Given a WAL-mode database with no sidecars, the reader creates none."""
     db_path = tmp_path / "state.db"
     conn = sqlite3.connect(str(db_path))
     try:
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("CREATE TABLE t (a INTEGER)")
         conn.execute("INSERT INTO t VALUES (7)")
         conn.commit()
@@ -62,6 +63,7 @@ def test_absent_wal_sidecar_still_uses_the_immutable_open(tmp_path: Path) -> Non
 
     with _connect_readonly_sqlite(db_path) as ro:
         assert ro.execute("SELECT a FROM t").fetchone()[0] == 7
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["state.db"]
 
 
 def test_dangling_wal_symlink_is_refused_before_immutable_open(tmp_path: Path) -> None:

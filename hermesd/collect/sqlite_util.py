@@ -12,16 +12,24 @@ from pathlib import Path
 from typing import Any
 
 from hermesd.collect.common import (
-    _db_source_signature,
+    _coerce_int,
     _DbSourceSignature,
     _exists_strict,
     _optional_epoch,
+    _read_db_source_signature,
+    _resolve_path_or_oserror,
 )
-from hermesd.db import _SQLITE_TIMEOUT_SECONDS, readonly_sqlite_uri, snapshot_wal_database
+from hermesd.db import (
+    _SQLITE_TIMEOUT_SECONDS,
+    _assert_regular_sqlite_file,
+    _sqlite_header_is_wal,
+    readonly_sqlite_uri,
+    snapshot_wal_database,
+)
 
 
 def _snapshot_wal_if_present(
-    db_path: Path,
+    db_path: Path, *, protected_home: Path | None = None
 ) -> tuple[tempfile.TemporaryDirectory[str], Path] | None:
     """Copy db+sidecars into a temp dir when a WAL exists, else None.
 
@@ -38,7 +46,7 @@ def _snapshot_wal_if_present(
     # through to immutable=1 — serving checkpoint-lagging data as current.
     if not _exists_strict(wal_path):
         return None
-    return snapshot_wal_database(db_path, prefix="hermesd-kanban-")
+    return snapshot_wal_database(db_path, prefix="hermesd-kanban-", protected_home=protected_home)
 
 
 @contextlib.contextmanager
@@ -50,12 +58,16 @@ def _connect_resolved_sqlite(read_path: Path, *, immutable: bool) -> Iterator[sq
     snapshot check on it again would copy it a second time. Callers that hold
     the shared snapshot (one copy per refresh, several readers) open it here.
     """
+    _assert_regular_sqlite_file(read_path)
     conn = sqlite3.connect(
         readonly_sqlite_uri(read_path, immutable=immutable),
         uri=True,
         timeout=_SQLITE_TIMEOUT_SECONDS,
     )
     try:
+        # Keep SQLite temp B-trees in memory so large sorts never spill
+        # etilqs_* files into TMPDIR (which may point inside ~/.hermes).
+        conn.execute("PRAGMA temp_store = MEMORY")
         yield conn
     finally:
         conn.close()
@@ -63,9 +75,9 @@ def _connect_resolved_sqlite(read_path: Path, *, immutable: bool) -> Iterator[sq
 
 @contextlib.contextmanager
 def _connect_readonly_sqlite(
-    db_path: Path, *, resolved: bool = False
+    db_path: Path, *, resolved: bool = False, protected_home: Path | None = None
 ) -> Iterator[sqlite3.Connection]:
-    """A read-only connection to ``db_path``, snapshotting its WAL when needed.
+    """A read-only connection to a private snapshot or a sidecar-free WAL source.
 
     ``resolved`` means the caller already holds a snapshot of the WAL database
     (``_snapshot_wal_if_present``) and several readers share it: the copy
@@ -76,7 +88,8 @@ def _connect_readonly_sqlite(
         with _connect_resolved_sqlite(db_path, immutable=False) as resolved_conn:
             yield resolved_conn
         return
-    entry = _SNAPSHOTS.acquire(db_path)
+    _assert_regular_sqlite_file(db_path)
+    entry = _SNAPSHOTS.acquire(db_path, protected_home=protected_home)
     if entry is None:
         with _connect_resolved_sqlite(db_path, immutable=True) as conn:
             yield conn
@@ -98,49 +111,59 @@ class _SnapshotEntry:
 
 
 class _SnapshotCache:
-    """WAL snapshots reused until the source db or its -wal changes.
+    """Private snapshots reused until the source db or its -wal changes.
 
-    Readers poll every refresh, and copying each WAL database into a fresh temp
-    dir every time rewrote the same bytes over and over. An entry is keyed on the
-    (mtime, size, inode) signature of the db and its -wal; the signature is taken
-    before copying, so a write racing the copy only ever makes the entry *newer*
-    than its key, which the next refresh re-copies. A superseded entry that a
-    reader still holds open is deleted when that reader releases it.
+    The database and sidecar signature must match before and after copying to
+    make the snapshot reusable. A superseded entry stays on disk until the
+    last reader releases it.
     """
 
     def __init__(self, limit: int = 16) -> None:
         self._lock = threading.Lock()
-        self._entries: dict[str, _SnapshotEntry] = {}
+        self._entries: dict[tuple[str, Path], _SnapshotEntry] = {}
         self._limit = limit
 
-    def acquire(self, db_path: Path) -> _SnapshotEntry | None:
+    def acquire(
+        self, db_path: Path, *, protected_home: Path | None = None
+    ) -> _SnapshotEntry | None:
         wal_path = db_path.with_name(f"{db_path.name}-wal")
         if wal_path.is_symlink():
             raise OSError(f"Refusing to open database with unsafe SQLite WAL sidecar: {wal_path}")
         # Strict, not Path.exists(): see _snapshot_wal_if_present.
-        if not _exists_strict(wal_path):
+        home = _resolve_path_or_oserror(protected_home or db_path.parent)
+        key = (str(db_path), home)
+        if not _exists_strict(wal_path) and _sqlite_header_is_wal(db_path):
+            with self._lock:
+                if key in self._entries:
+                    self._retire(key)
             return None
-        key = str(db_path)
-        signature = _db_source_signature(db_path)
+        signature = _read_db_source_signature(db_path)
         with self._lock:
             entry = self._entries.get(key)
-            if entry is not None and signature is not None and entry.signature == signature:
+            if entry is not None and entry.signature == signature:
                 entry.users += 1
                 return entry
             if entry is not None:
                 self._retire(key)
-        owner, snapshot_db = snapshot_wal_database(db_path, prefix="hermesd-sqlite-")
-        fresh = _SnapshotEntry(signature or (), owner, snapshot_db, users=1)
+        owner, snapshot_db = snapshot_wal_database(
+            db_path, prefix="hermesd-sqlite-", protected_home=home
+        )
+        fresh = _SnapshotEntry(signature, owner, snapshot_db, users=1)
         with self._lock:
-            if signature is None:
-                # Unknown signature: never reuse, drop on release.
+            try:
+                unchanged = _read_db_source_signature(db_path) == signature
+            except OSError:
+                owner.cleanup()
+                raise
+            if not unchanged:
+                # A valid copy can predate a concurrent append. Use it for
+                # this read without memoizing it under a changed signature.
                 fresh.superseded = True
                 return fresh
             if key in self._entries:
                 self._retire(key)
-            if len(self._entries) >= self._limit:
-                for stale_key in list(self._entries):
-                    self._retire(stale_key)
+            if self._entries and len(self._entries) >= self._limit:
+                self._retire(next(iter(self._entries)))
             self._entries[key] = fresh
         return fresh
 
@@ -148,25 +171,27 @@ class _SnapshotCache:
         with self._lock:
             entry.users -= 1
             if entry.superseded and entry.users <= 0:
-                entry.owner.cleanup()
+                with contextlib.suppress(OSError):
+                    entry.owner.cleanup()
 
     def clear(self) -> None:
         with self._lock:
             for key in list(self._entries):
                 self._retire(key)
 
-    def _retire(self, key: str) -> None:
+    def _retire(self, key: tuple[str, Path]) -> None:
         entry = self._entries.pop(key)
         entry.superseded = True
         if entry.users <= 0:
-            entry.owner.cleanup()
+            with contextlib.suppress(OSError):
+                entry.owner.cleanup()
 
 
 _SNAPSHOTS = _SnapshotCache()
 
 
 def clear_snapshot_cache() -> None:
-    """Delete every idle cached WAL snapshot; in-use ones go on release."""
+    """Delete every idle cached snapshot; in-use ones go on release."""
     _SNAPSHOTS.clear()
 
 
@@ -184,9 +209,11 @@ _KNOWN_TABLES = frozenset(
         "conversations",
         "counter_aggregates",
         "cron_incidents",
+        "cron_notepad",
         # cron/deliveries.db (cron/delivery_queue.py:108-122).
         "deliveries",
         "delivery_obligations",
+        "delivery_tombstones",
         "discovered_repos",
         "executions",
         "gateway_heartbeats",
@@ -195,20 +222,37 @@ _KNOWN_TABLES = frozenset(
         # shared-state.db (gateway/hosted_rooms.py:87-148). The
         # hosted_room_policy_* tables beside these are deliberately absent: they
         # hold conversation transcripts, which hermesd never reads.
+        "hosted_room_attachment_blobs",
+        "hosted_room_attachments",
+        "hosted_room_driver_leases",
+        "hosted_room_driver_tasks",
         "hosted_room_events",
+        "hosted_room_gateway_handoffs",
         "hosted_room_links",
+        "hosted_room_owed_revokes",
         "hosted_room_peer_reservations",
         "hosted_room_remote_runs",
+        "hosted_room_replicas",
         "hosted_room_retired_ids",
         "hosted_room_revoked_grants",
+        "hosted_room_work_records_invalid",
+        "hosted_room_work_records_pending",
+        "hosted_room_work_records_source",
+        "hosted_room_work_records_target",
         "hosted_rooms",
         "kanban_notify_subs",
         "package_outbox",
         "project_folders",
         "projects",
+        "response_keys",
         "responses",
+        # Unified gateway authority & durable subagents (v0.23 state.db).
+        "resumable_subagents",
         # runs_idempotency.db (api_server_run_idempotency.py:86-99).
         "run_idempotency",
+        "runtime_epoch",
+        "send_consent_windows",
+        "session_admissions",
         "session_turn_leases",
         "task_attachments",
         "task_comments",
@@ -218,6 +262,8 @@ _KNOWN_TABLES = frozenset(
         "tasks",
         "verification_events",
         "verification_state",
+        "worker_executions",
+        "worker_receipts",
     }
 )
 
@@ -307,12 +353,16 @@ def _count_rows(conn: sqlite3.Connection, sql: str, params: tuple[Any, ...] = ()
     """
     cur = conn.execute(sql, params)
     row = cur.fetchone()
-    return int(row[0] or 0) if row is not None else 0
+    return _coerce_int(row[0]) if row is not None else 0
 
 
 def _count_by(conn: sqlite3.Connection, sql: str, params: tuple[Any, ...] = ()) -> dict[str, int]:
     cur = conn.execute(sql, params)
-    return {str(row[0] or "unknown"): int(row[1] or 0) for row in cur.fetchall()}
+    counts: dict[str, int] = {}
+    for row in cur.fetchall():
+        key = str(row[0] or "unknown")
+        counts[key] = counts.get(key, 0) + _coerce_int(row[1])
+    return counts
 
 
 def _scalar_epoch(conn: sqlite3.Connection, sql: str) -> float | None:

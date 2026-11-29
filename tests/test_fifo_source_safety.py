@@ -229,6 +229,194 @@ def _scenario_marker_swapped_for_fifo_mid_open(home: Path) -> None:
     assert "cron" in state.health.failed_sources
 
 
+def _scenario_sqlite_db_fifo(home: Path) -> None:
+    """FIFOs at SQLite DB and journal-mode probe points must fail immediately, not block."""
+    from hermesd.collect.operations import _read_journal_mode
+    from hermesd.collect.sqlite_util import _connect_readonly_sqlite
+    from hermesd.db import HermesDB
+
+    fifo_state = home / "state.db"
+    os.mkfifo(fifo_state)
+    db = HermesDB(fifo_state, allowed_root=home)
+    try:
+        assert db.read_sessions() == []
+        assert db.last_read_sessions_stale is True
+    finally:
+        db.close()
+
+    fifo_other = home / "response_store.db"
+    os.mkfifo(fifo_other)
+    try:
+        with _connect_readonly_sqlite(fifo_other):
+            raise AssertionError("expected OSError for FIFO SQLite db")
+    except OSError:
+        pass
+
+    mode, err = _read_journal_mode(fifo_other)
+    assert mode == ""
+    assert err
+
+
+def _scenario_wal_sidecar_fifo(home: Path) -> None:
+    """A FIFO -wal sidecar must be rejected without blocking."""
+    from hermesd.db import snapshot_wal_database
+
+    db_path = home / "state.db"
+    db_path.write_bytes(b"SQLite format 3\x00" + b"\x00" * 84)
+    os.mkfifo(home / "state.db-wal")
+    try:
+        snapshot_dir, _ = snapshot_wal_database(db_path, prefix="hermesd-fifo-")
+    except OSError:
+        return
+    snapshot_dir.cleanup()
+    raise AssertionError("expected OSError for FIFO -wal sidecar")
+
+
+def _scenario_v023_journal_fifos(home: Path) -> None:
+    """Replacing live journals with FIFOs must preserve each last-good projection."""
+    from contextlib import closing
+    from operator import attrgetter
+
+    from hermesd.collector import Collector
+
+    cases = (
+        (
+            "gateway-connections.json",
+            '{"connections":[{"kind":"remote"}]}',
+            "fleet_connections",
+            "operations.fleet_relay.connection_count",
+            1,
+        ),
+        (
+            "bot_relay/roster.json",
+            '{"agents":[{"online":true}]}',
+            "fleet_relay",
+            "operations.fleet_relay.roster_online",
+            1,
+        ),
+        (
+            "runtimes/llamacpp/server.json",
+            '{"base_url":"http://127.0.0.1:18434/v1"}',
+            "local_runtime_server",
+            "operations.local_runtime.server_base_url",
+            "http://127.0.0.1:18434/v1",
+        ),
+        (
+            "tools/facts.json",
+            '{"schema":1,"packages":{"fixture":{}}}',
+            "package_manager_facts",
+            "operations.package_manager.tools_facts_count",
+            1,
+        ),
+        (
+            "pastes/pending.json",
+            '[{"url":"https://example.test/preview","expire_at":90}]',
+            "pending_pastes",
+            "operations.package_manager.pastes_expired_pending_count",
+            1,
+        ),
+        (
+            "cron/dispatch_held.json",
+            '{"since":90,"last":95}',
+            "cron_dispatch_hold",
+            "cron.dispatch_held_age_seconds",
+            10,
+        ),
+        (
+            "shell-hooks-allowlist.json",
+            '{"approvals":[{"command":"fixture"}]}',
+            "shell_hook_allowlist",
+            "integrations.shell_hook_allowlist_count",
+            1,
+        ),
+        (
+            "vault/vault.keyref",
+            '{"storage":"keychain","account":"fixture"}',
+            "vault",
+            "integrations.vault_key_storage",
+            "keychain",
+        ),
+        (
+            "mcp_event_subscriptions.json",
+            '{"subscriptions":{"fixture":{}}}',
+            "mcp_event_subscriptions",
+            "integrations.mcp_event_subscription_count",
+            1,
+        ),
+        (
+            "telegram_flood_cooldown_fixture.json",
+            '{"until":{"fixture":200}}',
+            "telegram_flood_cooldowns",
+            "integrations.telegram_flood_active_count",
+            1,
+        ),
+        (
+            "webapp/sign-in-registration.json",
+            '{"own_client":true,"client_id":"agent:fixture","portal":"https://example.test"}',
+            "config_profile_posture",
+            "config.webapp_sign_in_registered",
+            True,
+        ),
+    )
+    for relative, content, *_ in cases:
+        marker = home / relative
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(content)
+
+    with closing(Collector(home, clock=lambda: 100)) as collector:
+        initial = collector.collect()
+        for relative, _, source, field, value in cases:
+            assert source not in initial.health.failed_sources
+            assert attrgetter(field)(initial) == value, field
+            marker = home / relative
+            marker.unlink()
+            os.mkfifo(marker)
+
+        degraded = collector.collect()
+        for relative, _, source, field, value in cases:
+            assert source in degraded.health.failed_sources, (relative, degraded.health.errors)
+            assert attrgetter(field)(degraded) == value, field
+            (home / relative).unlink()
+
+        restored = collector.collect()
+        for _, _, source, field, value in cases:
+            assert source not in restored.health.failed_sources
+            assert attrgetter(field)(restored) != value, field
+
+
+def _scenario_v023_directory_fifos(home: Path) -> None:
+    """Directory readers must report wrong-type roots and keep their prior results."""
+    from contextlib import closing
+
+    from hermesd.collector import Collector
+
+    live_delivery = home / "runtime" / "bot_live_delivery"
+    live_delivery.mkdir(parents=True)
+    receipt = live_delivery / "fixture.json"
+    receipt.write_text('{"status":"claimed"}')
+    lsp_bin = home / "lsp" / "bin"
+    lsp_bin.mkdir(parents=True)
+    server = lsp_bin / "fixture-lsp"
+    server.touch()
+
+    with closing(Collector(home)) as collector:
+        initial = collector.collect()
+        assert initial.operations.fleet_relay.live_delivery_status_counts == {"claimed": 1}
+        assert initial.config.lsp_installed_servers == ["fixture-lsp"]
+
+        receipt.unlink()
+        server.unlink()
+        for directory in (live_delivery, lsp_bin):
+            directory.rmdir()
+            os.mkfifo(directory)
+        degraded = collector.collect()
+        assert {"bot_live_delivery", "config_profile_posture"} <= set(
+            degraded.health.failed_sources
+        )
+        assert degraded.operations.fleet_relay.live_delivery_status_counts == {"claimed": 1}
+        assert degraded.config.lsp_installed_servers == ["fixture-lsp"]
+
+
 _SCENARIOS = {
     "cron-catch-up-fifo": _scenario_cron_catch_up_fifo,
     "cron-ticker-fifo": _scenario_cron_ticker_fifo,
@@ -236,6 +424,10 @@ _SCENARIOS = {
     "pyproject-version-fifo": _scenario_pyproject_version_fifo,
     "strict-reader-fifo": _scenario_strict_reader_refuses_fifo,
     "swap-mid-open": _scenario_marker_swapped_for_fifo_mid_open,
+    "sqlite-db-fifo": _scenario_sqlite_db_fifo,
+    "v023-directory-fifos": _scenario_v023_directory_fifos,
+    "v023-journal-fifos": _scenario_v023_journal_fifos,
+    "wal-sidecar-fifo": _scenario_wal_sidecar_fifo,
 }
 
 

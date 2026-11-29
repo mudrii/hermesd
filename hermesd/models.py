@@ -138,6 +138,7 @@ class PlatformStatus(BaseModel):
     # listener_base (``<listener_base>/p/<profile><mirror_path>``,
     # gateway/status.py:1289-1312), where a client reaches the profile on the
     # default listener. Empty unless the writer is live and the adapter serves.
+    mirrored_profiles: list[str] = Field(default_factory=list)
     mirror_urls: dict[str, str] = Field(default_factory=dict)
     # The synthesized roster is sliced to a display bound, so a short list must
     # not read as the complete set of served profiles.
@@ -206,6 +207,7 @@ class ServeRestartObligation(BaseModel):
     profile: str = ""
     pid: int = 0
     verified: bool = False
+    managed_restart: bool = False
 
 
 class UpdateReceiptSummary(BaseModel):
@@ -240,15 +242,28 @@ class GatewayState(BaseModel):
     watchdog_exit_reason: str = ""
     platforms: list[PlatformStatus] = Field(default_factory=list)
     hermes_version: str = ""
+    running_code_version: str = ""
+    writer_identity_verified: bool = False
     updates_behind: int = 0
+    # True when source-checks/<id>.json reports updateAvailable (including behind == -1).
+    update_available: bool = False
+    update_channel: str = ""
+    update_source_version: str = ""
+    update_ahead_of_release: bool = False
+    update_rollback: bool = False
+    update_held: str = ""
+    update_dirty: bool = False
     active_agents: int = 0
     restart_requested: bool = False
     busy: bool = False
     drainable: bool = False
     drain_active: bool = False
+    drain_stale: bool = False
     drain_requested_at: str = ""
     drain_principal: str = ""
     drain_suppress_notification: bool = False
+    # Profile that launched the live host gateway (from host-gateway.json rendezvous).
+    gateway_launch_profile: str = ""
     served_profiles: list[str] = Field(default_factory=list)
     # Tri-state marker over ``served_profiles``, mirroring upstream's
     # ``recorded_served_profiles()`` (``hermes_cli/gateway_multiplex_served.py:28-38``):
@@ -277,6 +292,9 @@ class GatewayState(BaseModel):
     memory_available_kib: int | None = None
     memory_swap_used_kib: int | None = None
     memory_pressure: str = ""
+    # Heartbeat ``oom`` block (Linux kernel OOM-kill counters).
+    heartbeat_host_oom_kills: int | None = None
+    heartbeat_cgroup_oom_kills: int | None = None
     # Witness armed on the heartbeat that produced loop_health: True when the
     # payload advertised ``loop_tick_socket`` truthy, False when it wrote the key
     # with any other value (the witness could not be armed), and None when the
@@ -292,6 +310,38 @@ class GatewayState(BaseModel):
     # booleans upstream; any other value means the key was never really written.
     prior_unclean_exit: bool = False
     prior_suspected_oom: bool = False
+    prior_oom_kill_seen: bool = False
+    prior_oom_kill_scope: str = ""
+    prior_exit_reason: str = ""
+    prior_host_memory_pressure: str = ""
+    # 6-tier previous exit classification (oom_kill_cgroup, oom_kill_host,
+    # suspected_oom, watchdog_memory_starved, watchdog_exit, unclean_unknown, or "").
+    previous_exit_class: str = ""
+    # Live gateway_state.json parked profiles (redacted), drain active work, and API metrics.
+    parked_profiles: dict[str, str] = Field(default_factory=dict)
+    active_work_count: int = 0
+    active_work_kinds: dict[str, int] = Field(default_factory=dict)
+    api_requests_total: int = 0
+    api_errors_total: int = 0
+    api_errors_recorded: bool = False
+    api_p95_ms: float | None = None
+    api_metrics_day: str = ""
+    api_messages_today: int = 0
+    api_tokens_today: int = 0
+    api_active_runs: int = 0
+    api_stored_runs: int = 0
+    # In-flight update marker (.hermes-update-in-progress), crashed-updater paused
+    # gateways (.hermes-update-paused-gateways.*.json), and installs/*/bootstrap/*.json.
+    update_in_progress: bool = False
+    update_in_progress_pid: int = 0
+    update_in_progress_live: bool = False
+    update_in_progress_age_seconds: float | None = None
+    paused_gateways_record_count: int = 0
+    paused_gateways_orphaned_count: int = 0
+    bootstrap_pending_count: int = 0
+    bootstrap_failed_count: int = 0
+    # Latest state_db_integrity verdict from logs/gateway-exit-diag.log.
+    exit_diag_state_db_integrity: str = ""
     # Respawn-storm ledger (gateway-starts.log). The file records one epoch per
     # start; an absent file is NOT evidence of zero restarts, because
     # HERMES_GATEWAY_MAX_STARTS<=0 disables the writer. ``window`` counts starts
@@ -357,6 +407,11 @@ class GatewayState(BaseModel):
     update_runtime_outcomes: dict[str, int] = Field(default_factory=dict)
     update_skip_count: int = 0
     update_skip_names: list[str] = Field(default_factory=list)
+    # Unified pm.receipt (schema=1, kind in sync/update/plugin-check) when it
+    # occupies logs/update_receipts/latest.json.
+    pm_receipt_kind: str = ""
+    pm_receipt_outcome: str = ""
+    pm_receipt_age_seconds: float | None = None
     # Restart history and delivery obligations (state.db)
     gateway_incarnation_count: int = 0
     gateway_restarts_24h: int = 0
@@ -449,11 +504,15 @@ class MigrationProfileRecord(BaseModel):
     @computed_field  # type: ignore[prop-decorator]
     @property
     def service_label(self) -> str:
-        """Upstream's ``_service_label`` wording (``gateway_migrate.py:88-92``)."""
+        """Upstream's ``_service_label`` wording (``gateway_migrate.py:90-96``)."""
         if not self.service_kind:
             return "none"
         if self.service_kind == "systemd":
             return f"systemd ({'system' if self.service_system else 'user'})"
+        if self.service_kind == "s6":
+            return "s6 slot"
+        if self.service_kind == "windows":
+            return "Windows scheduled task"
         return self.service_kind
 
 
@@ -509,8 +568,15 @@ class MigrationState(BaseModel):
     # Intermediate progress, re-read every pass
     multiplex_flag_on: bool = False
     multiplex_flag_retired_off: bool = False
+    standalone_shim: bool = False
+    auto_multiplex_migration_disabled: bool = False
     default_gateway_live: bool = False
     served_recorded: bool = False
+    # PROFILE backend_migration.json (storage backend migration status, redacted URLs).
+    backend_migration_state: str = ""
+    backend_migration_old_address: str = ""
+    backend_migration_new_address: str = ""
+    backend_migration_message: str = ""
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -565,6 +631,9 @@ class MigrationState(BaseModel):
 class SessionInfo(BaseModel):
     session_id: str
     source: str = ""
+    # v0.23+: local TUI/desktop/web sessions normalize `source` to "local" while
+    # preserving the originating surface in `created_source` ("tui", "desktop", ...).
+    created_source: str = ""
     model: str = ""
     parent_session_id: str = ""
     billing_provider: str = ""
@@ -573,6 +642,7 @@ class SessionInfo(BaseModel):
     end_reason: str = ""
     context_limit: int = 0
     cost_status: str = ""
+    cost_is_estimated: bool | None = None
     pricing_version: str = ""
     message_count: int = 0
     tool_call_count: int = 0
@@ -585,6 +655,7 @@ class SessionInfo(BaseModel):
     api_call_count: int = 0
     cwd: str = ""
     archived: bool = False
+    auto_archived: bool = False
     rewind_count: int = 0
     handoff_state: str = ""
     handoff_platform: str = ""
@@ -616,7 +687,47 @@ class SessionInfo(BaseModel):
     compression_failure_cooldown_until: float | None = None
     compression_fallback_streak: int = 0
     compression_ineffective_count: int = 0
+    compression_overload_streak: int = 0
     compression_recovery_deadline: float | None = None
+    # v0.23 prompt-cache clock (sessions.prompt_cache_clock JSON, route redacted).
+    prompt_cache_tier: str = ""
+    prompt_cache_confidence: str = ""
+    prompt_cache_route_class: str = ""
+    prompt_cache_route: str = ""
+    prompt_cache_guaranteed_until: float | None = None
+    prompt_cache_estimated_until: float | None = None
+    # v0.23 /yolo session flag from sessions.model_config JSON.
+    yolo_mode: bool = False
+
+    def prompt_cache_warm_remaining(self, now: float) -> float | None:
+        """Seconds remaining until the guaranteed prompt-cache deadline, else None."""
+        if self.prompt_cache_confidence == "unknown":
+            return None
+        return _remaining_seconds(self.prompt_cache_guaranteed_until, now)
+
+    def prompt_cache_status(self, now: float) -> str:
+        """Live prompt-cache temperature at ``now``: warm/maybe_warm/cold/resident/''."""
+        if self.prompt_cache_confidence == "unknown":
+            return ""
+        if self.prompt_cache_warm_remaining(now) is not None:
+            return "warm"
+        if self.prompt_cache_estimated_until is not None:
+            return "maybe_warm" if self.prompt_cache_estimated_until > now else "cold"
+        if self.prompt_cache_confidence in {"proven", "declared"}:
+            return "resident"
+        return ""
+
+    @property
+    def effective_source(self) -> str:
+        """Originating surface when ``source`` was normalized to ``local``."""
+        return self.created_source or self.source
+
+    @property
+    def has_authoritative_cost(self) -> bool:
+        """Whether the resolved cost is authoritative, including a recorded zero."""
+        if self.cost_is_estimated is not None:
+            return not self.cost_is_estimated
+        return self.actual_cost_usd > 0 or self.cost_status in AUTHORITATIVE_COST_STATUSES
 
     def compression_cooldown_remaining(self, now: float) -> float | None:
         """Seconds of live compression-failure cooldown at ``now``, else None.
@@ -822,15 +933,52 @@ class TerminalSessionReadout(BaseModel):
     truncated: bool = False
 
 
+class AuthorityState(BaseModel):
+    """Unified gateway authority, turn admissions, managed workers & durable subagents.
+
+    Read from PROFILE ``state.db`` (``runtime_epoch``, ``session_admissions``,
+    ``worker_executions``, ``worker_receipts``, ``resumable_subagents``) plus
+    stat-only entry count of PROFILE ``worker-outboxes/``. Content columns
+    (``payload_json``, ``lineage_json``, ``adoption_digest``, ``result_json``,
+    ``record_json``) are never selected.
+    """
+
+    present: bool = False
+    runtime_epoch: int = 0
+    instance_id: str = ""
+    admissions_by_status: dict[str, int] = Field(default_factory=dict)
+    admissions_by_intent: dict[str, int] = Field(default_factory=dict)
+    admissions_by_outcome: dict[str, int] = Field(default_factory=dict)
+    admissions_queued: int = 0
+    admissions_started: int = 0
+    admissions_unknown: int = 0
+    workers_by_kind: dict[str, int] = Field(default_factory=dict)
+    workers_by_status: dict[str, int] = Field(default_factory=dict)
+    workers_active: int = 0
+    workers_unknown: int = 0
+    worker_receipt_count: int = 0
+    worker_outbox_count: int = 0
+    subagent_total: int = 0
+    subagent_by_state: dict[str, int] = Field(default_factory=dict)
+    subagent_by_stop_cause: dict[str, int] = Field(default_factory=dict)
+    subagent_pinned_count: int = 0
+    subagent_expired_count: int = 0
+    subagent_live_owner_count: int = 0
+    subagent_dead_owner_count: int = 0
+    subagent_unverified_owner_count: int = 0
+
+
 class SessionCoordinationState(BaseModel):
     """Gateway/lease coordination state beside the session table.
 
-    Four independently-failing sources write nested groups here:
+    Five independently-failing sources write nested groups here:
     ``session_leases`` (turn leases + compression locks), ``gateway_hygiene``
     (per-chat hygiene failure streaks), ``gateway_routes`` (decoded routing
-    entries) and ``generation_churn`` (conversation generations). All read the
-    selected profile's ``state.db``; totals are exact row counts while the row
-    lists are capped, so a panel must never present a capped list as the count.
+    entries), ``generation_churn`` (conversation generations) and ``authority``
+    (unified gateway epoch, admissions, managed workers & durable subagents).
+    All read the selected profile's ``state.db``; totals are exact row counts
+    while the row lists are capped, so a panel must never present a capped list
+    as the count.
     """
 
     leases: list[SessionLease] = Field(default_factory=list)
@@ -847,6 +995,7 @@ class SessionCoordinationState(BaseModel):
     generation_reset_total: int = 0
     # The never-prune invariant broke: the row count shrank between refreshes.
     generation_count_shrank: bool = False
+    authority: AuthorityState = Field(default_factory=AuthorityState)
 
 
 class ActiveSurface(BaseModel):
@@ -974,6 +1123,7 @@ class TokenWindowSummary(BaseModel):
     cache_read_tokens: int = 0
     total_cost_usd: float = 0.0
     cache_ratio: float = 0.0
+    cost_is_estimated: bool | None = None
 
 
 class TokenBreakdown(BaseModel):
@@ -983,6 +1133,40 @@ class TokenBreakdown(BaseModel):
     output_tokens: int = 0
     cache_read_tokens: int = 0
     total_cost_usd: float = 0.0
+    cost_is_estimated: bool | None = None
+
+
+class ModelUsageTotals(BaseModel):
+    model_count: int = 0
+    token_count: int = 0
+
+
+class PromptCacheRouteEntry(BaseModel):
+    """One active learned route in PROFILE ``cache/prompt_cache_routes.json``."""
+
+    provider: str = ""
+    endpoint: str = ""
+    model: str = ""
+    mode: str = ""
+    rule: str = ""
+    reads: int = 0
+    attempts: int = 0
+    write_on_hit: int = 0
+    samples: int = 0
+    longest_hit_seconds: float = 0.0
+    age_seconds: float | None = None
+
+
+class PromptCacheRoutesState(BaseModel):
+    """Learned prompt-cache route facts from PROFILE ``cache/prompt_cache_routes.json``."""
+
+    present: bool = False
+    active_route_count: int = 0
+    expired_route_count: int = 0
+    malformed_route_count: int = 0
+    rule_counts: dict[str, int] = Field(default_factory=dict)
+    routes: list[PromptCacheRouteEntry] = Field(default_factory=list)
+    routes_truncated: bool = False
 
 
 class TokenAnalytics(BaseModel):
@@ -997,6 +1181,9 @@ class TokenAnalytics(BaseModel):
     model_usage_all: list[ModelUsage] = Field(default_factory=list)
     model_usage_24h: list[ModelUsage] = Field(default_factory=list)
     model_usage_7d: list[ModelUsage] = Field(default_factory=list)
+    model_usage_24h_totals: ModelUsageTotals | None = None
+    model_usage_7d_totals: ModelUsageTotals | None = None
+    prompt_cache_routes: PromptCacheRoutesState = Field(default_factory=PromptCacheRoutesState)
 
 
 class DailyUsage(BaseModel):
@@ -1109,6 +1296,8 @@ class CheckpointInfo(BaseModel):
     commit_count: int = 0
     last_reason: str = ""
     last_checkpoint_at: float | None = None
+    storage_version: int = 1
+    gc_pending: bool = False
 
 
 class CronModelSource(StrEnum):
@@ -1174,6 +1363,11 @@ class CronJob(BaseModel):
     # ``preflight_alerted`` (``cron/jobs.py:2190-2198``): upstream's alert-once
     # dedup marker for a config-blocked job.
     preflight_alerted: bool = False
+    # v0.23 sticky failure, unreachable retry & unverified delivery fields.
+    last_failure_detail: str = ""
+    last_failure_age_seconds: float | None = None
+    unreachable_retry_count: int = 0
+    last_delivery_unverified: bool = False
 
 
 class CronTickerHealth(StrEnum):
@@ -1205,6 +1399,7 @@ class CronExecution(BaseModel):
     status: str = ""
     started_age_seconds: float | None = None
     duration_seconds: float | None = None
+    progress_age_seconds: float | None = None
     error_excerpt: str = ""
     # Delivery is a separate question from execution: "" means the schema or the
     # row records no outcome, which is not the same as a failed delivery.
@@ -1216,7 +1411,7 @@ class CronExecution(BaseModel):
 class CronJobExecutionStats(BaseModel):
     """One job's recorded executions inside the 24-hour window.
 
-    ``total_24h`` is the denominator the four buckets reconcile against, so a
+    ``total_24h`` is the denominator the buckets reconcile against, so a
     window can be checked for arithmetic that silently dropped a row. ``unknown``
     is a real upstream terminal status and also catches any value hermesd has not
     seen; it is never folded into ``failed``, which would imply a retry is safe.
@@ -1232,6 +1427,8 @@ class CronJobExecutionStats(BaseModel):
     completed_24h: int = 0
     failed_24h: int = 0
     running_24h: int = 0
+    cancelled_24h: int = 0
+    missed_24h: int = 0
     unknown_24h: int = 0
     delivery_tracked: bool = False
     delivery_outcomes_24h: dict[str, int] = Field(default_factory=dict)
@@ -1281,6 +1478,8 @@ class CronExecutionsState(BaseModel):
     at_retention_cap: bool = False
     oldest_claimed_age_seconds: float | None = None
     newest_claimed_age_seconds: float | None = None
+    # Running/claimed rows with no progress_at (or claim) update for > 2 hours.
+    wedged_claim_count: int = 0
 
 
 class CronJobUsage(BaseModel):
@@ -1346,6 +1545,8 @@ class CronDeliveryQueueState(BaseModel):
     pending_count: int = 0
     oldest_pending_age_seconds: float | None = None
     failed_24h: int = 0
+    suppressed_count: int = 0
+    tombstone_count: int = 0
     recent_failures: list[CronDeliveryFailure] = Field(default_factory=list)
 
 
@@ -1409,6 +1610,8 @@ class CronRecoveryState(BaseModel):
 class CronState(BaseModel):
     last_tick_ago_seconds: float | None = None
     ticker_heartbeat_age_seconds: float | None = None
+    ticker_heartbeat_pid: int | None = None
+    ticker_heartbeat_pid_alive: bool | None = None
     ticker_last_success_age_seconds: float | None = None
     ticker_health: CronTickerHealth = CronTickerHealth.UNKNOWN
     # ``cron/ticker_last_error`` is ``"<epoch>\n<message>"`` and is *unlinked* on
@@ -1444,6 +1647,24 @@ class CronState(BaseModel):
     chronos_audience_configured: bool = False
     chronos_jwks_configured: bool = False
     suggestion_count: int = 0
+    # Read-only os.statvfs free-space check on cron/ (never writes probe files).
+    disk_free_bytes: int | None = None
+    disk_low_space: bool = False
+    # v0.23 cron depth: notepad.db (counts/bytes only, zero values), admissions/
+    # (status/age only, zero prompts), cancels/, and dispatch_held.json.
+    notepad_present: bool = False
+    notepad_job_count: int = 0
+    notepad_key_count: int = 0
+    notepad_bytes: int = 0
+    notepad_at_cap_count: int = 0
+    notepad_over_cap_count: int = 0
+    admission_count: int = 0
+    admission_paused_count: int = 0
+    admission_refused_count: int = 0
+    admission_oldest_age_seconds: float | None = None
+    cancel_pending_count: int = 0
+    dispatch_held: bool = False
+    dispatch_held_age_seconds: float | None = None
     jobs: list[CronJob] = Field(default_factory=list)
 
     @computed_field  # type: ignore[prop-decorator]
@@ -1639,6 +1860,30 @@ class ConfigSummary(BaseModel):
     # legacy custom_providers list entries with no providers: twin.
     stale_root_keys: list[str] = Field(default_factory=list)
     legacy_custom_provider_labels: list[str] = Field(default_factory=list)
+    shadowed_builtin_providers: list[str] = Field(default_factory=list)
+    retired_session_reset_warning: str = ""
+    stale_update_installs_count: int = 0
+    # v0.23 security posture, IT-managed scope, webapp bind, paid MCP & LSP.
+    managed_config_present: bool = False
+    managed_locked_key_count: int = 0
+    config_backend_remote: bool = False
+    approvals_deny_count: int = 0
+    approvals_smart_policy: str = ""
+    security_acked_advisory_count: int = 0
+    security_advisory_banner_seen: bool = False
+    outbound_webhook_count: int = 0
+    outbound_webhook_signed_count: int = 0
+    outbound_webhook_signing_ref_count: int = 0
+    outbound_webhook_urls: list[str] = Field(default_factory=list)
+    webapp_enabled: bool = False
+    webapp_host: str = ""
+    webapp_public_bind: bool = False
+    webapp_public_url_configured: bool = False
+    webapp_sign_in_registered: bool = False
+    mcp_paid_server_count: int = 0
+    mcp_spend_limit_configured: bool = False
+    lsp_enabled: bool = False
+    lsp_installed_servers: list[str] = Field(default_factory=list)
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -1736,7 +1981,7 @@ class PluginInfo(BaseModel):
     * ``install_source`` is ``source`` in ``plugins/.install-metadata.json`` (a
       credential-scrubbed git URL), while ``PluginInfo.source`` is upstream's
       discovery root (``user``/``bundled``/``project``/``entrypoint``);
-    * ``catalog_*`` prefixes every key of ``<plugin_dir>/.hermes-catalog.json``,
+    * ``catalog_*`` prefixes fields from the installer receipt's ``catalog`` block,
       whose ``sha`` and ``repo`` would otherwise be indistinguishable from the
       installed revision and the install source.
     """
@@ -1768,20 +2013,23 @@ class PluginInfo(BaseModel):
     installed_revision: str = ""
     pinned_revision: str = ""
     install_source: str = ""
-    # <plugin_dir>/.hermes-catalog.json — the catalog entry that was reviewed,
-    # which is not necessarily the commit that was installed.
+    # Installer-owned catalog identity, checked-out SHA, and verified catalog pin.
+    # A blank pin records an off-pin install, while None means no verdict was recorded.
     catalog_name: str = ""
     catalog_repo: str = ""
     catalog_sha: str = ""
+    catalog_pin: str | None = None
     catalog_tier: str = ""
     catalog_installed_at: str = ""
     # cache/plugin-catalog.json comparisons (the live catalog's view of this
-    # plugin): an entry sha that differs from the sidecar's reviewed sha, and
+    # plugin): an entry sha that matches neither recorded object, and
     # the kill-list verdict for name/catalog name/repo. Neither is set when the
     # cache is absent — no cache, no claim.
     catalog_update_available: bool = False
     catalog_removed: bool = False
     catalog_removed_reason: str = ""
+    in_both_lists: bool = False
+    disabled_by_update: bool = False
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -1812,13 +2060,7 @@ class PluginInfo(BaseModel):
     @computed_field  # type: ignore[prop-decorator]
     @property
     def unmanaged(self) -> bool:
-        """Derived: neither provenance sidecar recorded anything usable.
-
-        A catalog sidecar would fill ``catalog_*`` and an install record would
-        fill ``installed_revision``/``install_source``; neither existing means
-        the directory was never installed by the plugin tooling — a local or
-        hand-copied plugin, which is a fact about the files, not an error.
-        """
+        """Whether the installer receipt supplies no usable provenance."""
         return not (
             self.catalog_name or self.catalog_sha or self.installed_revision or self.install_source
         )
@@ -1826,22 +2068,14 @@ class PluginInfo(BaseModel):
     @computed_field  # type: ignore[prop-decorator]
     @property
     def provenance_drift(self) -> bool:
-        """True when the catalog's reviewed SHA and the installed HEAD disagree.
-
-        ``install_catalog_entry`` installs at ``ref or entry.sha`` and then writes
-        the sidecar from ``entry`` (hermes_cli/plugins_cmd_catalog.py:108-118), so
-        an explicit ``--ref`` leaves the two apart by design — and the sidecar
-        alone is then not evidence of what code is on disk. Both sides must be
-        full 40-hex revisions: a malformed SHA is a corrupt sidecar, not a move,
-        and claiming drift from it would invent a comparison hermesd cannot make.
-        """
+        """Report an explicit off-pin receipt or a mismatch between recorded HEADs."""
         catalog = self.catalog_sha.lower()
         installed = self.installed_revision.lower()
         if not _FULL_REVISION_PATTERN.fullmatch(catalog):
             return False
         if not _FULL_REVISION_PATTERN.fullmatch(installed):
             return False
-        return catalog != installed
+        return catalog != installed or self.catalog_pin == ""
 
 
 class MCPServerInfo(BaseModel):
@@ -1856,6 +2090,9 @@ class DesktopPluginInfo(BaseModel):
     """One app-level Desktop plugin folder with a regular ``plugin.js`` entry."""
 
     name: str
+    package_version: str = ""
+    origin_source: str = ""
+    paired_agent_plugin: str = ""
 
 
 class SkillsMemory(BaseModel):
@@ -1870,8 +2107,19 @@ class SkillsMemory(BaseModel):
     # therefore a capped list, and this says when the cap cut it short — a
     # truncated scan must never read as a complete inventory.
     plugin_scan_truncated: bool = False
+    plugin_auto_apply: bool = False
+    plugin_auto_update_check_hours: float | None = None
+    plugin_isolation: str = ""
+    plugin_update_check_age_seconds: float | None = None
+    plugin_update_available_names: list[str] = Field(default_factory=list)
+    plugin_update_lock_count: int = 0
+    default_plugins_settled: bool = False
+    default_plugins_lock_present: bool = False
+    default_plugins_rerun_requested: bool = False
+    default_plugins_owed: list[str] = Field(default_factory=list)
     desktop_plugins: list[DesktopPluginInfo] = Field(default_factory=list)
     desktop_plugin_scan_truncated: bool = False
+    desktop_installed_app_count: int = 0
     mcp_servers: list[MCPServerInfo] = Field(default_factory=list)
     boot_md_present: bool = False
     boot_md_mtime: float | None = None
@@ -1883,6 +2131,7 @@ class SkillsMemory(BaseModel):
     # not the ``{"entries": [...]}`` object upstream writes).
     plugin_catalog_cache_present: bool = False
     plugin_catalog_cache_usable: bool = False
+    plugin_catalog_cache_stale: bool = False
     plugin_catalog_cache_age_seconds: float | None = None
     plugin_catalog_update_count: int = 0
     plugin_catalog_removed_count: int = 0
@@ -1892,6 +2141,8 @@ class SkillsMemory(BaseModel):
     hub_lock_present: bool = False
     hub_installed_count: int = 0
     hub_quarantine_count: int = 0
+    # v0.23 plugin-data/*/idle-tasks/ stat-only count.
+    plugin_idle_task_count: int = 0
 
 
 class PairingPlatformSummary(BaseModel):
@@ -1933,8 +2184,23 @@ class IntegrationsState(BaseModel):
     shared_metrics_outbox_error_count: int = 0
     # consent_marks name -> stamp ("obs", "data").
     shared_metrics_consent_marks: dict[str, str] = Field(default_factory=dict)
+    shared_metrics_consent_windows: int = 0
+    shared_metrics_open_consent_windows: int | None = None
     # `rate_limits`: active provider rate-limit holds.
     rate_limit_holds: list[RateLimitHold] = Field(default_factory=list)
+    # `security_integrations`: shell-hooks allowlist, vault stat posture,
+    # MCP event subscriptions, and Telegram 429 flood cooldown aggregates.
+    shell_hook_allowlist_present: bool = False
+    shell_hook_allowlist_count: int = 0
+    shell_hook_mtime_drift_count: int = 0
+    vault_present: bool = False
+    vault_key_storage: str = ""
+    vault_key_mode_safe: bool | None = None
+    mcp_event_subscription_count: int = 0
+    mcp_event_subscription_expired_count: int = 0
+    mcp_event_subscription_renewal_due_count: int = 0
+    telegram_flood_active_count: int = 0
+    telegram_flood_max_remaining_seconds: float | None = None
 
 
 class ToolsetAvailability(BaseModel):
@@ -2038,6 +2304,8 @@ class SkillsPromptSnapshot(BaseModel):
 
     prompted_skill_count: int = 0
     prompt_snapshot_age_seconds: float | None = None
+    snapshot_version: int = 0
+    desc_limit: int = 0
 
 
 class MemoryOverview(BaseModel):
@@ -2045,9 +2313,17 @@ class MemoryOverview(BaseModel):
     memory_file_count: int = 0
     memory_word_count: int = 0
     user_word_count: int = 0
+    memory_char_count: int = 0
+    user_char_count: int = 0
+    memory_char_limit: int = 2200
+    user_char_limit: int = 1375
     soul_size_bytes: int = 0
     soul_excerpt: str = ""
     memory_files: list[str] = Field(default_factory=list)
+    drift_backup_count: int = 0
+    drift_backup_files: list[str] = Field(default_factory=list)
+    provider_disabled: bool = False
+    provider_migration_failures: int = 0
     skill_usage_count: int = 0
     learned_skill_count: int = 0
     pinned_skill_count: int = 0
@@ -2057,6 +2333,8 @@ class MemoryOverview(BaseModel):
 
 class ProfileSummary(BaseModel):
     name: str
+    display_name: str = ""
+    description: str = ""
     session_count: int = 0
     latest_log_mtime: float | None = None
     skill_count: int = 0
@@ -2084,6 +2362,8 @@ class DuplicatePlatformCredential(BaseModel):
 class ProfilesState(BaseModel):
     profile_count: int = 0
     profiles: list[ProfileSummary] = Field(default_factory=list)
+    deleted_tombstone_count: int = 0
+    incomplete_delete_profiles: list[str] = Field(default_factory=list)
     # `profile_credentials` source: root .env ("default") and profiles/*/.env.
     duplicate_platform_credentials: list[DuplicatePlatformCredential] = Field(default_factory=list)
 
@@ -2214,12 +2494,16 @@ class KanbanTaskSummary(BaseModel):
     claim_expires: int = 0
     current_run_id: int = 0
     model_override: str = ""
+    provider_override: str = ""
+    reasoning_effort: str = ""
     branch_name: str = ""
     skills: str = ""
     completed_at: int = 0
     workspace_path: str = ""
     goal_mode: str = ""
     current_step_key: str = ""
+    block_kind: str = ""
+    block_recurrences: int = 0
     # Completion contract: "" (local-only), "OWNER/REPO", or an exact PR URL.
     # A PR-contract task gates completion on repository exact-head CI
     # (tools/kanban_tools_schemas.py:461-464), so a done-looking review card
@@ -2287,6 +2571,8 @@ class KanbanBoardSummary(BaseModel):
     run_count: int = 0
     problem_count: int = 0
     stale_claim_count: int = 0
+    expired_claim_count: int = 0
+    stale_heartbeat_count: int = 0
     block_kind_counts: dict[str, int] = Field(default_factory=dict)
 
 
@@ -2304,8 +2590,12 @@ class KanbanState(BaseModel):
     link_count: int = 0
     attachment_count: int = 0
     board_count: int = 0
+    archived_board_count: int = 0
     current_board: str = ""
+    current_board_archived: bool = False
     stale_claim_count: int = 0
+    expired_claim_count: int = 0
+    stale_heartbeat_count: int = 0
     # Listed tasks and runs whose live worker pid now belongs to another
     # process (``kanban_worker_identity`` source).
     worker_pid_reused_count: int = 0
@@ -2330,6 +2620,12 @@ class KanbanState(BaseModel):
     notify_backlog_subs: list[KanbanNotifySubSummary] = Field(default_factory=list)
     notify_orphan_profile_count: int = 0
     notify_orphan_profiles: list[str] = Field(default_factory=list)
+    # v0.23 kanban depth: worker logs, dispatcher lock, and task_events counts.
+    task_log_count: int = 0
+    task_log_bytes: int = 0
+    dispatcher_lock_present: bool = False
+    worker_lost_event_count: int = 0
+    pr_accepted_event_count: int = 0
 
 
 class ModelCacheSummary(BaseModel):
@@ -2415,6 +2711,7 @@ class DelegationInfo(BaseModel):
     result_status: str = ""
     error_excerpt: str = ""
     owner_alive: bool = False
+    owner_identity: WorkerIdentity = WorkerIdentity.NONE
     # Background-process handoff accounting, summed across the result payload's
     # per-child entries (``tools/delegate_tool_child_run.py:744-762``, persisted
     # by ``tools/async_delegation.py:198-225``). This is the only durable trace
@@ -2560,6 +2857,9 @@ class DbRecoveryState(BaseModel):
     # a file on disk is not proof anything currently holds the lock.
     repair_lock_file_present: bool = False
     auto_maintenance_lock_file_present: bool = False
+    fts_rebuild_lock_present: bool = False
+    pre_update_emergency_backup_count: int = 0
+    pre_update_emergency_abandoned_staging_count: int = 0
     # True when the bounded directory listing was cut short, so every count above
     # is a floor and not an inventory.
     scan_truncated: bool = False
@@ -2580,7 +2880,7 @@ class DbRecoveryState(BaseModel):
     @computed_field  # type: ignore[prop-decorator]
     @property
     def artifacts_present(self) -> bool:
-        """Derived: anything at all was found, settled or in progress."""
+        """Whether repair artifacts or abandoned pre-update staging were found."""
         return bool(
             self.repair_ledger_present
             or self.malformed_backup_count
@@ -2589,6 +2889,8 @@ class DbRecoveryState(BaseModel):
             or self.retired_wal_staging_count
             or self.repair_lock_file_present
             or self.auto_maintenance_lock_file_present
+            or self.fts_rebuild_lock_present
+            or self.pre_update_emergency_abandoned_staging_count
         )
 
 
@@ -2616,6 +2918,10 @@ class HostedRoomEventKind(StrEnum):
     ROOM_MEMBERS_CHANGED = "room.members_changed"
     ROOM_ACTIVITY = "room.activity"
     ROOM_STOP_REQUESTED = "room.stop_requested"
+    ROOM_CONTEXT_SET = "room.context_set"
+    ROOM_ASSIGNMENT = "room.assignment"
+    ROOM_ROUTED = "room.routed"
+    ROOM_CONTINUED = "room.continued"
     AUTHORITY_CLAIMED = "authority.claimed"
     AUTHORITY_LOST = "authority.lost"
     MEMBER_UNAVAILABLE = "member.unavailable"
@@ -2672,18 +2978,9 @@ class HostedRoomSummary(BaseModel):
 
 
 class HostedRoomState(BaseModel):
-    """Hosted-room coordination, read from the ROOT ``shared-state.db``.
+    """Profile, standalone, and default-imported hosted-room metadata.
 
-    Two facts shape this model.
-
-    *Which file.* ``gateway/hosted_rooms.py:398-414`` resolves even a profile
-    gateway to the shared ROOT ``shared-state.db`` and explicitly not to the
-    master ``state.db``, because pointing profile gateways at the session store
-    makes every profile process a long-lived writer on it. The live ``state.db``
-    nonetheless still carries empty legacy ``hosted_room*`` tables, so reading
-    them would be reading a dead table.
-
-    *What may leave the file.* Grants, link catalogs and target URLs (which may
+    Grants, link catalogs and target URLs (which may
     embed credentials), event payloads and actors, revoked-grant scope keys and
     everything in the ``hosted_room_policy_transcript*`` conversation tables are
     never selected. Only counts, ids, names, timestamps, epochs, revisions,
@@ -2698,6 +2995,8 @@ class HostedRoomState(BaseModel):
     # cannot disagree about a stored 0.
     active_room_count: int = 0
     disbanded_room_count: int = 0
+    pending_handoff_count: int = 0
+    pending_handoff_rooms: list[HostedRoomSummary] = Field(default_factory=list)
     rooms: list[HostedRoomSummary] = Field(default_factory=list)
     # True when ``rooms`` was cut short by the display cap. The counts here are
     # whole-table aggregates and are never affected by that cap.
@@ -2719,6 +3018,16 @@ class HostedRoomState(BaseModel):
     live_peer_reservation_count: int = 0
     expired_peer_reservation_count: int = 0
     revoked_peer_reservation_count: int = 0
+    # Deep Hosted Rooms v0.23 telemetry (content-free aggregates).
+    driver_task_status_counts: dict[str, int] = Field(default_factory=dict)
+    driver_active_lease_count: int = 0
+    owed_revoke_count: int = 0
+    owed_revoke_held_count: int = 0
+    attachment_count: int = 0
+    attachment_blob_bytes: int = 0
+    replica_count: int = 0
+    replica_lag_events: int = 0
+    work_record_counts: dict[str, int] = Field(default_factory=dict)
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -2787,12 +3096,11 @@ class ApiRunReservation(BaseModel):
 
     ``fingerprint``, ``idempotency_key`` and ``scope`` never leave the reader, and
     ``status_json`` is parsed no further than the single allowlisted status word.
-    ``owner_started`` is deliberately *not* carried: upstream fills it from
+    The raw ``owner_started`` fingerprint stays in the reader: upstream fills it from
     ``gateway/status.get_process_start_time`` (``api_server_runs.py:81-87``),
     which returns ``/proc`` ticks on Linux and psutil centiseconds elsewhere. It
-    is comparable only against the same host's own reading, so hermesd reduces it
-    to "was an identity recorded at all" instead of inventing a timestamp out of
-    a unit it cannot establish.
+    is comparable against the same host's observed process start. The exported model
+    records whether a fingerprint exists and whether the owner is live.
     """
 
     run_id: str = ""
@@ -2841,6 +3149,7 @@ class ApiRunReservationsState(BaseModel):
     db_present: bool = False
     db_size_bytes: int = 0
     reservation_count: int = 0
+    closed_tombstone_count: int = 0
     # ``COUNT(DISTINCT scope)``: the tenant scope is counted, never carried.
     scope_count: int = 0
     reservations: list[ApiRunReservation] = Field(default_factory=list)
@@ -2852,6 +3161,7 @@ class ApiRunReservationsState(BaseModel):
     # Rows already past ``retention_until`` that remain until an opportunistic
     # request-triggered pruning pass.
     retention_expired_count: int = 0
+    retention_expired_count_stale: bool = False
     # Age of the most recently *updated* row, and of the oldest *created* one.
     newest_age_seconds: float | None = None
     oldest_age_seconds: float | None = None
@@ -2924,8 +3234,7 @@ class LogFileUsage(BaseModel):
     # Bytes per hour over the window this dashboard has observed (up to an
     # hour); None until two samples a minute apart exist or after a shrink.
     growth_bytes_per_hour: float | None = None
-    # Upstream attaches a RotatingFileHandler only to agent/errors/gateway/gui
-    # (``hermes_logging.py:241-244``); everything else grows without bound.
+    # Known built-in rotation policy, including component-specific writers.
     rotated_upstream: bool = False
     unrotated_oversize: bool = False
 
@@ -2968,8 +3277,22 @@ class DiskUsageState(BaseModel):
     checkpoints_enabled: bool = False
     checkpoints_cap_mb: int = 500
     checkpoints_over_cap: bool = False
+    checkpoint_gc_pending: bool = False
+    checkpoint_legacy_count: int = 0
+    checkpoint_legacy_bytes: int = 0
     scratch_bytes: int = 0
     scratch_truncated: bool = False
+    # Stat-only accounting of PROFILE cache/pruned/ and cache/spillover/ (never read).
+    pruned_cache_bytes: int = 0
+    pruned_cache_files: int = 0
+    pruned_cache_truncated: bool = False
+    spillover_cache_bytes: int = 0
+    spillover_cache_files: int = 0
+    spillover_cache_truncated: bool = False
+    plugin_data_bytes: int = 0
+    plugin_data_truncated: bool = False
+    gguf_models_bytes: int = 0
+    gguf_models_truncated: bool = False
     # cache/* dirs outside the pruned scratch/terminal at or above 1 GiB
     # (``hermes_cli/doctor_state.py:168-190``).
     cache_hogs: list[CacheDirUsage] = Field(default_factory=list)
@@ -3023,14 +3346,117 @@ class StateSnapshotSummary(BaseModel):
     oversized_skipped: list[str] = Field(default_factory=list)
 
 
+class LocalRuntimePresetDecision(BaseModel):
+    """One ``# hermes-decision: {...}`` record from ``runtimes/llamacpp/presets.ini``."""
+
+    model_id: str = ""
+    window: int = 0
+    spilled: bool = False
+    refusal: str = ""
+
+
+class LocalRuntimeState(BaseModel):
+    """Managed ``llama.cpp`` state from root ``runtimes/llamacpp/`` and ``models/``.
+
+    ``server.json["api_key"]`` is dropped immediately and ``.api_key`` is never opened.
+    """
+
+    present: bool = False
+    server_running: bool = False
+    server_identity: WorkerIdentity = WorkerIdentity.NONE
+    server_pid: int = 0
+    server_port: int = 0
+    server_base_url: str = ""
+    presets: list[LocalRuntimePresetDecision] = Field(default_factory=list)
+    spilled_model_count: int = 0
+    refused_model_count: int = 0
+    window_override_count: int = 0
+    gguf_file_count: int = 0
+    gguf_model_count: int = 0
+    gguf_total_bytes: int = 0
+    gguf_truncated: bool = False
+    config_enabled: bool = False
+    config_models_max: int = 0
+
+
+class PackageManagerState(BaseModel):
+    """Unified package manager (``hermes pm``) & disk hygiene signals.
+
+    ``pastes/paste_*.txt`` and backup zips are stat-only — never read.
+    """
+
+    present: bool = False
+    tools_facts_present: bool = False
+    tools_facts_count: int = 0
+    tools_facts_corrupt: bool = False
+    install_count: int = 0
+    env_count: int = 0
+    env_total_bytes: int = 0
+    env_bytes_truncated: bool = False
+    inventory_truncated: bool = False
+    partials_bytes: int = 0
+    partials_files: int = 0
+    sandboxes_bytes: int = 0
+    sandboxes_backend_count: int = 0
+    pastes_count: int = 0
+    pastes_bytes: int = 0
+    pastes_pending_count: int = 0
+    pastes_expired_pending_count: int = 0
+    scratch_prune_stuck: bool = False
+    scratch_prune_stuck_age_seconds: float | None = None
+    incomplete_backup_count: int = 0
+    incomplete_backup_bytes: int = 0
+
+
+class GatewayConnectionSummary(BaseModel):
+    """Public metadata for one saved gateway connection (zero tokens/header values)."""
+
+    id: str = ""
+    label: str = ""
+    kind: str = ""
+    auth_mode: str = ""
+    url: str = ""
+    token_set: bool = False
+    header_names: list[str] = Field(default_factory=list)
+
+
+class FleetRelayState(BaseModel):
+    """Multi-host gateway fleet connections, cross-host Bot Relay & live Bot Chat delivery."""
+
+    connections_present: bool = False
+    launch_mode: str = ""
+    connection_count: int = 0
+    remote_connection_count: int = 0
+    quarantined_connection_count: int = 0
+    corrupt_connections_backup_count: int = 0
+    connections: list[GatewayConnectionSummary] = Field(default_factory=list)
+    relay_present: bool = False
+    roster_total: int = 0
+    roster_online: int = 0
+    roster_age_seconds: float | None = None
+    outbox_count: int = 0
+    oldest_outbox_age_seconds: float | None = None
+    claimed_count: int = 0
+    oldest_claimed_age_seconds: float | None = None
+    replies_count: int = 0
+    live_delivery_present: bool = False
+    live_delivery_status_counts: dict[str, int] = Field(default_factory=dict)
+    live_delivery_pending_count: int = 0
+    live_delivery_oldest_pending_age_seconds: float | None = None
+    live_delivery_failed_count: int = 0
+
+
 class OperationsState(BaseModel):
     dashboard_process_count: int = 0
     desktop_build_stamp: str = ""
     model_caches: list[ModelCacheSummary] = Field(default_factory=list)
     pr_monitors: list[PRMonitorSummary] = Field(default_factory=list)
+    pr_monitor_scan_incomplete: bool = False
     response_store_present: bool = False
     conversation_count: int = 0
     response_count: int = 0
+    response_idem_count: int = 0
+    response_unsettled_key_count: int = 0
     response_store_size_bytes: int = 0
     verification_db_present: bool = False
     verification_event_count: int = 0
@@ -3039,6 +3465,7 @@ class OperationsState(BaseModel):
     verification_latest_events: list[VerificationEventSummary] = Field(default_factory=list)
     verification_roots: list[VerificationRootSummary] = Field(default_factory=list)
     moa_trace_count: int = 0
+    moa_trace_scan_status: Literal["complete", "incomplete", "unreadable"] = "complete"
     moa_trace_size_bytes: int = 0
     moa_trace_newest_session_id: str = ""
     moa_trace_newest_mtime: float | None = None
@@ -3075,6 +3502,12 @@ class OperationsState(BaseModel):
     state_db_wal_size_bytes: int = 0
     state_db_file_generation: str = ""
     state_db_fts_storage_version: str = ""
+    state_db_fts_stale: bool = False
+    state_db_fts_rebuild_progress: int | None = None
+    state_db_fts_rebuild_high_water: int | None = None
+    state_db_fts_rebuild_deferral: str = ""
+    state_db_fts_trash_count: int = 0
+    subagent_timeout_log_count: int = 0
     last_auto_prune_age_seconds: float | None = None
     last_auto_archive_age_seconds: float | None = None
     snapshot_count: int = 0
@@ -3118,6 +3551,17 @@ class OperationsState(BaseModel):
     # (``hermes_cli/process_identity.py:160-171``).
     spawn_ledger_corrupt_present: bool = False
     spawn_ledger_corrupt_age_seconds: float | None = None
+    # Process exit markers (PROFILE telemetry/shared_metrics/process_markers/).
+    process_marker_running: int = 0
+    process_marker_killed: int = 0
+    process_marker_crash: int = 0
+    process_marker_watchdog: int = 0
+    # Fleet connections, cross-host Bot Relay & live Bot Chat delivery.
+    fleet_relay: FleetRelayState = Field(default_factory=FleetRelayState)
+    # Managed llama.cpp local runtime (ROOT runtimes/llamacpp/).
+    local_runtime: LocalRuntimeState = Field(default_factory=LocalRuntimeState)
+    # Unified package manager & disk hygiene.
+    package_manager: PackageManagerState = Field(default_factory=PackageManagerState)
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -3145,6 +3589,7 @@ class SkillCurationWindow(BaseModel):
     name: str
     state: str = ""
     pinned: bool = False
+    locked: bool = False
     patch_pending_reuse: bool = False
     last_activity_age_seconds: float | None = None
     days_until_stale: float | None = None
@@ -3199,6 +3644,7 @@ class CuratorRun(BaseModel):
     state_archived_count: int = 0
     state_unknown_count: int = 0
     pinned_count: int = 0
+    locked_count: int = 0
     # Display-bounded slice of the per-skill windows, soonest deadline first;
     # managed_skill_count is the complete number.
     skill_windows: list[SkillCurationWindow] = Field(default_factory=list)
@@ -3214,8 +3660,8 @@ class CuratorRun(BaseModel):
     run_claim_present: bool = False
     run_claim_pid: int | None = None
     run_claim_age_seconds: float | None = None
-    # A claim is a live run only while its pid is alive and it is younger than
-    # upstream's one-hour takeover window.
+    # The claim currently blocks takeover, including upstream's fallback for
+    # a recent claim whose process identity cannot be verified locally.
     run_claim_live: bool = False
 
 
@@ -3293,5 +3739,6 @@ class DashboardState(BaseModel):
     profiles: ProfilesState = Field(default_factory=ProfilesState)
     logs: LogState = Field(default_factory=LogState)
     version_behind: int = 0
+    update_available: bool = False
     active_skin: str = "default"
     curator: CuratorRun = Field(default_factory=CuratorRun)

@@ -204,7 +204,7 @@ def test_disk_and_pending_labels_render():
     assert "oversized skipped: response_store.db" in detail
     assert "at or above the cap" in detail
     assert "cache/campaign" in detail
-    assert "≥2.1G" in detail
+    assert "≥2.0 GB" in detail
     assert "normal for active sessions" in detail
     assert "2 dir(s) still being sized" in detail
     assert "showing 2 of 5" in detail

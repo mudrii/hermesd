@@ -525,6 +525,7 @@ def test_cron_detail_shows_recent_executions() -> None:
                     job_id="job-b",
                     job_name="job-b",
                     status="running",
+                    progress_age_seconds=23.0,
                 ),
             ],
         )
@@ -538,6 +539,8 @@ def test_cron_detail_shows_recent_executions() -> None:
     # A running execution has neither duration nor error: both render as "—".
     assert "job-b" in text
     assert "running" in text
+    assert "Progress" in text
+    assert "23s" in text
 
 
 def test_cron_detail_shows_open_incidents() -> None:
@@ -588,6 +591,10 @@ def test_cron_detail_shows_job_flag_fields() -> None:
                     paused=True,
                     paused_reason="operator hold",
                     last_delivery_error="telegram 429",
+                    last_failure_detail="network unavailable",
+                    last_failure_age_seconds=25.0,
+                    unreachable_retry_count=2,
+                    last_delivery_unverified=True,
                     dispatch_lateness_seconds=46.8,
                     dispatch_kind="late",
                     repeat_times=10,
@@ -601,6 +608,10 @@ def test_cron_detail_shows_job_flag_fields() -> None:
     assert "streak 4" in text
     assert "operator hold" in text
     assert "telegram 429" in text
+    assert "network unavailable" in text
+    assert "25s ago" in text
+    assert "unreachable retry 2" in text
+    assert "delivery unverified" in text
     assert "late 46.8s" in text
     assert "repeat 4/10" in text
     assert "no-agent" in text

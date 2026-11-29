@@ -2,9 +2,8 @@
 
 Mirrors the catalog-side logic hermes-agent applies on install/update
 (``hermes_cli/plugin_catalog.py``, ``hermes_cli/plugins_cmd_catalog.py``):
-the live catalog cache carries ``{"entries": [...], "removed": [...]}``, an
-installed plugin's ``.hermes-catalog.json`` sidecar records the reviewed sha,
-and ``.install-metadata.json`` records what was actually installed.
+the live catalog cache carries ``{"entries": [...], "removed": [...]}``, and
+the installer receipt records the checked-out commit and certified pin.
 """
 
 from __future__ import annotations
@@ -26,24 +25,24 @@ from tests.conftest import render_to_str
 
 _SHA_NEW = "a" * 40
 _SHA_OLD = "b" * 40
+_TAG_OBJECT = "c" * 40
 
 
 def _write_plugin(
-    home: Path, name: str, *, sidecar: dict[str, object] | None, pin: bool = False
+    home: Path, name: str, *, catalog: dict[str, object] | None = None, pin: bool = False
 ) -> None:
     plugin_dir = home / "plugins" / name
     plugin_dir.mkdir(parents=True, exist_ok=True)
     (plugin_dir / "plugin.yaml").write_text(f"name: {name}\nversion: 1.0.0\n")
-    if sidecar is not None:
-        (plugin_dir / ".hermes-catalog.json").write_text(json.dumps(sidecar))
-    if pin:
+    if catalog is not None or pin:
         metadata = home / "plugins" / ".install-metadata.json"
         current = json.loads(metadata.read_text()) if metadata.exists() else {}
-        current[name] = {
-            "pinned": True,
-            "revision": _SHA_OLD,
-            "source": "https://git.example.com/x.git",
-        }
+        receipt: dict[str, object] = {"pinned": pin}
+        if catalog is not None:
+            receipt["catalog"] = catalog
+        if pin:
+            receipt.update(revision=_SHA_OLD, source="https://git.example.com/x.git")
+        current[name] = receipt
         metadata.write_text(json.dumps(current))
 
 
@@ -115,8 +114,9 @@ def test_parse_catalog_cache_tolerates_junk_rows_inside_a_valid_payload():
 
 
 def test_normalize_repo_is_git_and_slash_insensitive():
-    assert normalize_repo("https://Git.Example.com/Repo.git/") == "https://git.example.com/repo"
-    assert normalize_repo("https://git.example.com/repo") == "https://git.example.com/repo"
+    assert normalize_repo("https://Git.Example.com/Repo.git/") == "git.example.com/repo"
+    assert normalize_repo("https://git.example.com/repo") == "git.example.com/repo"
+    assert normalize_repo("git@git.example.com:Repo.git") == "git.example.com/repo"
     assert normalize_repo("") == ""
 
 
@@ -142,12 +142,48 @@ def test_unmanaged_computed_from_both_missing_sidecars():
     assert PluginInfo(name="catalog-one", catalog_name="weather").unmanaged is False
 
 
+def test_catalog_pin_checks_annotated_tag_objects_and_off_pin_installs(hermes_home: Path):
+    _write_plugin(hermes_home, "tagged")
+    _write_plugin(hermes_home, "off-pin")
+    (hermes_home / "plugins" / ".install-metadata.json").write_text(
+        json.dumps(
+            {
+                name: {
+                    "revision": _SHA_OLD,
+                    "pinned": True,
+                    "catalog": {"name": name, "sha": _SHA_OLD, "pin": pin, "tier": "verified"},
+                }
+                for name, pin in (("tagged", _TAG_OBJECT), ("off-pin", ""))
+            }
+        )
+    )
+    _write_catalog_cache(
+        hermes_home,
+        entries=[{"name": name, "sha": _TAG_OBJECT} for name in ("tagged", "off-pin")],
+        removed=[],
+    )
+
+    c = Collector(hermes_home)
+    try:
+        state = c.collect()
+    finally:
+        c.close()
+
+    plugins = {p.name: p for p in state.skills_memory.plugins}
+    assert plugins["tagged"].catalog_sha == _SHA_OLD
+    assert plugins["tagged"].catalog_pin == _TAG_OBJECT
+    assert plugins["tagged"].catalog_update_available is False
+    assert plugins["tagged"].provenance_drift is False
+    assert plugins["off-pin"].catalog_update_available is True
+    assert plugins["off-pin"].provenance_drift is True
+
+
 def test_collector_flags_update_removed_and_unmanaged(hermes_home: Path):
     _write_plugin(
         hermes_home,
         "weather",
-        sidecar={
-            "catalog_name": "weather",
+        catalog={
+            "name": "weather",
             "repo": "https://git.example.com/weather",
             "sha": _SHA_OLD,
         },
@@ -155,10 +191,10 @@ def test_collector_flags_update_removed_and_unmanaged(hermes_home: Path):
     _write_plugin(
         hermes_home,
         "evil",
-        sidecar={"catalog_name": "evil", "repo": "https://git.example.com/evil", "sha": _SHA_NEW},
+        catalog={"name": "evil", "repo": "https://git.example.com/evil", "sha": _SHA_NEW},
     )
-    _write_plugin(hermes_home, "local-dev", sidecar=None)
-    _write_plugin(hermes_home, "pinned-fresh", sidecar=None, pin=True)
+    _write_plugin(hermes_home, "local-dev")
+    _write_plugin(hermes_home, "pinned-fresh", pin=True)
     _write_catalog_cache(
         hermes_home,
         entries=[
@@ -194,7 +230,7 @@ def test_collector_absent_catalog_cache_is_healthy_and_makes_no_claims(hermes_ho
     _write_plugin(
         hermes_home,
         "weather",
-        sidecar={"catalog_name": "weather", "sha": _SHA_OLD},
+        catalog={"name": "weather", "sha": _SHA_OLD},
     )
 
     c = Collector(hermes_home)
@@ -241,7 +277,7 @@ def test_collector_catalog_drift_failure_keeps_last_good_flags(hermes_home: Path
     _write_plugin(
         hermes_home,
         "weather",
-        sidecar={"catalog_name": "weather", "sha": _SHA_OLD},
+        catalog={"name": "weather", "sha": _SHA_OLD},
     )
     cache_path = _write_catalog_cache(
         hermes_home,
@@ -267,11 +303,40 @@ def test_collector_catalog_drift_failure_keeps_last_good_flags(hermes_home: Path
     assert second.skills_memory.plugin_catalog_update_count == 1
 
 
+def test_catalog_failure_does_not_restore_flags_to_a_plugin_without_its_receipt(
+    hermes_home: Path, tmp_path: Path
+) -> None:
+    _write_plugin(hermes_home, "weather", catalog={"name": "weather", "sha": _SHA_OLD})
+    cache_path = _write_catalog_cache(
+        hermes_home, entries=[{"name": "weather", "sha": _SHA_NEW}], removed=[]
+    )
+    metadata = hermes_home / "plugins" / ".install-metadata.json"
+    marker = hermes_home / "plugins" / "weather" / ".hermes-catalog.json"
+
+    c = Collector(hermes_home)
+    try:
+        assert c.collect().skills_memory.plugins[0].catalog_update_available
+
+        metadata.unlink()
+        marker.write_text(json.dumps({"catalog_name": "weather", "sha": _SHA_OLD}))
+        cache_path.unlink()
+        cache_path.symlink_to(tmp_path / "unavailable-cache.json")
+        (tmp_path / "unavailable-cache.json").write_text("{}")
+        stale = c.collect()
+    finally:
+        c.close()
+
+    assert "plugin_catalog" in stale.health.failed_sources
+    assert stale.skills_memory.plugins[0].unmanaged
+    assert not stale.skills_memory.plugins[0].catalog_update_available
+    assert stale.skills_memory.plugin_catalog_update_count == 0
+
+
 def test_collector_junk_cache_payload_makes_no_update_claims(hermes_home: Path):
     _write_plugin(
         hermes_home,
         "weather",
-        sidecar={"catalog_name": "weather", "sha": _SHA_OLD},
+        catalog={"name": "weather", "sha": _SHA_OLD},
     )
     cache_dir = hermes_home / "cache"
     cache_dir.mkdir(exist_ok=True)
@@ -297,7 +362,7 @@ def test_collector_junk_cache_payload_makes_no_update_claims(hermes_home: Path):
 
 def test_panel_still_reports_a_readable_empty_cache_as_a_match(hermes_home: Path):
     """A cache that parsed and holds nothing is real evidence of no drift."""
-    _write_plugin(hermes_home, "weather", sidecar={"catalog_name": "weather", "sha": _SHA_OLD})
+    _write_plugin(hermes_home, "weather", catalog={"name": "weather", "sha": _SHA_OLD})
     _write_catalog_cache(hermes_home, entries=[], removed=[])
 
     c = Collector(hermes_home)
@@ -316,14 +381,14 @@ def test_panel_shows_catalog_state_column_and_notes(hermes_home: Path):
     _write_plugin(
         hermes_home,
         "weather",
-        sidecar={"catalog_name": "weather", "sha": _SHA_OLD},
+        catalog={"name": "weather", "sha": _SHA_OLD},
     )
     _write_plugin(
         hermes_home,
         "evil",
-        sidecar={"catalog_name": "evil", "sha": _SHA_NEW},
+        catalog={"name": "evil", "sha": _SHA_NEW},
     )
-    _write_plugin(hermes_home, "local-dev", sidecar=None)
+    _write_plugin(hermes_home, "local-dev")
     _write_catalog_cache(
         hermes_home,
         entries=[{"name": "weather", "sha": _SHA_NEW}],
@@ -351,7 +416,7 @@ def test_panel_shows_catalog_state_column_and_notes(hermes_home: Path):
 
 
 def test_panel_notes_absent_catalog_cache(hermes_home: Path):
-    _write_plugin(hermes_home, "weather", sidecar=None)
+    _write_plugin(hermes_home, "weather")
 
     c = Collector(hermes_home)
     try:

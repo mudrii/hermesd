@@ -24,6 +24,11 @@ from hermesd.theme import Theme
 from tests.conftest import create_kanban_db_tables, render_to_str
 
 
+def _create_board(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "board.json").write_text("{}", encoding="utf-8")
+
+
 def test_collect_kanban_discovers_multi_board_summaries(hermes_home: Path):
     root_db = hermes_home / "kanban.db"
     conn = sqlite3.connect(str(root_db))
@@ -38,8 +43,8 @@ def test_collect_kanban_discovers_multi_board_summaries(hermes_home: Path):
     boards_dir = hermes_home / "kanban" / "boards"
     alpha_dir = boards_dir / "alpha"
     beta_dir = boards_dir / "beta"
-    alpha_dir.mkdir(parents=True)
-    beta_dir.mkdir()
+    _create_board(alpha_dir)
+    _create_board(beta_dir)
     (hermes_home / "kanban" / "current").write_text("alpha\n")
 
     for board_dir, task_id in (
@@ -70,7 +75,7 @@ def test_collect_kanban_discovers_multi_board_summaries(hermes_home: Path):
 
 def test_collect_kanban_board_problem_and_block_kind_counts(hermes_home: Path):
     board_dir = hermes_home / "kanban" / "boards" / "alpha"
-    board_dir.mkdir(parents=True)
+    _create_board(board_dir)
     conn = sqlite3.connect(str(board_dir / "kanban.db"))
     create_kanban_db_tables(conn)
     conn.execute("ALTER TABLE tasks ADD COLUMN block_kind TEXT")
@@ -91,10 +96,33 @@ def test_collect_kanban_board_problem_and_block_kind_counts(hermes_home: Path):
     c.close()
 
 
-def test_collect_kanban_stale_claim_counts_use_configured_ttl(hermes_home: Path):
+def test_kanban_block_kind_rollup_is_bounded_and_redacted(hermes_home: Path) -> None:
+    board_dir = hermes_home / "kanban" / "boards" / "alpha"
+    _create_board(board_dir)
+    with contextlib.closing(sqlite3.connect(board_dir / "kanban.db")) as conn:
+        create_kanban_db_tables(conn)
+        conn.execute("ALTER TABLE tasks ADD COLUMN block_kind TEXT")
+        rows = [(f"r{index}", f"kind-{index:02}") for index in range(20)]
+        rows.extend((f"s{index}", "password=FIXTURE_ONLY_SAMPLE") for index in range(3))
+        conn.executemany(
+            "INSERT INTO tasks (id, title, status, created_at, block_kind) "
+            "VALUES (?, 'Fixture', 'blocked', 1, ?)",
+            rows,
+        )
+        conn.commit()
+
+    with contextlib.closing(Collector(hermes_home)) as collector:
+        board = collector.collect().kanban.boards[0]
+
+    assert len(board.block_kind_counts) == 16
+    assert max(board.block_kind_counts.values()) == 3
+    assert "FIXTURE_ONLY_SAMPLE" not in board.model_dump_json()
+
+
+def test_collect_kanban_heartbeat_stays_fresh_after_configured_claim_ttl(hermes_home: Path):
     (hermes_home / "config.yaml").write_text(yaml.dump({"kanban": {"claim_ttl_seconds": 120}}))
     board_dir = hermes_home / "kanban" / "boards" / "beta"
-    board_dir.mkdir(parents=True)
+    _create_board(board_dir)
     stale_heartbeat = int(time.time()) - 180
     conn = sqlite3.connect(str(board_dir / "kanban.db"))
     create_kanban_db_tables(conn)
@@ -112,14 +140,14 @@ def test_collect_kanban_stale_claim_counts_use_configured_ttl(hermes_home: Path)
     assert state.kanban.claim_ttl_seconds == 120
     assert state.kanban.stale_claim_count == 0
     boards = {board.slug: board for board in state.kanban.boards}
-    assert boards["beta"].stale_claim_count == 1
+    assert boards["beta"].stale_claim_count == 0
     c.close()
 
 
 def test_collect_kanban_stale_claims_zero_when_schema_has_no_claim_columns(hermes_home: Path):
     """A pre-claims tasks schema has no stale-claim signal: count is 0."""
     board_dir = hermes_home / "kanban" / "boards" / "alpha"
-    board_dir.mkdir(parents=True)
+    _create_board(board_dir)
     conn = sqlite3.connect(str(board_dir / "kanban.db"))
     conn.execute(
         "CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL, "
@@ -143,7 +171,7 @@ def test_collect_kanban_stale_claims_zero_when_schema_has_no_claim_columns(herme
 
 def test_collect_kanban_stale_claims_counted_with_only_claim_expires_column(hermes_home: Path):
     board_dir = hermes_home / "kanban" / "boards" / "alpha"
-    board_dir.mkdir(parents=True)
+    _create_board(board_dir)
     conn = sqlite3.connect(str(board_dir / "kanban.db"))
     conn.execute(
         "CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL, "
@@ -169,7 +197,7 @@ def test_collect_kanban_stale_claims_counted_with_only_claim_expires_column(herm
 
 def test_collect_kanban_stale_claims_counted_with_only_heartbeat_column(hermes_home: Path):
     board_dir = hermes_home / "kanban" / "boards" / "alpha"
-    board_dir.mkdir(parents=True)
+    _create_board(board_dir)
     now = int(time.time())
     conn = sqlite3.connect(str(board_dir / "kanban.db"))
     conn.execute(
@@ -179,7 +207,7 @@ def test_collect_kanban_stale_claims_counted_with_only_heartbeat_column(hermes_h
     conn.execute(
         "INSERT INTO tasks (id, title, status, created_at, last_heartbeat_at) "
         "VALUES (?, ?, ?, ?, ?)",
-        ("stale-task", "Stale task", "running", 1, now - 600),
+        ("stale-task", "Stale task", "running", 1, now - 3601),
     )
     conn.execute(
         "INSERT INTO tasks (id, title, status, created_at, last_heartbeat_at) "
@@ -200,7 +228,7 @@ def test_collect_kanban_stale_claims_ignore_finished_tasks(hermes_home: Path):
     """Upstream complete_task clears claim_expires but leaves last_heartbeat_at,
     so a finished task's old heartbeat is history, not an abandoned claim."""
     board_dir = hermes_home / "kanban" / "boards" / "alpha"
-    board_dir.mkdir(parents=True)
+    _create_board(board_dir)
     now = int(time.time())
     conn = sqlite3.connect(str(board_dir / "kanban.db"))
     create_kanban_db_tables(conn)
@@ -208,7 +236,7 @@ def test_collect_kanban_stale_claims_ignore_finished_tasks(hermes_home: Path):
         conn.execute(
             "INSERT INTO tasks (id, title, status, created_at, last_heartbeat_at) "
             "VALUES (?, ?, ?, ?, ?)",
-            (task_id, task_id, status, 1, now - 3600),
+            (task_id, task_id, status, 1, now - 3601),
         )
     conn.commit()
     conn.close()
@@ -225,7 +253,7 @@ def test_collect_kanban_stale_claims_ignore_finished_tasks(hermes_home: Path):
 def test_collect_kanban_board_visibility_renders_from_collected_state(hermes_home: Path):
     (hermes_home / "config.yaml").write_text(yaml.dump({"kanban": {"claim_ttl_seconds": 120}}))
     board_dir = hermes_home / "kanban" / "boards" / "alpha"
-    board_dir.mkdir(parents=True)
+    _create_board(board_dir)
     conn = sqlite3.connect(str(board_dir / "kanban.db"))
     create_kanban_db_tables(conn)
     conn.execute("ALTER TABLE tasks ADD COLUMN block_kind TEXT")
@@ -251,7 +279,7 @@ def test_collect_kanban_board_visibility_renders_from_collected_state(hermes_hom
 def test_collect_kanban_preserves_board_when_board_db_corrupts(hermes_home: Path):
     boards_dir = hermes_home / "kanban" / "boards"
     board_dir = boards_dir / "alpha"
-    board_dir.mkdir(parents=True)
+    _create_board(board_dir)
     (hermes_home / "kanban" / "current").write_text("alpha\n")
     db_path = board_dir / "kanban.db"
     conn = sqlite3.connect(str(db_path))
@@ -280,7 +308,7 @@ def test_collect_kanban_preserves_last_good_when_current_board_becomes_unsafe(
     hermes_home: Path, tmp_path: Path
 ):
     board_dir = hermes_home / "kanban" / "boards" / "alpha"
-    board_dir.mkdir(parents=True)
+    _create_board(board_dir)
     current = hermes_home / "kanban" / "current"
     current.write_text("alpha\n")
     conn = sqlite3.connect(str(board_dir / "kanban.db"))
@@ -409,7 +437,7 @@ def test_collect_kanban_sidecar_free_wal_board_reads_without_writing_sidecars(
     assert not db_path.with_name("kanban.db-shm").exists()
 
     board_dir = hermes_home / "kanban" / "boards" / "idle"
-    board_dir.mkdir(parents=True)
+    _create_board(board_dir)
     board_db = board_dir / "kanban.db"
     board_writer = sqlite3.connect(str(board_db))
     create_kanban_db_tables(board_writer)
@@ -445,7 +473,7 @@ def test_collect_kanban_sidecar_free_wal_board_reads_without_writing_sidecars(
 def test_deleted_board_releases_its_wal_snapshot(hermes_home: Path):
     """A board removed from disk must not leave its temp WAL copy behind."""
     board_dir = hermes_home / "kanban" / "boards" / "gone"
-    board_dir.mkdir(parents=True)
+    _create_board(board_dir)
     board_db = board_dir / "kanban.db"
     writer = sqlite3.connect(str(board_db))
     create_kanban_db_tables(writer)
@@ -568,7 +596,8 @@ def test_collect_kanban_ignores_symlinked_db_outside_home(hermes_home: Path, tmp
     c = Collector(hermes_home)
     state = c.collect()
 
-    assert state.kanban.db_present is True
+    assert "kanban" not in state.health.failed_sources
+    assert state.kanban.db_present is False
     assert state.kanban.task_count == 0
     assert state.kanban.active_tasks == []
     c.close()
@@ -622,7 +651,7 @@ def test_collect_kanban_enrichment_renders_from_collected_state(hermes_home: Pat
 def test_kanban_skips_board_db_missing_tasks_table(hermes_home: Path, sample_kanban_db: Path):
     boards_dir = hermes_home / "kanban" / "boards"
     healthy_dir = boards_dir / "healthy"
-    healthy_dir.mkdir(parents=True)
+    _create_board(healthy_dir)
     conn = sqlite3.connect(str(healthy_dir / "kanban.db"))
     create_kanban_db_tables(conn)
     conn.execute(
@@ -633,7 +662,7 @@ def test_kanban_skips_board_db_missing_tasks_table(hermes_home: Path, sample_kan
     conn.close()
 
     broken_dir = boards_dir / "broken"
-    broken_dir.mkdir(parents=True)
+    _create_board(broken_dir)
     # A valid SQLite file with no tasks table -> OperationalError on read.
     sqlite3.connect(str(broken_dir / "kanban.db")).close()
 
@@ -661,7 +690,7 @@ def test_kanban_skips_board_when_wal_snapshot_fails(
 
     boards_dir = hermes_home / "kanban" / "boards"
     healthy_dir = boards_dir / "healthy"
-    healthy_dir.mkdir(parents=True)
+    _create_board(healthy_dir)
     conn = sqlite3.connect(str(healthy_dir / "kanban.db"))
     create_kanban_db_tables(conn)
     conn.execute(
@@ -672,7 +701,7 @@ def test_kanban_skips_board_when_wal_snapshot_fails(
     conn.close()
 
     broken_dir = boards_dir / "broken"
-    broken_dir.mkdir(parents=True)
+    _create_board(broken_dir)
     conn = sqlite3.connect(str(broken_dir / "kanban.db"))
     create_kanban_db_tables(conn)
     conn.commit()
@@ -680,14 +709,14 @@ def test_kanban_skips_board_when_wal_snapshot_fails(
     (broken_dir / "kanban.db-wal").write_bytes(b"wal")
     conn.close()
 
-    real_copy2 = db_module.shutil.copy2
+    real_copy = db_module._copy_regular_file
 
-    def flaky_copy2(src, dst, *args, **kwargs):
+    def flaky_copy(src: Path, dst: Path) -> None:
         if "broken" in str(src):
             raise FileNotFoundError("wal vanished mid-copy")
-        return real_copy2(src, dst, *args, **kwargs)
+        real_copy(src, dst)
 
-    monkeypatch.setattr(db_module.shutil, "copy2", flaky_copy2)
+    monkeypatch.setattr(db_module, "_copy_regular_file", flaky_copy)
 
     c = Collector(hermes_home)
     try:
@@ -884,7 +913,7 @@ def test_stale_claim_count_propagates_pragma_failure():
         create_kanban_db_tables(conn)
         conn.set_authorizer(_PRAGMA_DENYING_AUTHORIZER)
         with pytest.raises(sqlite3.DatabaseError):
-            kanban_module._stale_claim_count_from_tasks(conn, 300, time.time())
+            kanban_module._claim_attention_counts(conn, time.time())
     finally:
         conn.close()
 
@@ -1129,9 +1158,11 @@ def test_collect_kanban_notify_backlog_zero_for_task_without_events(hermes_home:
 
 
 def test_collect_kanban_notify_orphan_profiles(hermes_home: Path):
-    """A sub whose notifier_profile has no profiles/ directory is orphaned;
+    """A sub whose notifier_profile has no live profile is orphaned;
     "default" names the root home upstream and "" names legacy unowned rows."""
-    (hermes_home / "profiles" / "ops").mkdir(parents=True)
+    profile = hermes_home / "profiles" / "ops"
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").write_text("{}\n", encoding="utf-8")
     conn = sqlite3.connect(str(hermes_home / "kanban.db"))
     create_kanban_db_tables(conn)
     _insert_notify_sub(conn, "t1", "discord", notifier_profile="ghost")
@@ -1670,9 +1701,9 @@ def test_kanban_db_wal_is_copied_once_per_refresh(
     copies: list[Path] = []
     original = sqlite_util_module.snapshot_wal_database
 
-    def counting(source: Path, *, prefix: str):
+    def counting(source: Path, **kwargs):
         copies.append(source)
-        return original(source, prefix=prefix)
+        return original(source, **kwargs)
 
     monkeypatch.setattr(sqlite_util_module, "snapshot_wal_database", counting)
     try:

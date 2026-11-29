@@ -26,9 +26,10 @@ def _write_plugin(home: Path, name: str, *, catalog_sha: str | None = None) -> N
     plugin_dir.mkdir(parents=True, exist_ok=True)
     (plugin_dir / "plugin.yaml").write_text(f"name: {name}\nversion: 1.0.0\n")
     if catalog_sha is not None:
-        (plugin_dir / ".hermes-catalog.json").write_text(
-            json.dumps({"catalog_name": name, "sha": catalog_sha})
-        )
+        metadata = plugin_dir.parent / ".install-metadata.json"
+        receipt = json.loads(metadata.read_text()) if metadata.exists() else {}
+        receipt[name] = {"catalog": {"name": name, "sha": catalog_sha}}
+        metadata.write_text(json.dumps(receipt))
 
 
 def test_plugin_catalog_failure_keeps_the_fresh_plugin_inventory(
@@ -135,7 +136,7 @@ def test_an_unreadable_state_db_connection_raises_the_whole_readout() -> None:
     conn = sqlite3.connect(":memory:")
     conn.close()
     with pytest.raises(sqlite3.ProgrammingError):
-        _state_db_readout(conn)
+        _state_db_readout(conn, now=0)
 
 
 def test_a_failed_state_db_readout_is_attempted_once_per_pass(
@@ -303,30 +304,29 @@ def test_moa_trace_scan_is_bounded(hermes_home: Path) -> None:
     assert state.operations.moa_trace_count == _BOUNDED_SCAN_LIMIT
 
 
-def test_moa_trace_vanishing_mid_scan_does_not_fail_operations(
+def test_moa_trace_vanishing_mid_scan_does_not_fail_trace_collection(
     hermes_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A trace deleted between the listing and the newest-file stat is skipped."""
+    """A trace deleted between the listing and its metadata read is skipped."""
     traces = hermes_home / "moa-traces"
     traces.mkdir()
     (traces / "sess_real.jsonl").write_text('{"event": "aggregate"}\n')
     (traces / "sess_ghost.jsonl").write_text("{}\n")
-    real_is_file = Path.is_file
+    real_lstat = Path.lstat
 
-    def racing_is_file(self: Path) -> bool:
-        present = real_is_file(self)
-        if self.name == "sess_ghost.jsonl" and present:
-            self.unlink()
-        return present
+    def racing_lstat(self: Path) -> os.stat_result:
+        if self.name == "sess_ghost.jsonl":
+            self.unlink(missing_ok=True)
+        return real_lstat(self)
 
-    monkeypatch.setattr(Path, "is_file", racing_is_file)
+    monkeypatch.setattr(Path, "lstat", racing_lstat)
     c = Collector(hermes_home)
     try:
         state = c.collect()
     finally:
         c.close()
 
-    assert "operations" not in state.health.failed_sources
+    assert "moa_traces" not in state.health.failed_sources
     assert state.operations.moa_trace_newest_session_id == "sess_real"
 
 

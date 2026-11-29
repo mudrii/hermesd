@@ -1107,13 +1107,22 @@ def test_build_header_shows_hermesd_version(populated_hermes_home: Path):
 
 
 def test_build_header_fits_narrow_console(populated_hermes_home: Path):
+    """Given narrow terminals, the header drops the emblem only when needed to keep full version."""
+    full_brand_width = cell_len(f" ⚕ hermesd {__version__}")
     app = DashboardApp(populated_hermes_home, refresh_rate=5)
-    app._console = Console(width=20, height=24, force_terminal=True)
-    header = app._build_header(app._state)
+    try:
+        app._console = Console(width=full_brand_width - 1, height=24, force_terminal=True)
+        narrow = app._build_header(app._state)
+        assert cell_len(narrow.plain) == app._console.width
+        assert f"hermesd {__version__}" in narrow.plain
+        assert "⚕" not in narrow.plain
 
-    assert cell_len(header.plain) == app._console.width
-    assert f"hermesd {__version__}" in header.plain
-    app.close()
+        app._console = Console(width=full_brand_width, height=24, force_terminal=True)
+        exact = app._build_header(app._state)
+        assert cell_len(exact.plain) == app._console.width
+        assert f" ⚕ hermesd {__version__}" in exact.plain
+    finally:
+        app.close()
 
 
 def test_app_refreshes_theme_when_skin_changes(populated_hermes_home: Path):

@@ -39,3 +39,31 @@ def test_hermes_paths_rejects_symlinked_profiles_root_escaping_home(hermes_home:
 
     with pytest.raises(ValueError, match="Invalid profiles directory"):
         HermesPaths(hermes_home, profile_name="coding")
+
+
+def test_hermes_paths_rejects_sibling_profile_symlink_and_self_link(hermes_home: Path):
+    """A profile symlink to another profile or to profiles/ itself must be rejected."""
+    profiles_dir = hermes_home / "profiles"
+    (profiles_dir / "prod").mkdir(parents=True)
+    (profiles_dir / "coding").symlink_to(profiles_dir / "prod", target_is_directory=True)
+    (profiles_dir / "dot").symlink_to(profiles_dir, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="Invalid profile name 'coding'"):
+        HermesPaths(hermes_home, profile_name="coding")
+    with pytest.raises(ValueError, match="Invalid profile name 'dot'"):
+        HermesPaths(hermes_home, profile_name="dot")
+
+
+def test_hermes_paths_rejects_post_init_sibling_symlink_swap(hermes_home: Path):
+    profiles_dir = hermes_home / "profiles"
+    coding = profiles_dir / "coding"
+    prod = profiles_dir / "prod"
+    coding.mkdir(parents=True)
+    prod.mkdir(parents=True)
+    paths = HermesPaths(hermes_home, profile_name="coding")
+
+    coding.rmdir()
+    coding.symlink_to(prod, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="escaped profiles directory"):
+        paths.profile_path("state.db")

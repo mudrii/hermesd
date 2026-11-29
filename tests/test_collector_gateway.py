@@ -77,7 +77,7 @@ def test_collect_gateway_lifecycle_drain_and_served_profiles(hermes_home: Path):
     (hermes_home / ".drain_request.json").write_text(
         json.dumps(
             {
-                "requested_at": "2026-07-10T10:00:00Z",
+                "requested_at": datetime.now(UTC).isoformat(),
                 "principal": "nas",
                 "suppress_notification": True,
             }
@@ -100,7 +100,19 @@ def test_collect_gateway_lifecycle_drain_and_served_profiles(hermes_home: Path):
     c.close()
 
 
-def test_collect_gateway_derives_relay_only_from_connected_platforms(hermes_home: Path):
+@pytest.mark.parametrize(
+    ("platform", "relay_only"),
+    [
+        ("relay", True),
+        ("raft", False),
+        ("photon", False),
+        ("imessage", False),
+        ("api_server", True),
+    ],
+)
+def test_collect_gateway_derives_relay_only_from_connected_platforms(
+    hermes_home: Path, platform: str, relay_only: bool
+):
     (hermes_home / "config.yaml").write_text(
         yaml.dump({"scale_to_zero": {"idle_timeout_minutes": 10}})
     )
@@ -109,7 +121,7 @@ def test_collect_gateway_derives_relay_only_from_connected_platforms(hermes_home
             {
                 "pid": 12345,
                 "gateway_state": "running",
-                "platforms": {"raft": {"state": "connected"}},
+                "platforms": {platform: {"state": "connected"}},
             }
         )
     )
@@ -118,7 +130,7 @@ def test_collect_gateway_derives_relay_only_from_connected_platforms(hermes_home
     state = c.collect()
 
     assert state.gateway.scale_to_zero_idle_timeout_minutes == 10
-    assert state.gateway.scale_to_zero_relay_only is True
+    assert state.gateway.scale_to_zero_relay_only is relay_only
     c.close()
 
 
@@ -240,7 +252,8 @@ def test_collect_gateway_channel_visibility_renders_from_collected_state(hermes_
     state = c.collect()
     text = render_to_str(render_panel(1, state, Theme(), detail=True), width=120, no_color=True)
 
-    assert "Scale-to-zero: 10m idle relay-only" in text
+    assert "Scale-to-zero: 10m idle" in text
+    assert "relay-only" not in text
     assert "Served Profiles" in text
     assert "root" in text
     assert "1 stale" in text
@@ -3127,14 +3140,16 @@ def test_exit_diag_tag_is_redacted(hermes_home: Path):
     _write_gateway_state(hermes_home)
     logs = hermes_home / "logs"
     logs.mkdir(exist_ok=True)
+    credential = "PRIVATE_EXIT_DIAG_CREDENTIAL"
     (logs / "gateway-exit-diag.log").write_text(
-        json.dumps({"ts": _iso(NOW - 45), "tag": "https://user:tok@example.com/pull/7"}) + "\n"
+        json.dumps({"ts": _iso(NOW - 45), "tag": f"https://user:{credential}@example.com/pull/7"})
+        + "\n"
     )
 
     gateway = _collect(hermes_home).gateway
 
     assert gateway.exit_diag_last_tag == "https://[REDACTED]@example.com/pull/7"
-    assert "tok" not in json.dumps(gateway.model_dump(mode="json"))
+    assert credential not in json.dumps(gateway.model_dump(mode="json"))
 
 
 def test_forensic_companion_files_reported_when_present(hermes_home: Path):

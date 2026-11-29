@@ -9,6 +9,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 
 from hermesd.collect.common import _open_regular_file, _path_resolves_under
@@ -31,17 +32,22 @@ _LOG_TAIL_LINES = 20
 _ERROR_LOG_TAIL_LINES = 10
 
 
+_LOG_DIR_SCAN_LIMIT = 500
+
+
 def _latest_log_mtime(logs_dir: Path) -> float | None:
-    if not logs_dir.is_dir():
+    try:
+        with os.scandir(logs_dir) as entries:
+            mtimes: list[float] = []
+            for entry in islice(entries, _LOG_DIR_SCAN_LIMIT):
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    mtimes.append(entry.stat(follow_symlinks=False).st_mtime)
+                except OSError:
+                    continue
+    except OSError:
         return None
-    mtimes = []
-    for path in logs_dir.iterdir():
-        if not path.is_file():
-            continue
-        try:
-            mtimes.append(path.stat().st_mtime)
-        except OSError:
-            continue
     if not mtimes:
         return None
     return max(mtimes)
@@ -66,6 +72,7 @@ _LOG_HEALTH_MAX_CARRY_BYTES = 64 * 1024
 _LOG_HEALTH_WINDOW_SECONDS = 24 * 3600.0
 _LOG_HEALTH_HOUR_SECONDS = 3600.0
 _LOG_HEALTH_MAX_SIGNATURES = 256
+_LOG_HEALTH_MAX_EVENTS_PER_BUCKET = 20_000
 _LOG_HEALTH_TOP = 5
 _LOG_HEALTH_SIGNATURE_CHARS = 120
 
@@ -78,14 +85,15 @@ _MCP_BANNER = re.compile(
 # ``mcp_stdio_watchdog.py`` (``tools/mcp_death_supervisor.py:17``) rejecting
 # ``--create-time``, or its successor ``mcp_death_supervisor.py`` (``:177-187``).
 _MCP_SUPERVISOR_ERROR = re.compile(
-    r"^(?:mcp_stdio_watchdog|mcp_death_supervisor)\.py: error: (.{0,200})$"
+    r"^(?:(?:(?:mcp_stdio_watchdog|mcp_death_supervisor|process_identity)\.py"
+    r"|process_supervisor\.sh): error: |hermes process supervisor: ).{0,200}$"
 )
 # ``logging``'s asctime shape, which ``hermes_cli/stderr_timestamp.py:19-30``
 # prefixes onto every gateway stderr line it does not already find stamped.
 _ASCTIME_PREFIX = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d{3}(?: |$)")
 _LOGGER_ERROR = re.compile(r"^(?:ERROR|CRITICAL) ([\w.\-]{1,128}): (.{1,2000})$")
 _EXCEPTION_LINE = re.compile(
-    r"^([A-Za-z_][\w.]{0,127}(?:Error|Exception|Exit|Interrupt)): (.{0,2000})$"
+    r"^([A-Za-z_][\w.]{0,127}(?:Error|Exception|Exit|Interrupt))(?:: (.{0,2000}))?$"
 )
 # pnpm's lifecycle failure line, both of the shapes it prints.
 _WORKSPACE_CRASH = re.compile(r"ELIFECYCLE\]?\s{1,4}Command failed")
@@ -105,9 +113,9 @@ def _local_stamp_epoch(stamp: str) -> float | None:
 
 
 def _error_signature(text: str) -> str:
-    """A stable, redacted signature: numbers and hex ids collapsed to ``N``."""
-    collapsed = _SIGNATURE_NUMBER.sub("N", " ".join(text.split()))
-    return _redact_secret_text(collapsed)[:_LOG_HEALTH_SIGNATURE_CHARS]
+    """A stable, redacted signature: secrets redacted first, then numbers/hex collapsed to ``N``."""
+    redacted = _redact_secret_text(" ".join(text[:4096].split()))
+    return _SIGNATURE_NUMBER.sub("N", redacted)[:_LOG_HEALTH_SIGNATURE_CHARS]
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,10 +152,13 @@ class IncrementalLogScanner:
         self._now = 0.0
         self._live = False
         self._skip_partial = False
-        self._events: dict[str, deque[float]] = {key: deque() for key, _ in spec.counters}
+        self._events: dict[str, deque[float]] = {
+            key: deque(maxlen=_LOG_HEALTH_MAX_EVENTS_PER_BUCKET) for key, _ in spec.counters
+        }
         self._undated: dict[str, int] = dict.fromkeys(self._events, 0)
         self._signatures: dict[str, deque[float]] = {}
         self._signature_undated: dict[str, int] = {}
+        self._out_of_order = False
 
     # -- parsing helpers used by the per-stream parsers ---------------------
 
@@ -167,9 +178,15 @@ class IncrementalLogScanner:
                 self._remember_signature(signature)
                 self._signature_undated[signature] = self._signature_undated.get(signature, 0) + 1
             return
-        self._events[key].append(when)
+        bucket = self._events[key]
+        if bucket and when < bucket[-1]:
+            self._out_of_order = True
+        bucket.append(when)
         if signature:
-            self._remember_signature(signature).append(when)
+            sig_bucket = self._remember_signature(signature)
+            if sig_bucket and when < sig_bucket[-1]:
+                self._out_of_order = True
+            sig_bucket.append(when)
 
     def _remember_signature(self, signature: str) -> deque[float]:
         events = self._signatures.get(signature)
@@ -181,7 +198,7 @@ class IncrementalLogScanner:
                 )
                 del self._signatures[stalest]
                 self._signature_undated.pop(stalest, None)
-            events = self._signatures[signature] = deque()
+            events = self._signatures[signature] = deque(maxlen=_LOG_HEALTH_MAX_EVENTS_PER_BUCKET)
         return events
 
     # -- scanning -----------------------------------------------------------
@@ -233,15 +250,21 @@ class IncrementalLogScanner:
         data = self._carry + chunk
         cut = data.rfind(b"\n")
         if cut < 0:
-            self._carry = data if len(data) <= _LOG_HEALTH_MAX_CARRY_BYTES else b""
+            if len(data) <= _LOG_HEALTH_MAX_CARRY_BYTES:
+                self._carry = data
+            else:
+                self._carry = b""
+                self._skip_partial = True
             return
-        self._carry = data[cut + 1 :]
-        if len(self._carry) > _LOG_HEALTH_MAX_CARRY_BYTES:
-            self._carry = b""
+        next_carry = data[cut + 1 :]
+        dropped_tail = len(next_carry) > _LOG_HEALTH_MAX_CARRY_BYTES
+        self._carry = b"" if dropped_tail else next_carry
         lines = data[:cut].decode("utf-8", errors="replace").split("\n")
         if self._skip_partial:
             lines = lines[1:]
             self._skip_partial = False
+        if dropped_tail:
+            self._skip_partial = True
         parse = self.spec.parse
         for line in lines:
             if line:
@@ -249,6 +272,19 @@ class IncrementalLogScanner:
 
     def _prune(self, now: float) -> None:
         cutoff = now - _LOG_HEALTH_WINDOW_SECONDS
+        if self._out_of_order:
+            for key, events in list(self._events.items()):
+                self._events[key] = deque(
+                    sorted(when for when in events if when >= cutoff),
+                    maxlen=_LOG_HEALTH_MAX_EVENTS_PER_BUCKET,
+                )
+            for sig, events in list(self._signatures.items()):
+                self._signatures[sig] = deque(
+                    sorted(when for when in events if when >= cutoff),
+                    maxlen=_LOG_HEALTH_MAX_EVENTS_PER_BUCKET,
+                )
+            self._out_of_order = False
+            return
         for events in (*self._events.values(), *self._signatures.values()):
             while events and events[0] < cutoff:
                 events.popleft()
@@ -299,9 +335,14 @@ def _parse_mcp_stderr(scanner: IncrementalLogScanner, line: str) -> None:
         match = _MCP_BANNER.match(line)
         if match:
             scanner.note_stamp(match.group(1))
-            scanner.record("mcp_server_starts", match.group(2))
+            scanner.record(
+                "mcp_server_starts",
+                _redact_secret_text(" ".join(match.group(2).split()))[:_LOG_HEALTH_SIGNATURE_CHARS],
+            )
         return
-    if "_" in line and ".py: error:" in line and _MCP_SUPERVISOR_ERROR.match(line):
+    if (
+        line.startswith("hermes process supervisor: ") or ("_" in line and ": error:" in line)
+    ) and _MCP_SUPERVISOR_ERROR.match(line):
         scanner.record("mcp_supervisor_arg_errors")
 
 
@@ -319,12 +360,14 @@ def _parse_gateway_error(scanner: IncrementalLogScanner, line: str) -> None:
                 "gateway_errors", _error_signature(f"{logged.group(1)}: {logged.group(2)}")
             )
         return
-    if ": " in content and ("Error" in content or "Exception" in content):
+    if any(token in content for token in ("Error", "Exception", "Exit", "Interrupt")) and (
+        ": " in content or content.endswith(("Error", "Exception", "Exit", "Interrupt"))
+    ):
         raised = _EXCEPTION_LINE.match(content)
         if raised:
-            scanner.record(
-                "gateway_errors", _error_signature(f"{raised.group(1)}: {raised.group(2)}")
-            )
+            detail = raised.group(2)
+            text = f"{raised.group(1)}: {detail}" if detail is not None else raised.group(1)
+            scanner.record("gateway_errors", _error_signature(text))
 
 
 def _parse_workspace(scanner: IncrementalLogScanner, line: str) -> None:

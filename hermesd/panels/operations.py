@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import rich.box
 from rich.console import Group, RenderableType
 from rich.panel import Panel
@@ -29,10 +31,18 @@ from hermesd.models import (
     ProcessReceiptsState,
     RuntimeStatus,
     StateSnapshotSummary,
+    WorkerIdentity,
     checkpoint_prune_overdue_after,
 )
+from hermesd.panels.formatting import (
+    CompactPanelBody,
+    fmt_age_seconds,
+    fmt_bytes,
+    sanitize_single_line_text,
+    sanitize_terminal_text,
+    truncate_terminal_text,
+)
 from hermesd.panels.formatting import escape_terminal_text as escape
-from hermesd.panels.formatting import fmt_age_seconds, sanitize_terminal_text
 from hermesd.panels.logs import log_health_summary
 from hermesd.theme import Theme
 
@@ -55,8 +65,8 @@ _HOSTED_ROOM_NOTE_LINES = (
     "actors, revoked-grant scope keys and the hosted_room_policy_transcript* tables are never",
     "selected. Only counts, ids, names, timestamps, epochs, revisions, event bytes and the",
     "closed event-kind vocabulary leave the file.",
-    "ROOT-scoped: <root>/shared-state.db is authoritative even under --profile; hermesd",
-    "never reads the legacy hosted_room* tables in state.db for this section.",
+    "Dual-store (WA-19): reads live gateway-hosted rooms from <profile>/state.db and",
+    "standalone/RoomLink rooms from <root>/shared-state.db (excluding handed-off/fenced rows).",
     f"Upstream ceilings: {MAX_ACTIVE_HOSTED_ROOMS} active rooms, "
     f"{MAX_DISBANDED_HOSTED_ROOM_TOMBSTONES} disbanded tombstones retained "
     f"{HOSTED_ROOM_DISBANDED_RETENTION_SECONDS // 86400} days, "
@@ -117,7 +127,7 @@ def estop_banner(runtime: RuntimeStatus) -> str:
     """One-line ESTOP banner, terminal-sanitized (plain text, never markup)."""
     label = "⏸ PAUSED (ESTOP)"
     if runtime.estop_reason:
-        label = f"{label}: {sanitize_terminal_text(runtime.estop_reason)}"
+        label = f"{label}: {sanitize_single_line_text(runtime.estop_reason)}"
     if runtime.estop_age_seconds is not None:
         label = f"{label}, since {fmt_age_seconds(runtime.estop_age_seconds)} ago"
     return label
@@ -132,19 +142,30 @@ def render_operations(state: DashboardState, theme: Theme, detail: bool = False)
 def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     ops = state.operations
     model_count = sum(cache.model_count for cache in ops.model_caches)
-    lines = Text()
+    lines = Text(no_wrap=True, overflow="ellipsis")
     if state.runtime.estop_engaged:
         lines.append(f"  {estop_banner(state.runtime)}\n", style=f"bold {theme.ui_error}")
+    if alerts := _compact_alerts(state):
+        lines.append(f"  ⚠ {alerts[0]}\n", style=theme.ui_warn)
+        if len(alerts) > 1:
+            lines.append(f"  +{len(alerts) - 1} more alerts\n", style=theme.ui_warn)
+    if backups := ops.db_recovery.pre_update_emergency_backup_count:
+        lines.append(f"  Pre-update backups: {backups}\n", style=theme.ui_warn)
     lines.append("  Dashboard: ", style=theme.ui_label)
     lines.append(f"{ops.dashboard_process_count} proc\n", style=theme.banner_text)
     lines.append("  Model Caches: ", style=theme.ui_label)
     lines.append(f"{len(ops.model_caches)} files  {model_count} models\n", style=theme.banner_text)
     lines.append("  PR Monitors: ", style=theme.ui_label)
-    lines.append(f"{len(ops.pr_monitors)}\n", style=theme.banner_text)
+    lines.append(str(len(ops.pr_monitors)), style=theme.banner_text)
+    if ops.pr_monitor_scan_incomplete:
+        lines.append(" (incomplete)", style=theme.ui_warn)
+    lines.append("\n")
     lines.append("  Projects: ", style=theme.ui_label)
     lines.append(f"{ops.project_count}\n", style=theme.banner_text)
     lines.append("  MoA Traces: ", style=theme.ui_label)
     lines.append(str(ops.moa_trace_count), style=theme.banner_text)
+    if ops.moa_trace_scan_status != "complete":
+        lines.append(f" ({ops.moa_trace_scan_status})", style=theme.ui_warn)
     lines.append("\n")
     delegation_line = _delegation_summary_line(ops)
     if delegation_line:
@@ -182,7 +203,12 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
         lines.append(f"{ops.blocked_script_count}\n", style=theme.ui_warn)
     if ops.pending_action_total:
         oldest = max(
-            (entry.oldest_age_seconds or 0.0 for entry in ops.pending_actions), default=None
+            (
+                entry.oldest_age_seconds
+                for entry in ops.pending_actions
+                if entry.oldest_age_seconds is not None
+            ),
+            default=None,
         )
         lines.append("  Pending review: ", style=theme.ui_label)
         lines.append(
@@ -221,8 +247,24 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
         )
     else:
         lines.append("no ledger", style=theme.banner_dim)
+    short = []
+    summary = []
+    if alerts:
+        staging = ops.db_recovery.pre_update_emergency_abandoned_staging_count
+        short.append(f"Staging {staging}" if staging else alerts[0])
+        if len(alerts) > 1:
+            short.append(f"+{len(alerts) - 1} alerts")
+        summary.append(f"⚠{len(alerts)}")
+    if backups:
+        short.append(f"Backups {backups}")
+        summary.append(f"{backups} {'backup' if backups == 1 else 'backups'}")
     return Panel(
-        lines,
+        CompactPanelBody(
+            lines,
+            Text(" · ".join(short), style=theme.ui_warn, no_wrap=True, overflow="ellipsis"),
+            Text(" · ".join(summary), style=theme.ui_warn, no_wrap=True, overflow="ellipsis"),
+            full_height=4,
+        ),
         title=f"[{theme.panel_title_style}]\\[12] Operations[/]",
         title_align="left",
         border_style=theme.panel_border_style,
@@ -231,9 +273,39 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     )
 
 
+def _compact_alerts(state: DashboardState) -> list[str]:
+    ops = state.operations
+    abandoned = ops.db_recovery.pre_update_emergency_abandoned_staging_count
+    files = "file" if abandoned == 1 else "files"
+    return [
+        label
+        for condition, label in (
+            (abandoned, f"Pre-update staging: {abandoned} abandoned {files}"),
+            (ops.state_db_fts_stale, "stale State DB search index"),
+            (ops.package_manager.scratch_prune_stuck, "scratch prune stuck"),
+            (ops.package_manager.tools_facts_corrupt, "tool facts corrupt"),
+            (ops.fleet_relay.corrupt_connections_backup_count, "corrupt connection backups"),
+            (ops.fleet_relay.live_delivery_failed_count, "Bot delivery failures"),
+            (ops.local_runtime.refused_model_count, "local runtime refusals"),
+            (ops.process_marker_crash or ops.process_marker_watchdog, "process exits"),
+            (ops.subagent_timeout_log_count, "subagent timeouts"),
+            (
+                ops.response_unsettled_key_count,
+                f"Response keys: {ops.response_unsettled_key_count} unsettled",
+            ),
+            (ops.pr_monitor_scan_incomplete, "PR monitor scan incomplete"),
+            (
+                ops.moa_trace_scan_status != "complete",
+                f"MoA trace scan {ops.moa_trace_scan_status}",
+            ),
+        )
+        if condition
+    ]
+
+
 def _render_detail(state: DashboardState, theme: Theme) -> Panel:
     ops = state.operations
-    no_artifacts = _has_no_artifacts(ops)
+    no_artifacts = _has_no_artifacts(ops, state)
     sections: list[RenderableType] = []
     if state.runtime.estop_engaged:
         sections.append(Text(f"  {estop_banner(state.runtime)}", style=f"bold {theme.ui_error}"))
@@ -244,9 +316,12 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
         sections.append(_heading("Model Caches", theme))
         sections.append(_model_caches_table(ops, theme, now=state.collected_at))
 
-    if ops.pr_monitors:
+    if ops.pr_monitors or ops.pr_monitor_scan_incomplete:
         sections.append(_heading("PR Monitors", theme))
-        sections.append(_pr_monitors_table(ops, theme))
+        if ops.pr_monitor_scan_incomplete:
+            sections.append(_note(("PR monitor scan incomplete",), theme))
+        if ops.pr_monitors:
+            sections.append(_pr_monitors_table(ops, theme))
 
     if ops.verification_db_present:
         sections.extend(_verification_sections(ops, theme))
@@ -271,6 +346,32 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
         sections.append(_heading("Live Delegation Transcripts", theme))
         sections.extend(_live_manifest_sections(ops, theme))
         sections.append(_note(_LIVE_MANIFEST_NOTE_LINES, theme))
+
+    auth = state.session_coordination.authority
+    if auth.present and (
+        auth.workers_active
+        or auth.workers_unknown
+        or auth.worker_outbox_count
+        or auth.subagent_total
+    ):
+        sections.append(_heading("Managed Workers & Outboxes", theme))
+        wtable = Table(box=None, show_header=False, padding=(0, 2))
+        wtable.add_column("Key", style=theme.ui_label)
+        wtable.add_column("Value", style=theme.banner_text)
+        wtable.add_row(
+            "Workers",
+            f"{auth.workers_active} active · {auth.workers_unknown} unknown · "
+            f"{auth.worker_receipt_count} receipts",
+        )
+        if auth.worker_outbox_count:
+            wtable.add_row("Outboxes", f"{auth.worker_outbox_count} pending file(s)")
+        if auth.subagent_total:
+            wtable.add_row(
+                "Resumable Subagents",
+                f"{auth.subagent_total} total · {auth.subagent_pinned_count} pinned · "
+                f"{auth.subagent_expired_count} expired",
+            )
+        sections.append(wtable)
 
     # Stated whenever the panel has anything else to show: an absent receipt
     # store is the normal case on a quiet machine, not a failure. On a machine
@@ -307,7 +408,11 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
     # Recovery evidence sits beside the State DB section because it describes
     # artifacts of that same file. Rendered whenever there is a database to have
     # left them, so "no ledger" is stated rather than silently omitted.
-    if ops.db_recovery.artifacts_present or ops.state_db_size_bytes:
+    if (
+        ops.db_recovery.artifacts_present
+        or ops.db_recovery.pre_update_emergency_backup_count
+        or ops.state_db_size_bytes
+    ):
         sections.extend(_recovery_section(ops.db_recovery, theme))
 
     if ops.moa_trace_count:
@@ -326,6 +431,178 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
     if ops.api_runs.db_present:
         sections.extend(_api_run_sections(ops.api_runs, theme))
 
+    if (
+        ops.process_marker_running
+        or ops.process_marker_killed
+        or ops.process_marker_crash
+        or ops.process_marker_watchdog
+    ):
+        sections.append(_heading("Process Exit Markers", theme))
+        mtable = Table(box=None, show_header=False, padding=(0, 2))
+        mtable.add_column("Key", style=theme.ui_label)
+        mtable.add_column("Value", style=theme.banner_text)
+        mtable.add_row(
+            "Markers",
+            f"{ops.process_marker_running} running · {ops.process_marker_killed} killed · "
+            f"{ops.process_marker_crash} crash · {ops.process_marker_watchdog} watchdog",
+        )
+        sections.append(mtable)
+
+    fleet = ops.fleet_relay
+    if fleet.connections_present or fleet.relay_present or fleet.live_delivery_present:
+        sections.append(_heading("Fleet & Bot Relay", theme))
+        ftable = Table(box=None, show_header=False, padding=(0, 2))
+        ftable.add_column("Key", style=theme.ui_label)
+        ftable.add_column("Value", style=theme.banner_text)
+        if fleet.connections_present:
+            ftable.add_row(
+                "Connections",
+                f"{fleet.connection_count} saved ({fleet.remote_connection_count} remote · "
+                f"{fleet.quarantined_connection_count} quarantined · "
+                f"{fleet.corrupt_connections_backup_count} corrupt backups)",
+            )
+            if fleet.launch_mode:
+                ftable.add_row("Launch Mode", escape(sanitize_terminal_text(fleet.launch_mode)))
+            for conn in fleet.connections[:8]:
+                token_label = "token available" if conn.token_set else "no Agent token"
+                headers = ", ".join(sanitize_terminal_text(name) for name in conn.header_names)
+                endpoint = sanitize_terminal_text(
+                    f"{conn.kind} {conn.auth_mode} {conn.url}"
+                ).strip()
+                ftable.add_row(
+                    f"  {escape(conn.label or conn.id)}",
+                    escape(
+                        f"{endpoint} · {token_label}" + (f" · headers {headers}" if headers else "")
+                    ),
+                )
+            if fleet.connection_count > 8:
+                ftable.add_row("Connection List", _truncation_label(8, fleet.connection_count))
+        if fleet.relay_present:
+            ftable.add_row(
+                "Bot Relay",
+                f"roster {fleet.roster_online}/{fleet.roster_total} online · "
+                f"outbox {fleet.outbox_count} · claimed {fleet.claimed_count} · "
+                f"replies {fleet.replies_count}",
+            )
+            ages = [
+                f"{label} {fmt_age_seconds(age)}"
+                for label, age in (
+                    ("roster", fleet.roster_age_seconds),
+                    ("oldest outbox", fleet.oldest_outbox_age_seconds),
+                    ("oldest claim", fleet.oldest_claimed_age_seconds),
+                )
+                if age is not None
+            ]
+            if ages:
+                ftable.add_row("Relay Ages", " · ".join(ages))
+        if fleet.live_delivery_present:
+            ftable.add_row(
+                "Bot Live Delivery",
+                f"{fleet.live_delivery_pending_count} pending · "
+                f"{fleet.live_delivery_failed_count} failed",
+            )
+            if fleet.live_delivery_oldest_pending_age_seconds is not None:
+                ftable.add_row(
+                    "Oldest Pending",
+                    fmt_age_seconds(fleet.live_delivery_oldest_pending_age_seconds),
+                )
+            if fleet.live_delivery_status_counts:
+                states = " · ".join(
+                    f"{count} {sanitize_terminal_text(status)}"
+                    for status, count in sorted(fleet.live_delivery_status_counts.items())
+                )
+                ftable.add_row("Delivery States", escape(states))
+        sections.append(ftable)
+
+    lr = ops.local_runtime
+    if lr.present:
+        sections.append(_heading("Managed Local Runtime (llama.cpp)", theme))
+        ltable = Table(box=None, show_header=False, padding=(0, 2))
+        ltable.add_column("Key", style=theme.ui_label)
+        ltable.add_column("Value", style=theme.banner_text)
+        if lr.server_running:
+            status_str = f"running (pid {lr.server_pid}, port {lr.server_port})"
+        elif lr.server_identity is WorkerIdentity.UNVERIFIED:
+            status_str = f"unverified (pid {lr.server_pid})"
+        else:
+            status_str = "stopped" if lr.server_pid or lr.server_port else "inactive"
+        ltable.add_row("Server", status_str)
+        if lr.server_base_url:
+            ltable.add_row("Endpoint", escape(sanitize_terminal_text(lr.server_base_url)))
+        if lr.config_enabled or lr.config_models_max:
+            enabled = "enabled" if lr.config_enabled else "disabled"
+            limit = f" · {lr.config_models_max} models max" if lr.config_models_max else ""
+            ltable.add_row("Config", f"{enabled}{limit}")
+        if lr.presets:
+            ltable.add_row(
+                "Presets",
+                f"{len(lr.presets)} model(s) · {lr.spilled_model_count} spilled · "
+                f"{lr.refused_model_count} refused · {lr.window_override_count} override(s)",
+            )
+            decisions = [item for item in lr.presets if item.refusal or item.spilled]
+            for item in decisions[:8]:
+                status = sanitize_terminal_text(item.refusal) if item.refusal else "spilled"
+                window = f"{item.window:,} tokens · " if item.window else ""
+                ltable.add_row(
+                    escape(sanitize_terminal_text(item.model_id)), escape(window + status)
+                )
+            if len(decisions) > 8:
+                ltable.add_row("Preset Decisions", _truncation_label(8, len(decisions)))
+        if lr.gguf_file_count or lr.gguf_total_bytes or lr.gguf_truncated:
+            prefix = "≥" if lr.gguf_truncated else ""
+            ltable.add_row(
+                "GGUF Inventory",
+                f"{prefix}{lr.gguf_model_count} complete model(s) · "
+                f"{prefix}{lr.gguf_file_count} file(s) · "
+                f"{_approx_size(lr.gguf_total_bytes, lr.gguf_truncated)}",
+            )
+        sections.append(ltable)
+
+    pm = ops.package_manager
+    if pm.present:
+        sections.append(_heading("Package Manager & Hygiene", theme))
+        ptable = Table(box=None, show_header=False, padding=(0, 2))
+        ptable.add_column("Key", style=theme.ui_label)
+        ptable.add_column("Value", style=theme.banner_text)
+        if pm.tools_facts_present or pm.tools_facts_corrupt:
+            corrupt = " · ⚠ facts.corrupt present" if pm.tools_facts_corrupt else ""
+            ptable.add_row("Tool Facts", f"{pm.tools_facts_count} tool(s){corrupt}")
+        if pm.install_count or pm.env_count:
+            ptable.add_row(
+                "Installs & Envs",
+                f"{pm.install_count} install(s) · {pm.env_count} env(s) · "
+                f"{_approx_size(pm.env_total_bytes, pm.env_bytes_truncated)}",
+            )
+        if pm.partials_files or pm.sandboxes_backend_count:
+            ptable.add_row(
+                "Partials & Sandboxes",
+                f"{pm.partials_files} partial(s) ({_size_label(pm.partials_bytes)}) · "
+                f"{pm.sandboxes_backend_count} sandbox backend(s) ({_size_label(pm.sandboxes_bytes)})",
+            )
+        if pm.pastes_count or pm.pastes_pending_count:
+            ptable.add_row(
+                "Pastes",
+                f"{pm.pastes_count} file(s) ({_size_label(pm.pastes_bytes)}) · "
+                f"{pm.pastes_pending_count} pending ({pm.pastes_expired_pending_count} expired)",
+            )
+        if pm.scratch_prune_stuck:
+            age = pm.scratch_prune_stuck_age_seconds
+            scratch_detail = "⚠ stuck record"
+            if age is not None:
+                scratch_detail += f" ({fmt_age_seconds(age)} ago)"
+            ptable.add_row(
+                "Scratch Prune",
+                scratch_detail,
+            )
+        if pm.incomplete_backup_count:
+            ptable.add_row(
+                "Incomplete Backups",
+                f"{pm.incomplete_backup_count} file(s) ({_size_label(pm.incomplete_backup_bytes)})",
+            )
+        if pm.inventory_truncated:
+            ptable.add_row("Inventory", "partial scan")
+        sections.append(ptable)
+
     if no_artifacts:
         sections.append(Text("\n  No operations artifacts found\n", style=theme.banner_dim))
 
@@ -343,7 +620,7 @@ def _heading(label: str, theme: Theme) -> Text:
     return Text(f"\n{label}\n", style=f"bold {theme.ui_label}")
 
 
-def _has_no_artifacts(ops: OperationsState) -> bool:
+def _has_no_artifacts(ops: OperationsState, state: DashboardState | None = None) -> bool:
     """True when the detail view has nothing to read out but its own empty text.
 
     Mirrors the section gates in ``_render_detail``: every marker and summary
@@ -353,27 +630,62 @@ def _has_no_artifacts(ops: OperationsState) -> bool:
     return (
         not ops.model_caches
         and not ops.pr_monitors
+        and not ops.pr_monitor_scan_incomplete
         and ops.dashboard_process_count == 0
         and not ops.response_store_present
         and not ops.verification_db_present
         and not ops.moa_trace_count
+        and ops.moa_trace_scan_status == "complete"
         and not ops.projects_db_present
         and not ops.goal_count
         and not ops.delegation_count
         and not ops.delegation_live_manifests
+        and not ops.delegation_live_unparsed_count
         and not ops.process_receipts.receipt_count
         and not ops.snapshot_count
         and not ops.state_db_size_bytes
         and not ops.state_db_schema_version
         and not ops.web_ui_build_hash
+        and ops.web_ui_built_age_seconds is None
         and not ops.desktop_build_stamp
         and not ops.blocked_script_count
         and not ops.pending_action_total
         and not ops.checkpoint_prune_marker_present
         and not ops.spawn_ledger_corrupt_present
         and not ops.db_recovery.artifacts_present
+        and not ops.db_recovery.pre_update_emergency_backup_count
         and not ops.hosted_rooms.db_present
         and not ops.api_runs.db_present
+        and not ops.process_marker_running
+        and not ops.process_marker_killed
+        and not ops.process_marker_crash
+        and not ops.process_marker_watchdog
+        and not ops.fleet_relay.connections_present
+        and not ops.fleet_relay.relay_present
+        and not ops.fleet_relay.live_delivery_present
+        and not ops.local_runtime.present
+        and not ops.package_manager.present
+        and not ops.state_db_fts_stale
+        and ops.state_db_fts_rebuild_progress is None
+        and not ops.state_db_fts_rebuild_deferral
+        and not ops.state_db_fts_trash_count
+        and not ops.subagent_timeout_log_count
+        and (
+            state is None
+            or (
+                not state.logs.health
+                and not _disk_has_readout(state.disk)
+                and not (
+                    state.session_coordination.authority.present
+                    and (
+                        state.session_coordination.authority.workers_active
+                        or state.session_coordination.authority.workers_unknown
+                        or state.session_coordination.authority.worker_outbox_count
+                        or state.session_coordination.authority.subagent_total
+                    )
+                )
+            )
+        )
     )
 
 
@@ -405,6 +717,16 @@ def _hosted_room_summary_table(hosted: HostedRoomState, theme: Theme) -> Table:
         "Rooms",
         f"{hosted.active_room_count} active · {hosted.disbanded_room_count} disbanded",
     )
+    if hosted.pending_handoff_count:
+        labels = [str(hosted.pending_handoff_count)]
+        for room in hosted.pending_handoff_rooms:
+            name = sanitize_terminal_text(room.name)
+            room_id = sanitize_terminal_text(room.room_id)
+            labels.append(f"{name} ({room_id})" if name else room_id)
+        more = hosted.pending_handoff_count - len(hosted.pending_handoff_rooms)
+        if more > 0:
+            labels.append(f"(+{more} more)")
+        table.add_row("Pending Handoffs", Text(" · ".join(labels), style=theme.ui_warn))
     table.add_row(
         "Events",
         f"{hosted.event_count} · {_size_label(hosted.accounted_event_bytes)} accounted · "
@@ -438,6 +760,35 @@ def _hosted_room_summary_table(hosted: HostedRoomState, theme: Theme) -> Table:
             f"{hosted.expired_peer_reservation_count} expired · "
             f"{hosted.revoked_peer_reservation_count} revoked",
         )
+    if hosted.driver_task_status_counts or hosted.driver_active_lease_count:
+        leases = hosted.driver_active_lease_count
+        unit = "lease" if leases == 1 else "leases"
+        tasks = [
+            f"{count} {sanitize_terminal_text(status)}"
+            for status, count in sorted(hosted.driver_task_status_counts.items())
+        ]
+        table.add_row("Driver Work", escape(" · ".join([*tasks, f"{leases} active {unit}"])))
+    if hosted.owed_revoke_count or hosted.owed_revoke_held_count:
+        table.add_row(
+            "Owed Revokes",
+            f"{hosted.owed_revoke_count} recorded · {hosted.owed_revoke_held_count} held",
+        )
+    if hosted.attachment_count or hosted.attachment_blob_bytes:
+        table.add_row(
+            "Attachments",
+            f"{hosted.attachment_count} attachments · {_size_label(hosted.attachment_blob_bytes)}",
+        )
+    if hosted.replica_count or hosted.replica_lag_events:
+        table.add_row(
+            "Replicas",
+            f"{hosted.replica_count} replicas · {hosted.replica_lag_events} events behind",
+        )
+    if hosted.work_record_counts:
+        kinds = " · ".join(
+            f"{count} {sanitize_terminal_text(kind)}"
+            for kind, count in sorted(hosted.work_record_counts.items())
+        )
+        table.add_row("Work Records", escape(kinds))
     if hosted.rooms_truncated:
         table.add_row("Room List", _truncation_label(len(hosted.rooms), hosted.room_count))
     return table
@@ -446,10 +797,10 @@ def _hosted_room_summary_table(hosted: HostedRoomState, theme: Theme) -> Table:
 def _hosted_event_kind_label(hosted: HostedRoomState) -> str:
     """The closed-vocabulary histogram; keys are escaped even though the reader
     allowlists them, because a panel never trusts what a model can hold."""
-    parts = [f"{escape(kind)} {count}" for kind, count in sorted(hosted.event_kind_counts.items())]
+    parts = [f"{kind} {count}" for kind, count in sorted(hosted.event_kind_counts.items())]
     if hosted.unknown_event_kind_count:
         parts.append(f"unknown {hosted.unknown_event_kind_count}")
-    return " · ".join(parts)
+    return escape(" · ".join(parts))
 
 
 def _hosted_rooms_table(hosted: HostedRoomState, theme: Theme) -> Table:
@@ -460,7 +811,7 @@ def _hosted_rooms_table(hosted: HostedRoomState, theme: Theme) -> Table:
     table.add_column("Epoch", justify="right", style=theme.banner_dim)
     table.add_column("Rev", justify="right", style=theme.banner_dim)
     table.add_column("Latest Seq", justify="right", style=theme.banner_text)
-    table.add_column("Events", justify="right", style=theme.banner_dim)
+    table.add_column("Event Bytes", justify="right", style=theme.banner_dim)
     table.add_column("Updated", style=theme.banner_dim)
     table.add_column("State", style=theme.banner_text)
     for room in hosted.rooms:
@@ -520,12 +871,15 @@ def _api_run_summary_table(api_runs: ApiRunReservationsState, theme: Theme) -> T
     )
     if api_runs.acknowledged_count:
         table.add_row("Acknowledged", str(api_runs.acknowledged_count))
+    if api_runs.closed_tombstone_count:
+        table.add_row("Closed Tombstones", str(api_runs.closed_tombstone_count))
     if api_runs.owner_recorded_count:
         table.add_row("Owners", f"{api_runs.owner_recorded_count} with a pid recorded")
-    if api_runs.retention_expired_count:
+    if api_runs.retention_expired_count or api_runs.retention_expired_count_stale:
+        as_of = " at last read" if api_runs.retention_expired_count_stale else ""
         table.add_row(
             "Past Retention",
-            f"{api_runs.retention_expired_count} past retention deadline",
+            f"{api_runs.retention_expired_count} past retention deadline{as_of}",
         )
     if api_runs.reservations_truncated:
         table.add_row(
@@ -557,7 +911,7 @@ def _api_runs_table(api_runs: ApiRunReservationsState, theme: Theme) -> Table:
 
 def _retention_label(seconds: float | None) -> str:
     """Time until upstream may prune the row; None means no explicit deadline."""
-    if seconds is None:
+    if seconds is None or not math.isfinite(seconds):
         return "—"
     if seconds < 0:
         return f"{fmt_age_seconds(-seconds)} overdue"
@@ -565,17 +919,13 @@ def _retention_label(seconds: float | None) -> str:
 
 
 def _run_owner_label(item: ApiRunReservation) -> str:
-    """Ownership, with the pid-reuse caveat made explicit.
-
-    A pid on its own cannot be told apart from a recycled one: upstream pairs it
-    with ``owner_started``, whose units are platform-dependent, so hermesd says
-    whether an identity was recorded rather than pretending to have verified one.
-    """
     if not item.owner_pid_present:
         return "no pid"
-    identity = "identity recorded" if item.owner_started_recorded else "identity unverified"
+    if item.owner_started_recorded:
+        status = "verified" if item.owner_alive else "unverified"
+        return f"pid {item.owner_pid} · owner {status}"
     liveness = "alive" if item.owner_alive else "gone"
-    return f"pid {item.owner_pid} {liveness} · {identity}"
+    return f"pid {item.owner_pid} {liveness} · identity unverified"
 
 
 def _summary_table(ops: OperationsState, theme: Theme) -> Table:
@@ -592,17 +942,27 @@ def _summary_table(ops: OperationsState, theme: Theme) -> Table:
             f"{ops.conversation_count} conversations  {ops.response_count} responses  "
             f"{_size_label(ops.response_store_size_bytes)}",
         )
+        if ops.response_idem_count or ops.response_unsettled_key_count:
+            summary.add_row(
+                "Response Idempotency",
+                f"{ops.response_idem_count} keys · {ops.response_unsettled_key_count} unsettled",
+            )
     if ops.verification_db_present:
         summary.add_row(
             "Verification",
             f"{ops.verification_event_count} events  {ops.verification_failed_count} failed  "
             f"{ops.verification_state_count} roots",
         )
-    if ops.moa_trace_count:
+    if ops.moa_trace_count or ops.moa_trace_scan_status != "complete":
         summary.add_row(
             "MoA Traces",
             f"{ops.moa_trace_count} files  {_size_label(ops.moa_trace_size_bytes)}  "
-            f"newest={escape(ops.moa_trace_newest_session_id) or '—'}",
+            f"newest={escape(ops.moa_trace_newest_session_id) or '—'}"
+            + (
+                f" · MoA trace scan {ops.moa_trace_scan_status}"
+                if ops.moa_trace_scan_status != "complete"
+                else ""
+            ),
         )
     if ops.projects_db_present:
         summary.add_row(
@@ -642,6 +1002,29 @@ def _summary_table(ops: OperationsState, theme: Theme) -> Table:
         summary.add_row("Checkpoint Prune", _checkpoint_prune_label(ops))
     if ops.spawn_ledger_corrupt_present:
         summary.add_row("Spawn Ledger", _spawn_ledger_corrupt_label(ops))
+    if (
+        ops.state_db_fts_stale
+        or ops.state_db_fts_rebuild_progress is not None
+        or ops.state_db_fts_rebuild_deferral
+        or ops.state_db_fts_trash_count
+    ):
+        fts_parts = []
+        if ops.state_db_fts_stale:
+            fts_parts.append("⚠ stale")
+        if ops.state_db_fts_rebuild_progress is not None:
+            hw = (
+                f"/{ops.state_db_fts_rebuild_high_water}"
+                if ops.state_db_fts_rebuild_high_water is not None
+                else ""
+            )
+            fts_parts.append(f"rebuild {ops.state_db_fts_rebuild_progress}{hw}")
+        if ops.state_db_fts_rebuild_deferral:
+            fts_parts.append(f"deferred={ops.state_db_fts_rebuild_deferral}")
+        if ops.state_db_fts_trash_count:
+            fts_parts.append(f"{ops.state_db_fts_trash_count} trash table(s)")
+        summary.add_row("State DB FTS", escape(" · ".join(fts_parts)))
+    if ops.subagent_timeout_log_count:
+        summary.add_row("Subagent Timeouts", f"{ops.subagent_timeout_log_count} log file(s)")
     return summary
 
 
@@ -675,21 +1058,23 @@ def _pending_actions_label(ops: OperationsState) -> str:
     """Staged writes per subsystem: counts and oldest age, never the payload."""
     parts = []
     for entry in ops.pending_actions:
-        label = f"{escape(entry.subsystem)}: {entry.count} · oldest {fmt_age_seconds(entry.oldest_age_seconds)}"
+        label = (
+            f"{entry.subsystem}: {entry.count} · oldest {fmt_age_seconds(entry.oldest_age_seconds)}"
+        )
         if entry.unreadable_count:
             label += f" ({entry.unreadable_count} unreadable)"
         parts.append(label)
-    return "  ".join(parts) + "  — /<subsystem> approve|reject <id>"
+    return escape("  ".join(parts) + "  — /<subsystem> approve|reject <id>")
 
 
 def _blocked_scripts_label(ops: OperationsState) -> str:
     """Refused-shell-script count, newest age and names — never their contents."""
-    names = ", ".join(escape(name) for name in ops.blocked_script_names)
+    names = ", ".join(ops.blocked_script_names)
     label = (
         f"{ops.blocked_script_count} "
         f"(newest {fmt_age_seconds(ops.newest_blocked_script_age_seconds)} ago)"
     )
-    return f"{label}: {names}" if names else label
+    return escape(f"{label}: {names}") if names else label
 
 
 def _recovery_section(recovery: DbRecoveryState, theme: Theme) -> list[RenderableType]:
@@ -707,6 +1092,20 @@ def _recovery_section(recovery: DbRecoveryState, theme: Theme) -> list[Renderabl
         table.add_row("Malformed Backups", _malformed_backup_label(recovery))
     if recovery.retired_wal_count:
         table.add_row("Retired WAL", _retired_wal_label(recovery))
+    backups = recovery.pre_update_emergency_backup_count
+    if backups:
+        name = "backup" if backups == 1 else "backups"
+        table.add_row(
+            "Pre-Update Backups",
+            f"{backups} retained emergency {name}",
+        )
+    abandoned = recovery.pre_update_emergency_abandoned_staging_count
+    if abandoned:
+        files = "file" if abandoned == 1 else "files"
+        table.add_row(
+            "Abandoned Pre-Update Staging",
+            Text(f"{abandoned} {files} older than 2h", theme.ui_warn),
+        )
     table.add_row("Lock Files", _lock_files_label(recovery))
     if recovery.malformed_backup_staging_count or recovery.retired_wal_staging_count:
         table.add_row("In Progress", _staging_label(recovery))
@@ -746,18 +1145,19 @@ def _retired_wal_label(recovery: DbRecoveryState) -> str:
         parts.append("newest has no readable manifest.json")
         return " · ".join(parts)
     age = fmt_age_seconds(newest.captured_at_age_seconds)
-    parts.append(f"newest {escape(newest.captured_at) or '—'} ({age} ago)")
-    parts.append(f"trigger={escape(newest.trigger) or '—'}")
+    parts.append(f"newest {newest.captured_at or '—'} ({age} ago)")
+    parts.append(f"trigger={newest.trigger or '—'}")
     parts.append(f"wal {_size_label(newest.wal_bytes)}")
-    parts.append(f"main {escape(newest.main_mode) or '—'}")
-    return " · ".join(parts)
+    parts.append(f"main {newest.main_mode or '—'}")
+    return escape(" · ".join(parts))
 
 
 def _lock_files_label(recovery: DbRecoveryState) -> str:
     """File presence, which is not the same as a held lock."""
     repair = "✓" if recovery.repair_lock_file_present else "✗"
     maintenance = "✓" if recovery.auto_maintenance_lock_file_present else "✗"
-    return f"repair {repair} · auto-maintenance {maintenance} (file present, not held)"
+    fts = " · fts_rebuild ✓" if recovery.fts_rebuild_lock_present else ""
+    return f"repair {repair} · auto-maintenance {maintenance}{fts} (file present, not held)"
 
 
 def _staging_label(recovery: DbRecoveryState) -> str:
@@ -800,7 +1200,7 @@ def _delegations_table(ops: OperationsState, theme: Theme) -> Table:
             escape(delegation.delegation_id) or "—",
             escape(delegation.state) or "—",
             delivery,
-            "alive" if delegation.owner_alive else "—",
+            _delegation_owner_label(delegation),
             fmt_age_seconds(delegation.duration_seconds),
             escape(delegation.goal) or "—",
             escape(delegation.error_excerpt) or escape(delegation.result_status) or "—",
@@ -809,6 +1209,19 @@ def _delegations_table(ops: OperationsState, theme: Theme) -> Table:
     if not ops.delegations:
         table.add_row("—", "—", "—", "—", "—", "—", "—", "—")
     return table
+
+
+def _delegation_owner_label(delegation: DelegationInfo) -> str:
+    identity = delegation.owner_identity
+    if identity == WorkerIdentity.LEGACY:
+        return "PID only"
+    if identity == WorkerIdentity.LIVE or (
+        identity == WorkerIdentity.NONE and delegation.owner_alive
+    ):
+        return "alive"
+    if identity == WorkerIdentity.DEAD:
+        return "gone"
+    return identity.value or "—"
 
 
 def _live_manifest_sections(ops: OperationsState, theme: Theme) -> list[RenderableType]:
@@ -875,6 +1288,8 @@ def _live_tasks_text(manifest: DelegationLiveManifest, theme: Theme) -> Text:
         label = f"  task {task.index} · {status}"
         if task.exit_reason:
             label += f" · exit {sanitize_terminal_text(task.exit_reason)}"
+        if task.goal:
+            label += f" · {truncate_terminal_text(task.goal, 80, ellipsis='…')}"
         lines.append(label + "\n", style=theme.banner_text)
         for tail_line in task.log_tail:
             lines.append(f"    {sanitize_terminal_text(tail_line)}\n", style=theme.banner_dim)
@@ -926,8 +1341,9 @@ def _receipts_table(receipts: ProcessReceiptsState, theme: Theme) -> Table:
 
 
 def _single_line(value: str) -> str:
-    """Collapse a multi-line tail to one table cell, keeping the newest text."""
-    collapsed = " ⏎ ".join(part for part in value.splitlines() if part.strip())
+    """Collapse a multi-line tail to one table cell, sanitizing before slicing."""
+    cleaned = sanitize_terminal_text(value)
+    collapsed = " ⏎ ".join(part for part in cleaned.splitlines() if part.strip())
     return collapsed[-120:] if len(collapsed) > 120 else collapsed
 
 
@@ -972,7 +1388,10 @@ def _log_health_table(state: DashboardState, theme: Theme) -> Table:
         table.add_row(escape(health.path), escape(log_health_summary(health)))
         for top in health.top:
             count = f"{top.last_24h}/24h" + (f" (+{top.undated} undated)" if top.undated else "")
-            table.add_row("", f"[{theme.banner_dim}]{count}[/]  {escape(top.signature)}")
+            row_text = Text()
+            row_text.append(count, style=theme.banner_dim)
+            row_text.append(f"  {sanitize_terminal_text(top.signature)}")
+            table.add_row("", row_text)
     return table
 
 
@@ -981,7 +1400,7 @@ def _disk_warnings(disk: DiskUsageState) -> list[str]:
     warnings: list[str] = []
     if disk.unrotated_oversize_count:
         plural = "s" if disk.unrotated_oversize_count != 1 else ""
-        warnings.append(f"{disk.unrotated_oversize_count} unrotated log{plural} > 10 MB")
+        warnings.append(f"{disk.unrotated_oversize_count} unrotated log{plural} > 10 MiB")
     if disk.state_db_wal_verdict == "warn":
         warnings.append(f"WAL {_size_label(disk.state_db_wal_bytes)} (> 50 MB)")
     if disk.checkpoints_over_cap:
@@ -997,6 +1416,13 @@ def _disk_has_readout(disk: DiskUsageState) -> bool:
         or disk.sessions_bytes
         or disk.checkpoints_bytes
         or disk.scratch_bytes
+        or disk.pruned_cache_files
+        or disk.pruned_cache_bytes
+        or disk.spillover_cache_files
+        or disk.spillover_cache_bytes
+        or disk.plugin_data_bytes
+        or disk.gguf_models_bytes
+        or disk.gguf_models_truncated
         or disk.cache_hogs
         or disk.state_db_wal_bytes
         or disk.databases
@@ -1013,10 +1439,7 @@ def _disk_table(ops: OperationsState, disk: DiskUsageState, theme: Theme) -> Tab
     table.add_column("Value", style=theme.banner_text)
     logs = f"{_size_label(disk.logs_dir_bytes)} in {disk.log_file_count} files"
     if disk.unrotated_oversize_count:
-        logs += (
-            f" · [{theme.ui_warn}]{disk.unrotated_oversize_count} unrotated > 10 MB[/]"
-            " (upstream rotates only agent/errors/gateway/gui.log)"
-        )
+        logs += f" · [{theme.ui_warn}]{disk.unrotated_oversize_count} unrotated > 10 MiB[/]"
     table.add_row("Logs (root)", logs)
     table.add_row("Sessions", _approx_size(disk.sessions_bytes, disk.sessions_truncated))
     checkpoints = (
@@ -1033,9 +1456,30 @@ def _disk_table(ops: OperationsState, disk: DiskUsageState, theme: Theme) -> Tab
         "Scratch",
         f"{_approx_size(disk.scratch_bytes, disk.scratch_truncated)} (pruned after idle)",
     )
+    if disk.pruned_cache_files or disk.pruned_cache_bytes:
+        table.add_row(
+            "Pruned Cache",
+            f"{_approx_size(disk.pruned_cache_bytes, disk.pruned_cache_truncated)} "
+            f"({disk.pruned_cache_files} file(s))",
+        )
+    if disk.spillover_cache_files or disk.spillover_cache_bytes:
+        table.add_row(
+            "Spillover Cache",
+            f"{_approx_size(disk.spillover_cache_bytes, disk.spillover_cache_truncated)} "
+            f"({disk.spillover_cache_files} file(s))",
+        )
+    if disk.plugin_data_bytes:
+        table.add_row(
+            "Plugin Data",
+            _approx_size(disk.plugin_data_bytes, disk.plugin_data_truncated),
+        )
+    if disk.gguf_models_bytes or disk.gguf_models_truncated:
+        table.add_row(
+            "GGUF Models", _approx_size(disk.gguf_models_bytes, disk.gguf_models_truncated)
+        )
     for hog in disk.cache_hogs:
         table.add_row(
-            f"cache/{escape(hog.name)}",
+            escape(f"cache/{hog.name}"),
             f"[{theme.ui_warn}]⚠ {_approx_size(hog.size_bytes, hog.size_truncated)} "
             "outside every pruner[/]",
         )
@@ -1056,8 +1500,8 @@ def _journal_modes_label(databases: list[DatabaseJournal]) -> str:
     parts = []
     for db in databases:
         mode = db.journal_mode or f"? ({db.error})"
-        parts.append(f"{escape(db.name)}: {escape(mode)}")
-    return " · ".join(parts)
+        parts.append(f"{db.name}: {mode}")
+    return escape(" · ".join(parts))
 
 
 def _log_files_table(disk: DiskUsageState, theme: Theme) -> Table:
@@ -1069,7 +1513,7 @@ def _log_files_table(disk: DiskUsageState, theme: Theme) -> Table:
     for entry in disk.log_files:
         growth = (
             "—"
-            if entry.growth_bytes_per_hour is None
+            if entry.growth_bytes_per_hour is None or not math.isfinite(entry.growth_bytes_per_hour)
             else _size_label(max(0, int(entry.growth_bytes_per_hour)))
         )
         if entry.rotated_upstream:
@@ -1106,19 +1550,21 @@ def _snapshots_table(ops: OperationsState, theme: Theme) -> Table:
     return table
 
 
-def _snapshot_manifest_label(snap: StateSnapshotSummary, theme: Theme) -> str:
+def _snapshot_manifest_label(snap: StateSnapshotSummary, theme: Theme) -> Text:
     if snap.kind == "file":
-        return "loose db (no manifest)"
+        return Text("loose db (no manifest)")
     if not snap.manifest_present:
-        return f"[{theme.banner_dim}]no manifest[/]"
-    parts = [f"{snap.file_count} files"]
+        return Text("no manifest", style=theme.banner_dim)
+    label = Text(f"{snap.file_count} files")
     if snap.failed_dbs:
-        names = ", ".join(escape(name) for name in snap.failed_dbs)
-        parts.append(f"[{theme.ui_warn}]⚠ failed DBs: {names}[/]")
+        names = ", ".join(sanitize_terminal_text(name) for name in snap.failed_dbs)
+        label.append(" · ")
+        label.append(f"⚠ failed DBs: {names}", style=theme.ui_warn)
     if snap.oversized_skipped:
-        names = ", ".join(escape(name) for name in snap.oversized_skipped)
-        parts.append(f"[{theme.ui_warn}]oversized skipped: {names}[/]")
-    return " · ".join(parts)
+        names = ", ".join(sanitize_terminal_text(name) for name in snap.oversized_skipped)
+        label.append(" · ")
+        label.append(f"oversized skipped: {names}", style=theme.ui_warn)
+    return label
 
 
 def _state_db_table(ops: OperationsState, theme: Theme) -> Table:
@@ -1222,7 +1668,8 @@ _SUMMARY_CELL_CHARS = 120
 
 
 def _first_line(text: str) -> str:
-    line = next((part.strip() for part in text.splitlines() if part.strip()), "")
+    cleaned = sanitize_terminal_text(text)
+    line = next((part.strip() for part in cleaned.splitlines() if part.strip()), "")
     if len(line) > _SUMMARY_CELL_CHARS:
         return line[: _SUMMARY_CELL_CHARS - 1] + "…"
     return line
@@ -1256,13 +1703,20 @@ def _goals_table(ops: OperationsState, theme: Theme) -> Table:
         waiting = _goal_waiting_label(goal.waiting_on_pid, goal.waiting_on_session)
         if goal.waiting_reason:
             waiting = f"{waiting} {goal.waiting_reason}".strip()
+        goal_label = goal.goal
+        if goal.subgoal_count:
+            goal_label = (
+                f"{goal_label} ({goal.subgoal_count} subgoals)"
+                if goal_label
+                else f"{goal.subgoal_count} subgoals"
+            )
         goal_table.add_row(
             escape(goal.session_id),
             escape(goal.status),
             f"{goal.turns_used}/{goal.max_turns}" if goal.max_turns else str(goal.turns_used),
             "contract" if goal.has_contract else "—",
             escape(waiting) if waiting else "—",
-            escape(goal.goal),
+            escape(goal_label),
         )
     return goal_table
 
@@ -1337,22 +1791,12 @@ def _discovered_repos_table(ops: OperationsState, theme: Theme) -> Table:
 
 
 def _size_label(size_bytes: int) -> str:
-    # Untrusted byte counts can be arbitrary-precision ints (a TEXT value in a
-    # numeric SQLite column); past 10**15 the precise figure is noise and the
-    # float division would raise OverflowError, so the label saturates.
-    if size_bytes >= 10**15:
-        return ">=1000T"
-    if size_bytes >= 1_000_000_000:
-        return f"{size_bytes / 1_000_000_000:.1f}G"
-    if size_bytes >= 1_000_000:
-        return f"{size_bytes / 1_000_000:.1f}M"
-    if size_bytes >= 1_000:
-        return f"{size_bytes / 1_000:.1f}K"
-    return str(size_bytes)
+    """Binary-unit size label matching the collector's binary MiB/GiB thresholds."""
+    return fmt_bytes(size_bytes)
 
 
 def _age_label(timestamp: float | None, now: float) -> str:
-    if timestamp is None:
+    if timestamp is None or not math.isfinite(timestamp) or timestamp <= 0:
         return "—"
     return fmt_age_seconds(now - timestamp)
 

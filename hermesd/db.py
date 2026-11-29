@@ -1,18 +1,25 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import shutil
 import sqlite3
 import tempfile
 import threading
 from collections.abc import Callable
 from pathlib import Path
+from stat import S_ISREG
 from typing import Any, TypeVar
 
 from hermesd.collect.common import (
     _db_source_signature,
+    _DbFileSignature,
     _DbSourceSignature,
     _exists_strict,
+    _open_regular_file,
+    _path_is_within,
+    _read_db_source_signature,
+    _resolve_path_or_oserror,
     _safe_child_path,
 )
 from hermesd.models import AUTHORITATIVE_COST_STATUSES
@@ -45,12 +52,20 @@ _MODEL_USAGE_WINDOWS: tuple[tuple[str, float | None], ...] = (
 
 
 class HermesDB:
-    def __init__(self, db_path: Path, allowed_root: Path | None = None):
+    def __init__(
+        self, db_path: Path, allowed_root: Path | None = None, *, protected_home: Path | None = None
+    ):
         self._path = db_path
-        # When set, _open_target re-validates on every (re)connect that the db
-        # path is not a symlink and still resolves under this root, closing the
-        # profile symlink TOCTOU window left by startup-only validation.
-        self._allowed_root = allowed_root
+        # Resolve the trust boundary once. Re-resolving it on open would let
+        # a replaced profile directory move the boundary along with state.db.
+        self._allowed_root: Path | None = None
+        self._allowed_root_error: OSError | None = None
+        if allowed_root is not None:
+            try:
+                self._allowed_root = _resolve_path_or_oserror(allowed_root)
+            except OSError as exc:
+                self._allowed_root_error = exc
+        self._protected_home = protected_home or self._allowed_root or db_path.parent
         # Guards the SQLite connection lifecycle and serializes reads against
         # the cached last-good result/version state below.
         self._lock = threading.RLock()
@@ -89,6 +104,7 @@ class HermesDB:
         self._messages_fts_available: bool | None = None
         self._session_column_names: set[str] | None = None
         self._message_column_names: set[str] | None = None
+        self._model_usage_column_names: set[str] | None = None
         self._snapshot_dir: tempfile.TemporaryDirectory[str] | None = None
         self._closed = False
         # An unreadable parent directory (chmod 000 home) makes the existence
@@ -111,12 +127,18 @@ class HermesDB:
             self._mark_cached_reads_stale()
             return
         try:
+            # Capture the source signature BEFORE copying/opening so a write
+            # racing the open cannot stamp the newer signature onto older data.
+            source_signature = self._source_signature()
             db_path, immutable = self._open_target()
             uri = readonly_sqlite_uri(db_path, immutable=immutable)
             conn = sqlite3.connect(
                 uri, uri=True, timeout=_SQLITE_TIMEOUT_SECONDS, check_same_thread=False
             )
             try:
+                # Keep SQLite temp B-trees in memory so large sorts/window
+                # queries never spill etilqs_* files into TMPDIR (~/.hermes).
+                conn.execute("PRAGMA temp_store = MEMORY")
                 # Opening SQLite is lazy: validate the schema before publishing
                 # the handle, so unreadable snapshots enter the normal
                 # stale-data/reconnect path immediately.
@@ -138,11 +160,12 @@ class HermesDB:
             self._model_usage_available = None
             self._consecutive_errors = 0
             self._connect_backoff_reads = 0
-            self._connected_signature = self._source_signature()
+            self._connected_signature = source_signature
             self._messages_fts_supports_session_id = None
             self._messages_fts_available = None
             self._session_column_names = None
             self._message_column_names = None
+            self._model_usage_column_names = None
         except (OSError, sqlite3.Error):
             self._close_connection()
             self._connected_signature = None
@@ -171,7 +194,7 @@ class HermesDB:
             self._snapshot_dir = None
 
     def _open_target(self) -> tuple[Path, bool]:
-        """Select an immutable source read or a private WAL snapshot.
+        """Select an immutable WAL-mode source or a private database snapshot.
 
         Returns the path to open and whether to open it ``immutable=1``.
 
@@ -180,22 +203,25 @@ class HermesDB:
         WAL databases so SQLite bookkeeping stays outside the Hermes home.
         The snapshot is reused until the source mtime changes.
         """
-        if self._allowed_root is not None and not _safe_child_path(self._path, self._allowed_root):
+        if self._allowed_root_error is not None:
+            raise self._allowed_root_error
+        _assert_regular_sqlite_file(self._path)
+        db_path = _resolve_path_or_oserror(self._path)
+        if self._allowed_root is not None and not db_path.is_relative_to(self._allowed_root):
             raise OSError(f"Refusing to open database outside allowed root: {self._path}")
-        wal_path = self._path.with_name(f"{self._path.name}-wal")
+        wal_path = db_path.with_name(f"{db_path.name}-wal")
         if wal_path.is_symlink():
             raise OSError(f"Refusing to open database with unsafe SQLite WAL sidecar: {wal_path}")
         # _exists_strict, not Path.exists(): on Python 3.14 an unreadable -wal
         # would otherwise read as "no WAL" and silently route to immutable=1,
         # serving checkpoint-lagging data instead of failing the source.
-        if not _exists_strict(wal_path):
-            return self._path, True
-        return self._snapshot_wal_database(), False
-
-    def _snapshot_wal_database(self) -> Path:
-        snapshot_dir, snapshot_db = snapshot_wal_database(self._path, prefix="hermesd-state-")
+        if not _exists_strict(wal_path) and _sqlite_header_is_wal(db_path):
+            return db_path, True
+        snapshot_dir, snapshot_db = snapshot_wal_database(
+            db_path, prefix="hermesd-state-", protected_home=self._protected_home
+        )
         self._snapshot_dir = snapshot_dir
-        return snapshot_db
+        return snapshot_db, False
 
     def _source_signature(self) -> _DbSourceSignature | None:
         return _db_source_signature(self._path)
@@ -287,17 +313,59 @@ class HermesDB:
             return self._last_message_search_stale
 
     def _read_all_sessions(self, conn: sqlite3.Connection) -> list[dict[str, Any]]:
-        columns = ", ".join(self._session_columns(conn))
+        select_cols = list(self._session_columns(conn))
+        session_cols = self._session_column_set(conn)
+        has_cache_clock = "prompt_cache_clock" in session_cols
+        # Extract just the fields consumers need without reading the private JSON document.
+        if "model_config" in session_cols:
+            # Ordinary text without the key or escapes cannot contain the JSON
+            # path. Escaped keys and BLOB inputs still go through SQLite JSON.
+            select_cols.append(
+                "CASE WHEN model_config IS NULL THEN 0 "
+                "WHEN typeof(model_config) = 'text' AND instr(model_config, 'yolo_mode') = 0 "
+                "AND instr(model_config, char(92)) = 0 THEN 0 "
+                "WHEN json_valid(model_config) "
+                "THEN COALESCE(json_extract(model_config, '$.yolo_mode') = 1, 0) "
+                "ELSE 0 END AS yolo_mode"
+            )
+            if has_cache_clock:
+                select_cols.extend(
+                    f"CASE WHEN prompt_cache_clock IS NOT NULL AND json_valid(model_config) "
+                    f"THEN json_extract(model_config, '$.{key}') END AS cache_route_{key}"
+                    for key in ("provider", "base_url")
+                )
+        if has_cache_clock and {"session_id", "active", "compacted"} <= self._message_columns(conn):
+            # Agent's durable generation is the count of messages archived by compaction.
+            select_cols.append(
+                "CASE WHEN prompt_cache_clock IS NOT NULL THEN "
+                "(SELECT COUNT(*) FROM messages m "
+                "WHERE m.session_id = sessions.id AND m.active = 0 AND m.compacted = 1) "
+                "END AS cache_generation"
+            )
+        columns = ", ".join(select_cols)
         # last_activity_at only exists on newer hermes-agent schemas; older
         # databases must keep the original started_at ordering.
         order_by = (
             "COALESCE(last_activity_at, started_at)"
-            if "last_activity_at" in self._session_column_set(conn)
+            if "last_activity_at" in session_cols
             else "started_at"
         )
         where = self._hidden_session_filter(conn)
         cur = conn.execute(f"SELECT {columns} FROM sessions{where} ORDER BY {order_by} DESC")
-        return [dict(row) for row in cur.fetchall()]
+        rows = [dict(row) for row in cur.fetchall()]
+        if has_cache_clock:
+            # The sessions reader imports SQLite helpers that depend on this module.
+            from hermesd.collect.sessions import _parse_prompt_cache_clock
+
+            for row in rows:
+                clock = row.pop("prompt_cache_clock", None)
+                if clock is not None:
+                    row["prompt_cache_fields"] = _parse_prompt_cache_clock(clock, session=row)
+                # Only the redacted projection survives in the cached session rows.
+                row.pop("cache_route_provider", None)
+                row.pop("cache_route_base_url", None)
+                row.pop("cache_generation", None)
+        return rows
 
     def _hidden_session_filter(self, conn: sqlite3.Connection) -> str:
         """Return the WHERE clause hiding soft-deleted sessions, or '' on old schemas."""
@@ -315,6 +383,7 @@ class HermesDB:
         wanted_columns = [
             "id",
             "source",
+            "created_source",
             "model",
             "parent_session_id",
             "started_at",
@@ -338,6 +407,7 @@ class HermesDB:
             "cwd",
             "rewind_count",
             "archived",
+            "auto_archived",
             "handoff_state",
             "handoff_platform",
             "handoff_error",
@@ -353,19 +423,21 @@ class HermesDB:
             "actual_cost_usd",
             "cost_source",
             # Rotation-stable gateway chat key; the session-hygiene join reads
-            # it (hermes_state_gateway.py:513-529). Absent on older databases.
+            # it. See Agent v0.23.5, persistence/sqlite/_schema_ddl.py:133.
             "session_key",
-            # Durable anti-thrash guard (hermes_state_common.py:375-379);
-            # absent on databases written before it landed.
+            # Durable anti-thrash fields from Agent v0.23.5
+            # persistence/sqlite/_schema_ddl.py:176-181.
             "compression_failure_cooldown_until",
             "compression_failure_error",
             "compression_fallback_streak",
             "compression_ineffective_count",
+            "compression_overload_streak",
             "compression_recovery_deadline",
-            # Analytics columns (hermes_state_common.py:366,391); absent on
-            # databases written before they landed.
+            # Analytics columns from Agent v0.23.5
+            # persistence/sqlite/_schema_ddl.py:157,183.
             "git_repo_root",
             "transport_profile",
+            "prompt_cache_clock",
         ]
         available = self._session_column_set(conn)
         return [column for column in wanted_columns if column in available]
@@ -424,46 +496,79 @@ class HermesDB:
             self._model_usage_available = cur.fetchone() is not None
         return self._model_usage_available
 
+    def _model_usage_columns(self, conn: sqlite3.Connection) -> set[str]:
+        if self._model_usage_column_names is None:
+            cur = conn.execute("PRAGMA table_info(session_model_usage)")
+            self._model_usage_column_names = {str(row["name"]) for row in cur.fetchall()}
+        return self._model_usage_column_names
+
     def _aggregate_model_usage(
         self,
         conn: sqlite3.Connection,
         cutoff: float | None,
     ) -> list[dict[str, Any]]:
-        where_clause = "" if cutoff is None else "WHERE last_seen >= ? "
-        parameters: tuple[Any, ...] = () if cutoff is None else (cutoff,)
+        cols = self._model_usage_columns(conn)
+        if "model" not in cols:
+            return []
+        has_last_seen = "last_seen" in cols
+        where_clause = "" if cutoff is None or not has_last_seen else "WHERE last_seen >= ? "
+        parameters: tuple[Any, ...] = () if not where_clause else (cutoff,)
+        provider_col = "billing_provider" if "billing_provider" in cols else "''"
+        task_col = "task" if "task" in cols else "''"
+        api_calls_col = "api_call_count" if "api_call_count" in cols else "0"
+        input_col = "input_tokens" if "input_tokens" in cols else "0"
+        output_col = "output_tokens" if "output_tokens" in cols else "0"
+        cache_read_col = "cache_read_tokens" if "cache_read_tokens" in cols else "0"
+        cache_write_col = "cache_write_tokens" if "cache_write_tokens" in cols else "0"
+        reasoning_col = "reasoning_tokens" if "reasoning_tokens" in cols else "0"
+        est_col = "estimated_cost_usd" if "estimated_cost_usd" in cols else "0"
+        actual_col = "actual_cost_usd" if "actual_cost_usd" in cols else "0"
+        status_col = "cost_status" if "cost_status" in cols else "''"
+        last_seen_expr = "MAX(last_seen)" if has_last_seen else "0"
+        # Window functions run over all groups before LIMIT. The two ranks
+        # count distinct models even when providers or tasks split their rows.
+        window_totals = (
+            "DENSE_RANK() OVER (ORDER BY COALESCE(model, '') ASC) "
+            "+ DENSE_RANK() OVER (ORDER BY COALESCE(model, '') DESC) - 1 AS window_model_count, "
+            f"TOTAL(COALESCE(SUM({input_col}), 0) + COALESCE(SUM({output_col}), 0)) "
+            "OVER () AS window_token_count, "
+            if cutoff is not None
+            else ""
+        )
         cur = conn.execute(
-            "SELECT model, billing_provider AS provider, task, "
-            "SUM(api_call_count) AS api_calls, "
-            "SUM(input_tokens) AS input_tokens, "
-            "SUM(output_tokens) AS output_tokens, "
-            "SUM(cache_read_tokens) AS cache_read_tokens, "
-            "SUM(cache_write_tokens) AS cache_write_tokens, "
-            "SUM(reasoning_tokens) AS reasoning_tokens, "
-            "SUM(estimated_cost_usd) AS estimated_cost_usd, "
-            "SUM(actual_cost_usd) AS actual_cost_usd, "
+            f"SELECT model, {provider_col} AS provider, {task_col} AS task, "
+            f"SUM({api_calls_col}) AS api_calls, "
+            f"SUM({input_col}) AS input_tokens, "
+            f"SUM({output_col}) AS output_tokens, "
+            f"SUM({cache_read_col}) AS cache_read_tokens, "
+            f"SUM({cache_write_col}) AS cache_write_tokens, "
+            f"SUM({reasoning_col}) AS reasoning_tokens, "
+            f"SUM({est_col}) AS estimated_cost_usd, "
+            f"SUM({actual_col}) AS actual_cost_usd, "
             # Per-row cost split: a row with a provider-billed cost, or an
             # authoritative zero/known one (reported/exact/included), counts
             # toward the reported side; every other row toward the estimated
             # side. A billed row's own estimate is never double-counted.
             # NULL comparisons evaluate falsy, so NULL actual/cost_status rows
             # land on the estimated side.
-            f"SUM(CASE WHEN actual_cost_usd > 0 THEN actual_cost_usd "
-            f"WHEN cost_status IN ({_AUTHORITATIVE_COST_STATUS_SQL}) "
-            f"THEN COALESCE(actual_cost_usd, estimated_cost_usd, 0) "
+            f"SUM(CASE WHEN {actual_col} > 0 THEN {actual_col} "
+            f"WHEN {status_col} IN ({_AUTHORITATIVE_COST_STATUS_SQL}) "
+            f"THEN COALESCE({actual_col}, {est_col}, 0) "
             f"ELSE 0 END) AS reported_cost_usd, "
-            f"SUM(CASE WHEN actual_cost_usd > 0 "
-            f"OR cost_status IN ({_AUTHORITATIVE_COST_STATUS_SQL}) "
-            f"THEN 0 ELSE COALESCE(estimated_cost_usd, 0) END) AS estimated_only_cost_usd, "
-            f"SUM(CASE WHEN actual_cost_usd > 0 "
-            f"OR cost_status IN ({_AUTHORITATIVE_COST_STATUS_SQL}) "
+            f"SUM(CASE WHEN {actual_col} > 0 "
+            f"OR {status_col} IN ({_AUTHORITATIVE_COST_STATUS_SQL}) "
+            f"THEN 0 ELSE COALESCE({est_col}, 0) END) AS estimated_only_cost_usd, "
+            f"SUM(CASE WHEN {actual_col} > 0 "
+            f"OR {status_col} IN ({_AUTHORITATIVE_COST_STATUS_SQL}) "
             f"THEN 1 ELSE 0 END) AS reported_row_count, "
             "COUNT(*) AS row_count, "
-            "MAX(last_seen) AS last_seen "
+            f"{window_totals}"
+            f"{last_seen_expr} AS last_seen "
             f"FROM session_model_usage {where_clause}"
-            "GROUP BY model, billing_provider, task "
-            "ORDER BY COALESCE(SUM(input_tokens), 0) + COALESCE(SUM(output_tokens), 0) "
-            "+ COALESCE(SUM(cache_read_tokens), 0) + COALESCE(SUM(cache_write_tokens), 0) "
-            "+ COALESCE(SUM(reasoning_tokens), 0) DESC, model ASC "
+            f"GROUP BY model, {provider_col}, {task_col} "
+            f"ORDER BY COALESCE(SUM({input_col}), 0) + COALESCE(SUM({output_col}), 0) "
+            f"+ COALESCE(SUM({cache_read_col}), 0) + COALESCE(SUM({cache_write_col}), 0) "
+            f"+ COALESCE(SUM({reasoning_col}), 0) DESC, model ASC "
             f"LIMIT {_MODEL_USAGE_ROW_LIMIT}",
             parameters,
         )
@@ -549,18 +654,17 @@ class HermesDB:
                 self._last_message_search_stale = False
                 return self._cached_message_search_results
             try:
+                session_ids: set[str] = set()
                 if self._messages_fts_enabled(conn):
                     try:
                         session_ids = self._search_session_ids_by_fts(conn, normalized)
-                    except sqlite3.Error:
-                        session_ids = self._search_session_ids_by_like(conn, normalized)
-                    else:
-                        # FTS matches whole tokens, so a mid-token substring
-                        # legitimately misses; LIKE is what finds it.
-                        if not session_ids:
-                            session_ids = self._search_session_ids_by_like(conn, normalized)
-                else:
-                    session_ids = self._search_session_ids_by_like(conn, normalized)
+                    except sqlite3.Error as exc:
+                        # Interrupts clear SQLite's interrupt flag; propagate
+                        # immediately instead of launching a full LIKE scan.
+                        if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+                            raise
+                # Token matches do not cover substrings inside other sessions' tokens.
+                session_ids.update(self._search_session_ids_by_like(conn, normalized))
                 self._cached_message_search_query = normalized
                 self._cached_message_search_results = session_ids
                 self._cached_message_search_initialized = True
@@ -588,10 +692,12 @@ class HermesDB:
             if conn is None:
                 raise sqlite3.OperationalError(f"database unavailable: {self._path}")
             try:
-                return fn(conn)
+                result = fn(conn)
             except sqlite3.Error:
                 self._record_read_error()
                 raise
+            self._consecutive_errors = 0
+            return result
 
     def _read_cached(
         self,
@@ -670,19 +776,22 @@ class HermesDB:
 
     def _search_session_ids_by_like(self, conn: sqlite3.Connection, query: str) -> set[str]:
         pattern = f"%{_escape_like_pattern(query.lower())}%"
-        # The OR pair must stay parenthesised: AND binds tighter, so an unbracketed
-        # active filter would only constrain the tool_name branch.
-        active_filter = (
-            " AND COALESCE(active, 1) = 1" if self._filters_inactive_messages(conn) else ""
-        )
+        columns = self._message_columns(conn)
+        matches = [
+            f"LOWER(COALESCE({column}, '')) LIKE ? ESCAPE '\\'"
+            for column in ("content", "tool_name")
+            if column in columns
+        ]
+        if not matches or "session_id" not in columns:
+            return set()
+        active_filter = " AND COALESCE(active, 1) = 1" if "active" in columns else ""
         cur = conn.execute(
             "SELECT DISTINCT session_id "
             "FROM messages "
-            "WHERE (LOWER(COALESCE(content, '')) LIKE ? ESCAPE '\\' "
-            "OR LOWER(COALESCE(tool_name, '')) LIKE ? ESCAPE '\\')"
+            f"WHERE ({' OR '.join(matches)})"
             f"{active_filter} "
             "LIMIT ?",
-            (pattern, pattern, _LIKE_SEARCH_LIMIT),
+            (*([pattern] * len(matches)), _LIKE_SEARCH_LIMIT),
         )
         return {str(row[0]) for row in cur.fetchall() if row[0]}
 
@@ -713,13 +822,14 @@ def _escape_like_pattern(query: str) -> str:
     return query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def readonly_sqlite_uri(path: Path, *, immutable: bool) -> str:
-    """The read-only SQLite URI for ``path``; ``immutable`` for sidecar-free sources.
+def _sqlite_header_is_wal(path: Path) -> bool:
+    with _open_regular_file(path) as handle:
+        header = handle.read(20)
+    return header.startswith(b"SQLite format 3\x00") and header[18:20] == b"\x02\x02"
 
-    ``immutable=1`` tells SQLite the file cannot change, so it takes no locks
-    and never creates ``-wal``/``-shm`` beside it; only valid when no WAL exists
-    (or for a private snapshot hermesd owns).
-    """
+
+def readonly_sqlite_uri(path: Path, *, immutable: bool) -> str:
+    """Use an immutable open for sidecar-free WAL sources and read-only for private copies."""
     suffix = "?mode=ro&immutable=1" if immutable else "?mode=ro"
     return f"{path.resolve().as_uri()}{suffix}"
 
@@ -728,27 +838,74 @@ def readonly_sqlite_uri(path: Path, *, immutable: bool) -> str:
 _SNAPSHOT_ATTEMPTS = 2
 
 
-def _snapshot_stability_key(
-    db_path: Path, wal_path: Path
-) -> tuple[tuple[int, int, int] | None, int | None]:
-    signature = _db_source_signature(db_path)
-    db_key = signature[0] if signature is not None else None
+def _snapshot_stability_key(db_path: Path) -> tuple[_DbFileSignature, tuple[int, int] | None]:
+    main, wal, _journal = _read_db_source_signature(db_path)
+    return main, (wal[0], wal[1]) if wal is not None else None
+
+
+def _assert_regular_sqlite_file(path: Path) -> None:
+    """Reject symlinks, FIFOs, directories, and devices before sqlite3.connect."""
+    st = os.lstat(path)
+    if not S_ISREG(st.st_mode):
+        raise OSError(f"Refusing to open non-regular SQLite database: {path}")
+
+
+def _copy_regular_file(src: Path, dst: Path) -> None:
+    """Copy a non-symlink regular file without blocking on FIFOs or preserving 0444 mode."""
+    with _open_regular_file(src) as reader, dst.open("wb") as writer:
+        shutil.copyfileobj(reader, writer)
+
+
+def _assert_no_active_rollback_journal(db_path: Path) -> None:
+    journal = db_path.with_name(f"{db_path.name}-journal")
     try:
-        wal_inode: int | None = wal_path.stat().st_ino
+        with _open_regular_file(journal) as handle:
+            first_byte = handle.read(1)
     except FileNotFoundError:
-        wal_inode = None
-    return db_key, wal_inode
+        return
+    # SQLite invalidates retained PERSIST journals by zeroing the header.
+    if first_byte not in (b"", b"\x00"):
+        raise OSError(f"SQLite rollback journal is active: {db_path}")
+
+
+def _snapshot_temp_parent(protected_home: Path) -> Path:
+    # gettempdir() probes candidates by creating a file. Validate each path
+    # before passing it explicitly to TemporaryDirectory.
+    for candidate in (
+        tempfile.tempdir,
+        os.getenv("TMPDIR"),
+        os.getenv("TEMP"),
+        os.getenv("TMP"),
+        "/tmp",
+        "/var/tmp",
+    ):
+        if candidate:
+            try:
+                directory = Path(os.fsdecode(candidate)).resolve()
+                if (
+                    not _path_is_within(directory, protected_home)
+                    and directory.is_dir()
+                    and os.access(directory, os.W_OK | os.X_OK)
+                ):
+                    return directory
+            except (OSError, RuntimeError):
+                continue
+    raise OSError("No writable SQLite snapshot directory outside the Hermes home")
 
 
 def snapshot_wal_database(
-    db_path: Path, *, prefix: str
+    db_path: Path, *, prefix: str, protected_home: Path | None = None
 ) -> tuple[tempfile.TemporaryDirectory[str], Path]:
-    """Copy a WAL-mode database and its -wal sidecar into a fresh temp dir.
+    """Copy a database and any WAL sidecar into a private temporary directory.
 
     Returns the TemporaryDirectory (caller owns cleanup) and the snapshot db
     path. A missing -wal is allowed; a present one must resolve safely under
     db_path's directory or the snapshot is refused. -shm is not copied: SQLite
     rebuilds the wal-index from the WAL in the private snapshot directory.
+
+    An active rollback journal may correspond to uncommitted pages in the db
+    file. Reject the read before or after copying if a journal is active, and
+    verify the file's signature to catch a completed transaction racing the copy.
 
     The db and -wal are copied separately, so a checkpoint landing between
     the two copies would pair mismatched files. A checkpoint rewrites the db,
@@ -758,26 +915,30 @@ def snapshot_wal_database(
     meanwhile are harmless: SQLite ignores a torn tail by frame checksum, so a
     busy writer does not make every snapshot fail.
     """
-    snapshot_dir = tempfile.TemporaryDirectory(prefix=prefix)
+    snapshot_dir = tempfile.TemporaryDirectory(
+        prefix=prefix, dir=_snapshot_temp_parent(protected_home or db_path.parent)
+    )
     snapshot_root = Path(snapshot_dir.name)
     snapshot_db = snapshot_root / db_path.name
     wal_path = db_path.with_name(f"{db_path.name}-wal")
     snapshot_wal = snapshot_root / wal_path.name
     try:
         for _attempt in range(_SNAPSHOT_ATTEMPTS):
-            before = _snapshot_stability_key(db_path, wal_path)
-            shutil.copy2(db_path, snapshot_db)
+            before = _snapshot_stability_key(db_path)
+            _assert_no_active_rollback_journal(db_path)
+            _copy_regular_file(db_path, snapshot_db)
             snapshot_wal.unlink(missing_ok=True)
             if wal_path.is_symlink():
                 raise OSError(f"Refusing to snapshot unsafe SQLite sidecar: {wal_path}")
             if _exists_strict(wal_path):
                 if not _safe_child_path(wal_path, db_path.parent):
                     raise OSError(f"Refusing to snapshot unsafe SQLite sidecar: {wal_path}")
-                shutil.copy2(wal_path, snapshot_wal)
-            if _snapshot_stability_key(db_path, wal_path) == before:
+                _copy_regular_file(wal_path, snapshot_wal)
+            _assert_no_active_rollback_journal(db_path)
+            if _snapshot_stability_key(db_path) == before:
                 return snapshot_dir, snapshot_db
         raise OSError(f"SQLite database changed during snapshot: {db_path}")
-    except OSError:
+    except BaseException:
         snapshot_dir.cleanup()
         raise
 

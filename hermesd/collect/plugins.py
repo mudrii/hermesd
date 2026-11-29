@@ -22,9 +22,10 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from hermesd.collect.common import _as_list
-from hermesd.collect.redaction import _redact_secret_url
+from hermesd.collect.redaction import _redact_secret_text, _redact_url_capped
 from hermesd.models import _FULL_REVISION_PATTERN, MANIFEST_NAMES, PluginActivation
 
 # Relay lifecycle is owned by Hermes core; an out-of-tree copy would compete for
@@ -44,11 +45,17 @@ _VALID_PLUGIN_KINDS = frozenset(
 # (plugins_discovery.py:127-131).
 MAX_PLUGIN_SCAN_DEPTH = 1
 
-# Installer sidecars. They are keyed differently, which is the trap: one is a
-# single file under plugins/ keyed by *manifest name*, the other is one file per
-# plugin directory.
+# Installer-owned receipt keyed by plugin directory name.
 INSTALL_METADATA_NAME = ".install-metadata.json"
-CATALOG_SIDECAR_NAME = ".hermes-catalog.json"
+# Foreign agent-harness plugin directories skipped by upstream plugins_discovery.py:36.
+FOREIGN_HARNESS_DIRS = frozenset(
+    {".claude-plugin", ".codex-plugin", ".cursor-plugin", ".devin-plugin", ".kimi-plugin"}
+)
+# Upstream offline-pin staleness cutoff (plugin_catalog.py:43): past 24h entries are
+# dropped while cached removals remain an indefinite kill list.
+LIVE_CATALOG_MAX_STALE_SECONDS = 24 * 60 * 60
+PLUGIN_CATALOG_MAX_BYTES = 16 * 1024 * 1024
+IN_BOTH_LISTS_REASON = "listed in both plugins.enabled and plugins.disabled — disabled wins"
 
 # The schema a portable Agent Plugin must declare, and the name grammar it must
 # satisfy (agent_plugins.py:16,24,92-99).
@@ -71,6 +78,7 @@ class PluginGate:
 
     activation: PluginActivation
     reason: str = ""
+    in_both_lists: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,11 +115,12 @@ class InstallProvenance:
 
 @dataclass(frozen=True, slots=True)
 class CatalogProvenance:
-    """One ``<plugin_dir>/.hermes-catalog.json`` sidecar — what was reviewed."""
+    """Catalog identity and revisions from the installer-owned receipt."""
 
     name: str = ""
     repo: str = ""
     sha: str = ""
+    pin: str | None = None
     tier: str = ""
     installed_at: str = ""
 
@@ -153,7 +162,17 @@ def plugin_name_set(value: object) -> frozenset[str]:
 
 def detect_kind_from_source(source_text: str) -> str:
     """Kind implied by source markers, mirroring upstream's import-free scan."""
-    if "register_memory_provider" in source_text or "MemoryProvider" in source_text:
+    if any(
+        marker in source_text
+        for marker in (
+            "register_memory_provider",
+            "MemoryProvider",
+            "register_cron_scheduler",
+            "CronScheduler",
+            "register_computer_use_provider",
+            "ComputerUseProvider",
+        )
+    ):
         return "exclusive"
     if "register_provider" in source_text and "ProviderProfile" in source_text:
         return "model-provider"
@@ -198,7 +217,12 @@ def gate_plugin(
             PluginActivation.REMOVED, "removed — Relay lifecycle is owned by Hermes core"
         )
     if names & disabled:
-        return PluginGate(PluginActivation.DISABLED, "disabled via config")
+        in_both_lists = bool(names & enabled)
+        return PluginGate(
+            PluginActivation.DISABLED,
+            IN_BOTH_LISTS_REASON if in_both_lists else "disabled via config",
+            in_both_lists=in_both_lists,
+        )
     if kind == "exclusive":
         return PluginGate(
             PluginActivation.CATEGORY_OWNED,
@@ -300,9 +324,9 @@ def parse_portable_manifest(data: object) -> tuple[PortableManifest | None, str]
     ):
         return None, "plugin.json extension namespace values must be objects"
     return PortableManifest(
-        name=name,
-        version=str(data.get("version") or ""),
-        description=str(data.get("description") or ""),
+        name=name[:120],
+        version=_redact_secret_text(str(data.get("version") or "")[:256])[:64],
+        description=_redact_secret_text(str(data.get("description") or "")[:4096])[:400],
     ), ""
 
 
@@ -345,13 +369,33 @@ def declared_capabilities(value: object) -> tuple[list[str], int]:
 # --------------------------------------------------------------------------
 
 
+_SCP_URL_RE = re.compile(r"^(?:[^@/\s]+@)?([^:/\s]+):(?!//)(.+)$")
+
+
 def normalize_repo(value: object) -> str:
-    """Upstream's repo normalization (``plugin_catalog.py:194-195``): ``.git``/
-    trailing-slash/case insensitive, so a kill-list row cannot be dodged by
-    respelling the URL."""
+    """Canonical ``host/path`` for a repo URL (``plugin_catalog.py:280-297``).
+
+    Scheme, user, ``www.``, ``.git`` and trailing slashes are spelling, not
+    identity — so ``git@github.com:Evil/Bad.git`` matches
+    ``https://github.com/evil/bad``.
+    """
     if not isinstance(value, str):
         return ""
-    return value.strip().rstrip("/").removesuffix(".git").lower()
+    text = value.strip()
+    if not text:
+        return ""
+    scp = _SCP_URL_RE.match(text)
+    if scp:
+        host, path = scp.group(1), scp.group(2)
+    else:
+        try:
+            parts = urlsplit(text) if "://" in text else None
+        except ValueError:
+            parts = None
+        host, path = (parts.hostname or "", parts.path) if parts else ("", text)
+    host = host.lower().removeprefix("www.")
+    path = path.strip("/").lower().removesuffix(".git").rstrip("/")
+    return f"{host}/{path}" if host else path
 
 
 def parse_catalog_cache(
@@ -395,11 +439,47 @@ def parse_catalog_cache(
                 # Kept as written: the repo is display text upstream too
                 # (plugin_catalog.py:144); matching normalizes both sides.
                 repo=_bounded(raw.get("repo"), _MAX_PROVENANCE_CHARS),
-                reason=_bounded(raw.get("reason"), _MAX_PROVENANCE_CHARS),
+                reason=_redact_secret_text(_bounded(raw.get("reason"), 4096))[
+                    :_MAX_PROVENANCE_CHARS
+                ],
                 date=_bounded(raw.get("date"), _MAX_PROVENANCE_CHARS),
             )
         )
     return entries, removed
+
+
+@dataclass(frozen=True, slots=True)
+class RemovedCatalogIndex:
+    """O(1) lookup index over kill-list rows by exact name and normalized repo."""
+
+    by_name: dict[str, RemovedCatalogEntry]
+    by_repo: dict[str, RemovedCatalogEntry]
+
+    @classmethod
+    def from_rows(cls, removed: list[RemovedCatalogEntry]) -> RemovedCatalogIndex:
+        by_name: dict[str, RemovedCatalogEntry] = {}
+        by_repo: dict[str, RemovedCatalogEntry] = {}
+        for row in removed:
+            by_name.setdefault(row.name, row)
+            if row.repo:
+                norm = normalize_repo(row.repo)
+                if norm:
+                    by_repo.setdefault(norm, row)
+        return cls(by_name=by_name, by_repo=by_repo)
+
+    def match(self, *candidates: str) -> RemovedCatalogEntry | None:
+        for candidate in candidates:
+            if not candidate:
+                continue
+            hit = self.by_name.get(candidate)
+            if hit is not None:
+                return hit
+            norm = normalize_repo(candidate)
+            if norm:
+                hit = self.by_repo.get(norm)
+                if hit is not None:
+                    return hit
+        return None
 
 
 def removed_catalog_match(
@@ -413,32 +493,18 @@ def removed_catalog_match(
     matches a row by exact name or by normalized repo; a row without a repo
     matches by name only.
     """
-    for candidate in candidates:
-        if not candidate:
-            continue
-        candidate_repo = normalize_repo(candidate)
-        for row in removed:
-            if candidate == row.name or (row.repo and candidate_repo == normalize_repo(row.repo)):
-                return row
-    return None
+    return RemovedCatalogIndex.from_rows(removed).match(*candidates)
 
 
-def catalog_update_available(sidecar_sha: str, cache_entry: CatalogCacheEntry | None) -> bool:
-    """Whether the catalog pins a different commit than the one reviewed here.
-
-    Compares the sidecar's recorded sha against the live entry's pin, as
-    ``catalog_row_fields`` does (``plugins_cmd_catalog.py:283-291``). Both
-    sides must be full 40-hex revisions first: a malformed sha is a corrupt
-    sidecar, not a move, and claiming drift from it would invent a comparison
-    hermesd cannot make (same discipline as ``PluginInfo.provenance_drift``).
-    """
-    if cache_entry is None:
+def catalog_update_available(
+    catalog_sha: str, catalog_pin: str | None, cache_entry: CatalogCacheEntry | None
+) -> bool:
+    """Compare the installed commit and any verified tag object against the cached pin."""
+    installed = _revision(catalog_sha)
+    if not installed or cache_entry is None:
         return False
-    if not _FULL_REVISION_PATTERN.fullmatch(sidecar_sha.lower()):
-        return False
-    if not _FULL_REVISION_PATTERN.fullmatch(cache_entry.sha.lower()):
-        return False
-    return sidecar_sha.lower() != cache_entry.sha.lower()
+    current = _revision(cache_entry.sha)
+    return bool(current) and current not in (installed, _revision(catalog_pin))
 
 
 # --------------------------------------------------------------------------
@@ -479,32 +545,42 @@ def install_provenance(entry: object) -> InstallProvenance:
     return InstallProvenance(
         revision=revision,
         pinned_revision=revision if entry.get("pinned") is True else "",
-        source=_redact_secret_url(str(entry.get("source") or ""))[:_MAX_PROVENANCE_CHARS],
+        source=_redact_url_capped(entry.get("source"), _MAX_PROVENANCE_CHARS),
     )
 
 
-def catalog_provenance(data: object) -> CatalogProvenance | None:
-    """Parsed ``.hermes-catalog.json``, or None for a non-catalog install.
+def catalog_provenance_from_install(entry: object) -> CatalogProvenance | None:
+    """Authoritative catalog provenance stored on ``.install-metadata.json``.
 
-    Mirrors ``read_catalog_sidecar`` (``plugins_cmd_catalog.py:76-85``): absent,
-    corrupt, or missing ``catalog_name`` all mean "not from the catalog" — never
-    an error, and never a fabricated value.
-
-    The ``sha`` here is the catalog's **reviewed** commit, not the installed one.
-    ``install_catalog_entry`` (``:108-118``) installs at ``ref or entry.sha`` and
-    then writes the sidecar from ``entry``, so an explicit ``--ref`` leaves this
-    file describing a commit that is not on disk. That is why the two SHAs are
-    carried separately and their disagreement is surfaced instead of resolved.
+    Mirrors ``plugins_cmd_catalog.py:146-186``: reads the nested ``catalog``
+    dict first, then legacy top-level ``catalog_name``/``catalog_tier`` fields,
+    ignoring anything inside the plugin directory itself.
     """
-    if not isinstance(data, dict):
+    if not isinstance(entry, dict):
         return None
-    name = data.get("catalog_name")
-    if not isinstance(name, str) or not name.strip():
+    block = entry.get("catalog")
+    if isinstance(block, dict):
+        name = block.get("name")
+        if isinstance(name, str) and name.strip():
+            raw_pin = block.get("pin")
+            return CatalogProvenance(
+                name=_bounded(name, _MAX_PROVENANCE_CHARS),
+                repo=_redact_url_capped(block.get("repo"), _MAX_PROVENANCE_CHARS),
+                sha=_revision(block.get("sha")),
+                pin="" if raw_pin == "" else _revision(raw_pin) or None,
+                tier=_bounded(block.get("tier") or "community", _MAX_TIER_CHARS),
+                installed_at=_bounded(block.get("installed_at"), _MAX_PROVENANCE_CHARS),
+            )
         return None
-    return CatalogProvenance(
-        name=name.strip()[:_MAX_PROVENANCE_CHARS],
-        repo=_redact_secret_url(str(data.get("repo") or ""))[:_MAX_PROVENANCE_CHARS],
-        sha=_revision(data.get("sha")),
-        tier=_bounded(data.get("tier"), _MAX_TIER_CHARS),
-        installed_at=_bounded(data.get("installed_at"), _MAX_PROVENANCE_CHARS),
-    )
+    legacy_name = entry.get("catalog_name")
+    if isinstance(legacy_name, str) and legacy_name.strip():
+        source = str(entry.get("source") or "").split("#", 1)[0]
+        sha = _revision(entry.get("revision"))
+        return CatalogProvenance(
+            name=_bounded(legacy_name, _MAX_PROVENANCE_CHARS),
+            repo=_redact_url_capped(source, _MAX_PROVENANCE_CHARS),
+            sha=sha,
+            pin=sha or None,
+            tier=_bounded(entry.get("catalog_tier") or "community", _MAX_TIER_CHARS),
+        )
+    return None

@@ -59,7 +59,11 @@ A tag is publish-eligible only when all of the following hold:
    to have the expected workflow provenance, completed status, and successful
    conclusion. Missing, failed, cancelled, stale, or still-running evidence
    refuses publication.
-3. Tag/package-version/changelog agreement (checked in `release-build`).
+3. Tag/package-version/changelog agreement (checked in `release-build`),
+   with wheel/sdist smoke installs executed against isolated copies of the
+   built artifacts and SHA-256 digests (`wheel-sha256` / `sdist-sha256` job
+   outputs) verified before upload and again in `pypi-publish` prior to
+   publication.
 4. The `pypi` GitHub environment accepts only `v*` tag refs. Publication uses
    OIDC trusted publishing after the eligibility and release-test jobs succeed.
 
@@ -96,8 +100,14 @@ after creation. They do not prove protected-`main` ancestry; the
   with the full tests and installed CLI/Git smoke checks.
 - Intel macOS uses the separately pinned `nixpkgs-26.05-darwin` package set;
   the primary Nixpkgs revision no longer supports `x86_64-darwin`. All four
-  systems remain required in CI. Review this Intel package-set choice before
-  its upstream security-support window ends at the end of 2026.
+  systems remain required in CI. **Decision deadline (AUD-015, reviewed
+  2026-11-28):** upstream security support for `nixpkgs-26.05-darwin` ends
+  2026-12-31. Before 2026-12-31, either migrate `nixpkgsIntelDarwin` to a
+  supported Intel Darwin source or drop `x86_64-darwin` from `flake.nix` and
+  `.github/workflows/ci.yml` (`macos-15-intel`). Nixpkgs 26.05 is the final
+  upstream release supporting this target. The platform decision is still
+  open. The Intel job passed at the `17a61a6` feature code checkpoint.
+  [Nixpkgs 26.05 support announcement](https://nixos.org/blog/announcements/2026/nixos-2605/) · [Intel Nix CI job](https://github.com/mudrii/hermesd/actions/runs/46269013927/job/141365493430)
 - Dependabot opens weekly PRs for GitHub Actions (minor/patch grouped,
   majors separate), uv, and Docker. Security alerts and security updates
   from repository settings are always active and unaffected by cadence.

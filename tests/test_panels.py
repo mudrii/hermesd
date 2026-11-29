@@ -837,7 +837,7 @@ def test_operations_panel_detail_shows_response_store():
     assert "Response Store" in text
     assert "2 conversations" in text
     assert "3 responses" in text
-    assert "20.5K" in text
+    assert "20.0 KB" in text
     assert "No operations artifacts found" not in text
 
 
@@ -1002,9 +1002,9 @@ def test_operations_panel_detail_size_and_age_labels():
     )
     panel = render_panel(12, state, Theme(), detail=True)
     text = render_to_str(panel, width=80, no_color=True)
-    assert "2.5M" in text
-    assert "500" in text
-    assert "1.2K" in text
+    assert "2.4 MB" in text
+    assert "500 B" in text
+    assert "1.2 KB" in text
     assert re.search(r"\b\d+s\b", text)
     assert "5m" in text
     assert "2h" in text

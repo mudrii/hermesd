@@ -70,7 +70,7 @@ CREATE TABLE run_idempotency (
 
 
 def create_runs_db(conn: sqlite3.Connection, *, legacy: bool = False) -> None:
-    """Create run_idempotency. DELETE journal keeps reads on immutable=1."""
+    """Create run_idempotency in DELETE rollback-journal mode (snapshotted on read)."""
     conn.execute("PRAGMA journal_mode=DELETE")
     conn.executescript(LEGACY_RUN_IDEMPOTENCY_DDL if legacy else RUN_IDEMPOTENCY_DDL)
 
@@ -132,7 +132,7 @@ def _build_populated_db(db_path: Path, *, legacy: bool = False) -> None:
             fingerprint="fp-a",
             status="running",
             owner_pid=4242,
-            owner_started=1775791399,
+            owner_started=int(_NOW - _HOUR) * 100,
             retention_until=_NOW + 12 * _HOUR,
             created_at=_NOW - 2 * _HOUR,
             updated_at=_NOW - 60.0,
@@ -326,7 +326,11 @@ def test_api_run_reservation_carries_ownership_without_a_timestamp(
 
 
 def test_api_run_owner_liveness_uses_the_injected_probe(hermes_home: Path, runs_db: Path):
-    alive = _collect(hermes_home, pid_exists=lambda pid: pid == 4242).operations.api_runs
+    alive = _collect(
+        hermes_home,
+        pid_exists=lambda pid: pid == 4242,
+        process_start_times=lambda pids: dict.fromkeys(pids, _NOW - _HOUR),
+    ).operations.api_runs
     dead = _collect(hermes_home, pid_exists=lambda pid: False).operations.api_runs
 
     alive_by_run = {item.run_id: item for item in alive.reservations}
@@ -702,7 +706,15 @@ def test_api_runs_issues_no_query_that_selects_an_excluded_column(
     for sql in queries:
         lowered = sql.lower()
         assert "select *" not in lowered, sql
-        assert "fingerprint" not in lowered, sql
+        # Select projection must never carry fingerprint or idempotency_key.
+        # Filtering WHERE fingerprint = 'closed' is permitted for v0.23 closed tombstones.
+        select_clause = lowered.split(" from ", 1)[0]
+        assert "fingerprint" not in select_clause, sql
+        if "fingerprint" in lowered:
+            assert (
+                "fingerprint = 'closed'" in lowered
+                or "coalesce(fingerprint, '') <> 'closed'" in lowered
+            ), sql
         assert "idempotency_key" not in lowered, sql
         # COUNT(DISTINCT scope) is the only place the tenant scope is touched.
         if "scope" in lowered:

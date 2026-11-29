@@ -9,7 +9,12 @@ from rich.table import Table
 from rich.text import Text
 
 from hermesd.models import BackgroundProcessInfo, DashboardState, ToolStats, WorkerIdentity
-from hermesd.panels.formatting import IdentityMemo, sanitize_terminal_text, section_heading
+from hermesd.panels.formatting import (
+    IdentityMemo,
+    fmt_bytes,
+    sanitize_terminal_text,
+    section_heading,
+)
 from hermesd.panels.formatting import escape_terminal_text as escape
 from hermesd.theme import Theme
 
@@ -22,6 +27,8 @@ def render_tools(state: DashboardState, theme: Theme, detail: bool = False) -> P
 
 def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     lines = Text()
+    if state.operations.package_manager.tools_facts_corrupt:
+        lines.append("  ⚠ tool facts corrupt\n", style=theme.ui_warn)
     lines.append(f"  {state.available_tools} available", style=theme.banner_text)
     lines.append(f"  {state.total_tool_calls} calls\n", style=theme.ui_accent)
     lines.append("  Background: ", style=theme.ui_label)
@@ -31,7 +38,10 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
         lines.append(f"  ⚠ {orphaned} orphaned", style=theme.ui_warn)
     lines.append("\n")
     lines.append("  Checkpoints: ", style=theme.ui_label)
-    lines.append(f"{len(state.checkpoints)} repo\n", style=theme.banner_text)
+    lines.append(f"{len(state.checkpoints)} repo", style=theme.banner_text)
+    if state.disk.checkpoint_gc_pending or any(cp.gc_pending for cp in state.checkpoints):
+        lines.append("  ⚠ GC pending", style=theme.ui_warn)
+    lines.append("\n")
     unavailable = len(state.toolset_availability.unavailable_toolsets)
     if unavailable:
         plural = "" if unavailable == 1 else "s"
@@ -59,6 +69,8 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
         Text("\n"),
         *_background_processes_section(state, theme),
         Text("\n"),
+        *_pm_tools_section(state, theme),
+        *_lsp_section(state, theme),
         *_checkpoints_section(state, theme),
     ]
 
@@ -141,6 +153,29 @@ def _toolset_availability_lines(state: DashboardState, theme: Theme) -> list[Ren
     return [line]
 
 
+def _pm_tools_section(state: DashboardState, theme: Theme) -> list[RenderableType]:
+    pm = state.operations.package_manager
+    if not (pm.tools_facts_present or pm.tools_facts_corrupt):
+        return []
+    header = section_heading("Managed Tool Facts", theme, leading_blank=False)
+    line = Text(f"  {pm.tools_facts_count} managed tool(s) recorded", style=theme.banner_text)
+    if pm.tools_facts_corrupt:
+        line.append("  ⚠ tools/facts.corrupt present", style=theme.ui_warn)
+    line.append("\n")
+    return [header, line]
+
+
+def _lsp_section(state: DashboardState, theme: Theme) -> list[RenderableType]:
+    cfg = state.config
+    if not (cfg.lsp_enabled or cfg.lsp_installed_servers):
+        return []
+    header = section_heading("LSP Servers", theme, leading_blank=False)
+    status = "enabled" if cfg.lsp_enabled else "disabled"
+    names = ", ".join(sanitize_terminal_text(s) for s in cfg.lsp_installed_servers)
+    text = f"  {status}" + (f" · installed: {names}" if names else "") + "\n"
+    return [header, Text(text, style=theme.banner_text)]
+
+
 def _background_processes_section(state: DashboardState, theme: Theme) -> list[RenderableType]:
     header = section_heading(
         f"Background Processes ({len(state.background_processes)})", theme, leading_blank=False
@@ -174,33 +209,56 @@ def _background_processes_section(state: DashboardState, theme: Theme) -> list[R
 
 def _checkpoints_section(state: DashboardState, theme: Theme) -> list[RenderableType]:
     header = section_heading(f"Checkpoints ({len(state.checkpoints)})", theme, leading_blank=False)
+    sections: list[RenderableType] = [header]
+    gc_pending = state.disk.checkpoint_gc_pending or any(cp.gc_pending for cp in state.checkpoints)
+    if gc_pending or state.disk.checkpoint_legacy_count:
+        notice = Text("  ")
+        if gc_pending:
+            notice.append("⚠ GC pending", style=theme.ui_warn)
+        if state.disk.checkpoint_legacy_count:
+            if gc_pending:
+                notice.append("  ·  ", style=theme.banner_dim)
+            notice.append(
+                f"{state.disk.checkpoint_legacy_count} legacy archive(s) "
+                f"({fmt_bytes(state.disk.checkpoint_legacy_bytes)})",
+                style=theme.banner_dim,
+            )
+        notice.append("\n")
+        sections.append(notice)
     if not state.checkpoints:
-        return [header, Text("  No filesystem checkpoints\n", style=theme.banner_dim)]
+        sections.append(Text("  No filesystem checkpoints\n", style=theme.banner_dim))
+        return sections
     checkpoint_table = Table(box=None, show_header=True, padding=(0, 1))
     checkpoint_table.add_column("Workdir", style=theme.ui_label, min_width=16)
     checkpoint_table.add_column("Commits", justify="right", style=theme.ui_accent, min_width=7)
+    checkpoint_table.add_column("Store", style=theme.banner_dim)
     checkpoint_table.add_column("Latest", style=theme.banner_text, ratio=1)
     checkpoint_table.add_column("When", style=theme.banner_dim, min_width=8)
     for checkpoint in state.checkpoints:
         checkpoint_table.add_row(
             escape(checkpoint.workdir_name or checkpoint.repo_id),
             str(checkpoint.commit_count),
+            f"v{checkpoint.storage_version}" if checkpoint.storage_version else "—",
             escape(checkpoint.last_reason) if checkpoint.last_reason else "—",
             _started_label(checkpoint.last_checkpoint_at or 0.0),
         )
-    return [header, checkpoint_table]
+    sections.append(checkpoint_table)
+    return sections
 
 
 def _pid_label(pid: int, alive: bool, identity: WorkerIdentity = WorkerIdentity.NONE) -> str:
     """PID cell, marked with ✗ when the recorded pid is gone.
 
     A live pid whose start time no longer matches the recorded ``create_time``
-    belongs to another process, so it is marked as reused rather than alive.
+    belongs to another process, so it is marked as reused rather than alive;
+    ``UNVERIFIED`` marks a live pid whose start time could not be confirmed.
     """
     if not pid:
         return "—"
     if identity is WorkerIdentity.REUSED:
         return f"{pid} ✗ pid reused"
+    if identity is WorkerIdentity.UNVERIFIED:
+        return f"{pid} ?" if alive else f"{pid} ✗"
     return str(pid) if alive else f"{pid} ✗"
 
 

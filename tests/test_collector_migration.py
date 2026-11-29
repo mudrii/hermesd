@@ -58,6 +58,7 @@ def _write_gateway_state(
     running: bool = True,
     pid: object = 4242,
     platforms: object = None,
+    start_time: int | None = None,
 ) -> None:
     payload: dict[str, object] = {
         "gateway_state": "running" if running else "stopped",
@@ -67,7 +68,14 @@ def _write_gateway_state(
         payload["pid"] = pid
     if served is not None:
         payload["served_profiles"] = served
+    if start_time is not None:
+        payload["start_time"] = start_time
     (home / "gateway_state.json").write_text(json.dumps(payload))
+
+
+def _write_gateway_pid(home: Path, pid: int, birth: float) -> None:
+    marker = {"pid": pid, "start_time": int(birth * 100), "kind": "hermes-gateway"}
+    (home / "gateway.pid").write_text(json.dumps(marker))
 
 
 def _write_config(home: Path, *, multiplex: object = True, nested: bool = True) -> None:
@@ -77,6 +85,16 @@ def _write_config(home: Path, *, multiplex: object = True, nested: bool = True) 
     else:
         cfg["multiplex_profiles"] = multiplex
     (home / "config.yaml").write_text(yaml.dump(cfg))
+
+
+def test_configured_standalone_policy_is_visible_without_manifest(hermes_home: Path) -> None:
+    (hermes_home / "config.yaml").write_text(
+        "gateway:\n  standalone: true\n  auto_multiplex_migration: false\n", encoding="utf-8"
+    )
+    state = _collect(hermes_home).migration
+    assert not state.manifest_present
+    assert state.standalone_shim
+    assert state.auto_multiplex_migration_disabled
 
 
 def _manifest(**overrides: object) -> dict[str, object]:
@@ -403,9 +421,15 @@ def test_a_live_replacement_does_not_authorize_the_previous_writers_topology(
             }
         },
     )
-    collector = Collector(hermes_home, pid_exists=lambda pid: pid == 9999, clock=_clock)
+    replacement_birth = NOW - 10
+    _write_gateway_pid(hermes_home, 9999, replacement_birth)
+    collector = Collector(
+        hermes_home,
+        pid_exists=lambda pid: pid == 9999,
+        process_start_times=lambda _pids: {9999: replacement_birth},
+        clock=_clock,
+    )
     try:
-        collector._find_gateway_launchd_pid = lambda: 9999
         state = collector.collect()
     finally:
         collector.close()
@@ -438,9 +462,11 @@ def test_a_live_fallback_without_a_matching_recorded_pid_cannot_authorize_topolo
         served=["default", "dev", "coding"],
         pid=recorded_pid,
     )
+    # Historical PID markers were numeric and can report liveness when the
+    # state file contains no owner whose identity could have been rejected.
+    (hermes_home / "gateway.pid").write_text("9999")
     collector = Collector(hermes_home, pid_exists=lambda pid: pid == 9999, clock=_clock)
     try:
-        collector._find_gateway_launchd_pid = lambda: 9999
         state = collector.collect()
     finally:
         collector.close()
@@ -452,12 +478,13 @@ def test_a_live_fallback_without_a_matching_recorded_pid_cannot_authorize_topolo
 
 
 def test_a_same_pid_fallback_cannot_authorize_the_recorded_topology(hermes_home: Path):
-    """A dead-then-live numeric PID may be reuse, not the recorded writer returning."""
+    """A verified new incarnation of the same PID cannot authorize old topology."""
     _write_config(hermes_home)
     _write_manifest(hermes_home)
     _write_gateway_state(
         hermes_home,
         served=["default", "dev", "coding"],
+        start_time=int((NOW - 60) * 100),
         platforms={
             "dev:telegram": {
                 "state": "connected",
@@ -465,9 +492,15 @@ def test_a_same_pid_fallback_cannot_authorize_the_recorded_topology(hermes_home:
             }
         },
     )
-    collector = Collector(hermes_home, pid_exists=lambda _pid: False, clock=_clock)
+    replacement_birth = NOW - 10
+    _write_gateway_pid(hermes_home, 4242, replacement_birth)
+    collector = Collector(
+        hermes_home,
+        pid_exists=lambda pid: pid == 4242,
+        process_start_times=lambda _pids: {4242: replacement_birth},
+        clock=_clock,
+    )
     try:
-        collector._find_gateway_launchd_pid = lambda: 4242
         state = collector.collect()
     finally:
         collector.close()
@@ -483,6 +516,8 @@ def test_an_invalidated_writer_stays_non_authoritative_until_the_state_is_rewrit
     hermes_home: Path,
 ):
     _multiplexed(hermes_home)
+    replacement_birth = NOW - 10
+    _write_gateway_pid(hermes_home, 4242, replacement_birth)
     probe_count = 0
 
     def pid_exists(_pid: int) -> bool:
@@ -490,9 +525,13 @@ def test_an_invalidated_writer_stays_non_authoritative_until_the_state_is_rewrit
         probe_count += 1
         return probe_count > 1
 
-    collector = Collector(hermes_home, pid_exists=pid_exists, clock=_clock)
+    collector = Collector(
+        hermes_home,
+        pid_exists=pid_exists,
+        process_start_times=lambda _pids: {4242: replacement_birth},
+        clock=_clock,
+    )
     try:
-        collector._find_gateway_launchd_pid = lambda: 4242
         first = collector.collect()
         second = collector.collect()
 

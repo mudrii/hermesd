@@ -10,11 +10,15 @@ from hermesd.models import (
     ApiRunReservation,
     ApiRunReservationsState,
     BackgroundProcessInfo,
+    CacheDirUsage,
     ChannelDirectoryState,
     ChannelPlatformInfo,
     CheckpointInfo,
+    ConfigBackupGroup,
+    ConfigBackupKind,
     ConfigSourceStamp,
     ConfigSummary,
+    ConversationGeneration,
     CredentialPoolEntry,
     CronBotChatReceipt,
     CronBotChatState,
@@ -33,18 +37,28 @@ from hermesd.models import (
     CronUsageState,
     CuratorLedgerAction,
     CuratorRun,
+    DailyUsage,
     DashboardState,
+    DatabaseJournal,
     DbRecoveryState,
+    DeadTargetSummary,
     DelegationInfo,
     DelegationLiveManifest,
     DelegationLiveTask,
+    DeliveryObligationSummary,
+    DesktopPluginInfo,
     DiscoveredRepoSummary,
+    DiskUsageState,
     DuplicatePlatformCredential,
+    FleetRelayState,
     ForensicFile,
+    GatewayBackendGroup,
+    GatewayConnectionSummary,
     GatewayHygieneState,
     GatewayRouteState,
     GatewayState,
     GoalSummary,
+    HealthSummary,
     HookInfo,
     HostedRoomState,
     HostedRoomSummary,
@@ -55,18 +69,28 @@ from hermesd.models import (
     KanbanState,
     KanbanTaskLink,
     KanbanTaskSummary,
+    LocalRuntimePresetDecision,
+    LocalRuntimeState,
+    LogFileUsage,
+    LogHealthCounter,
     LogLine,
+    LogSignatureCount,
     LogState,
+    LogStream,
+    LogStreamHealth,
     MCPCacheEntry,
     MCPCacheEntryState,
     MCPSchemaCache,
     MCPServerInfo,
     MemoryOverview,
+    MigrationProfileRecord,
+    MigrationState,
     ModelCacheSummary,
     ModelCooldown,
     ModelUsage,
     OperationsState,
     PairingPlatformSummary,
+    PendingActionSubsystem,
     PlatformStatus,
     PluginInfo,
     PRMonitorSummary,
@@ -76,22 +100,33 @@ from hermesd.models import (
     ProfilesState,
     ProfileSummary,
     ProjectSummary,
+    PromptCacheRouteEntry,
+    PromptCacheRoutesState,
     ProviderInfo,
     RateLimitHold,
+    RepoActivity,
     RetiredWalGeneration,
+    RuntimeStatus,
+    ServeRestartObligation,
     SessionCoordinationState,
     SessionInfo,
     SessionLease,
+    SkillCurationWindow,
     SkillInfo,
     SkillsMemory,
     SkillsPromptSnapshot,
+    StateSnapshotSummary,
     TerminalBreadcrumb,
     TerminalSessionReadout,
     TokenAnalytics,
     TokenBreakdown,
+    TokenWindowSummary,
     ToolGatewayRoute,
     ToolsetAvailability,
     ToolStats,
+    TopSession,
+    UpdateReceiptSummary,
+    UsageAnalytics,
     VerificationEventSummary,
     VerificationRootSummary,
 )
@@ -136,6 +171,15 @@ def _state_for(panel_num: int) -> DashboardState:
                 exit_diag_last_tag=INJECT,
                 forensic_files=[ForensicFile(name=INJECT, size_bytes=1, age_seconds=1.0)],
                 served_profiles=[INJECT],
+                dead_target_count=1,
+                dead_targets=[DeadTargetSummary(platform=INJECT, reason=INJECT)],
+                serve_restart_pending_count=1,
+                serve_restart_pending=[ServeRestartObligation(kind=INJECT, profile=INJECT)],
+                update_failures=[UpdateReceiptSummary(outcome=INJECT, failed_step=INJECT)],
+                gateway_backend_groups=[GatewayBackendGroup(profile=INJECT, host=INJECT)],
+                pending_deliveries=[
+                    DeliveryObligationSummary(platform=INJECT, state=INJECT, last_error=INJECT)
+                ],
                 platforms=[
                     PlatformStatus(
                         name=INJECT,
@@ -144,6 +188,15 @@ def _state_for(panel_num: int) -> DashboardState:
                         error_code=INJECT,
                         error_message=INJECT,
                     )
+                ],
+            ),
+            migration=MigrationState(
+                manifest_present=True,
+                manifest_parsed=True,
+                manifest_schema_valid=True,
+                migrated_at=INJECT,
+                secondaries=[
+                    MigrationProfileRecord(profile=INJECT, home=INJECT, service_kind=INJECT)
                 ],
             ),
             channels=ChannelDirectoryState(
@@ -243,6 +296,10 @@ def _state_for(panel_num: int) -> DashboardState:
                         was_auto_reset=True,
                     )
                 ],
+                generations=[
+                    ConversationGeneration(conversation_id=INJECT, generation=2, age_seconds=10.0)
+                ],
+                generation_total=1,
             ),
             terminal_sessions=TerminalSessionReadout(
                 sessions=[
@@ -257,6 +314,7 @@ def _state_for(panel_num: int) -> DashboardState:
         return DashboardState(
             sessions=[SessionInfo(session_id="sess_injection_tok", source=INJECT, model=INJECT)],
             token_analytics=TokenAnalytics(
+                windows=[TokenWindowSummary(label=INJECT, session_count=1, input_tokens=100)],
                 by_model=[TokenBreakdown(label=INJECT, session_count=1)],
                 by_provider=[TokenBreakdown(label=INJECT, session_count=1)],
                 usage_source="session_model_usage",
@@ -271,6 +329,19 @@ def _state_for(panel_num: int) -> DashboardState:
                 model_usage_7d=[
                     ModelUsage(model=INJECT, provider=INJECT, task=INJECT, api_calls=2)
                 ],
+            ),
+            usage_analytics=UsageAnalytics(
+                top_sessions_7d=[
+                    TopSession(
+                        session_id=INJECT,
+                        title=INJECT,
+                        source=INJECT,
+                        model=INJECT,
+                        input_tokens=100,
+                    )
+                ],
+                repos=[RepoActivity(repo_root=INJECT, sessions_7d=1, sessions_30d=1)],
+                daily=[DailyUsage(day=INJECT, sessions=1, input_tokens=100)],
             ),
         )
     if panel_num == 4:  # Tools
@@ -331,6 +402,16 @@ def _state_for(panel_num: int) -> DashboardState:
                 max_live_sessions=4,
                 streaming_enabled=True,
                 network_proxy_configured=True,
+                config_backups_present=True,
+                config_backup_groups=[
+                    ConfigBackupGroup(
+                        kind=ConfigBackupKind.GOOD,
+                        reason=INJECT,
+                        count=1,
+                        newest_stamp=INJECT,
+                    )
+                ],
+                auxiliary_slots=[INJECT],
             ),
         )
     if panel_num == 6:  # Cron
@@ -485,6 +566,7 @@ def _state_for(panel_num: int) -> DashboardState:
                 mcp_servers=[
                     MCPServerInfo(name=INJECT, transport=INJECT, target=INJECT, tool_filter=INJECT)
                 ],
+                desktop_plugins=[DesktopPluginInfo(name=INJECT)],
                 skills=[SkillInfo(name=INJECT, category="dev", description=INJECT)],
             ),
             config=ConfigSummary(
@@ -533,7 +615,23 @@ def _state_for(panel_num: int) -> DashboardState:
             session_id=INJECT,
             message=INJECT,
         )
-        return DashboardState(logs=LogState(agent_lines=[line]))
+        return DashboardState(
+            logs=LogState(
+                agent_lines=[line],
+                streams=[
+                    LogStream(name="agent", path=INJECT, lines=[line]),
+                    LogStream(name=INJECT, path=INJECT, lines=[line]),
+                ],
+                health=[
+                    LogStreamHealth(
+                        stream="agent",
+                        path=INJECT,
+                        counters=[LogHealthCounter(key="err", label=INJECT, last_1h=1, last_24h=1)],
+                        top=[LogSignatureCount(signature=INJECT, last_24h=1)],
+                    )
+                ],
+            )
+        )
     if panel_num == 9:  # Profiles
         return DashboardState(
             profile_mode_label=INJECT,
@@ -765,6 +863,30 @@ def _state_for(panel_num: int) -> DashboardState:
                         ],
                     )
                 ],
+                pending_action_total=1,
+                pending_actions=[PendingActionSubsystem(subsystem=INJECT, count=1)],
+                snapshot_count=1,
+                snapshots=[
+                    StateSnapshotSummary(
+                        name=INJECT,
+                        label=INJECT,
+                        manifest_present=True,
+                        failed_dbs=[INJECT],
+                        oversized_skipped=[INJECT],
+                    )
+                ],
+            ),
+            disk=DiskUsageState(
+                state_db_wal_verdict=INJECT,
+                log_files=[LogFileUsage(name=INJECT, size_bytes=1024)],
+                cache_hogs=[CacheDirUsage(name=INJECT, size_bytes=1024)],
+                databases=[DatabaseJournal(name=INJECT, journal_mode=INJECT, error=INJECT)],
+            ),
+            runtime=RuntimeStatus(
+                banner=INJECT,
+                estop_engaged=True,
+                estop_reason=INJECT,
+                estop_scope=INJECT,
             ),
         )
     if panel_num == 13:  # Curator
@@ -781,6 +903,7 @@ def _state_for(panel_num: int) -> DashboardState:
                 scheduler_state_present=True,
                 scheduler_last_run_at=INJECT,
                 scheduler_last_report_path=INJECT,
+                skill_windows=[SkillCurationWindow(name=INJECT, state=INJECT)],
                 ledger_recent=[
                     CuratorLedgerAction(ts=INJECT, actor=INJECT, action=INJECT, skill=INJECT)
                 ],
@@ -827,6 +950,84 @@ def test_panel_preserves_literal_brackets(panel_num: int, detail: bool) -> None:
     assert "\\[" not in rendered, f"panel {panel_num} {view} shows an escaped bracket"
 
 
+def test_v023_runtime_fleet_and_prompt_cache_fields_keep_literal_markup() -> None:
+    def tagged(value: str) -> str:
+        return f"{PAIR}{value}{CLOSER}"
+
+    state = DashboardState(
+        operations=OperationsState(
+            local_runtime=LocalRuntimeState(
+                present=True,
+                server_base_url=tagged("local"),
+                presets=[LocalRuntimePresetDecision(model_id=tagged("id"), refusal=tagged("why"))],
+            ),
+            fleet_relay=FleetRelayState(
+                connections_present=True,
+                connection_count=1,
+                launch_mode=tagged("launch"),
+                connections=[
+                    GatewayConnectionSummary(
+                        label=tagged("label"),
+                        kind=tagged("kind"),
+                        auth_mode=tagged("auth"),
+                        url=tagged("target"),
+                        header_names=[tagged("header")],
+                    )
+                ],
+                live_delivery_present=True,
+                live_delivery_status_counts={tagged("delivery"): 1},
+            ),
+        ),
+        token_analytics=TokenAnalytics(
+            prompt_cache_routes=PromptCacheRoutesState(
+                present=True,
+                active_route_count=1,
+                rule_counts={tagged("count"): 1},
+                routes=[
+                    PromptCacheRouteEntry(
+                        provider=tagged("provider"),
+                        endpoint=tagged("endpoint"),
+                        model=tagged("model"),
+                        mode=tagged("mode"),
+                        rule=tagged("rule"),
+                    )
+                ],
+            ),
+        ),
+        config=ConfigSummary(
+            approvals_smart_policy=tagged("policy"),
+            webapp_enabled=True,
+            webapp_host=tagged("bind"),
+            lsp_installed_servers=[tagged("binary")],
+        ),
+        integrations=IntegrationsState(vault_present=True, vault_key_storage=tagged("vault")),
+    )
+    panels = {
+        3: ("count", "provider", "endpoint", "model", "mode", "rule"),
+        5: ("policy", "bind", "binary"),
+        7: ("vault",),
+        12: (
+            "local",
+            "id",
+            "why",
+            "launch",
+            "label",
+            "kind",
+            "auth",
+            "target",
+            "header",
+            "delivery",
+        ),
+    }
+
+    for panel_id, labels in panels.items():
+        panel = render_panel(panel_id, state, Theme(), detail=True)
+        rendered = render_to_str(panel, width=200, no_color=True)
+        for label in labels:
+            assert tagged(label) in rendered, (panel_id, label)
+        assert "\\[" not in rendered
+
+
 @pytest.mark.parametrize(
     "payload",
     [
@@ -856,3 +1057,154 @@ def test_panel_strips_terminal_control_sequences(
     # field reaches the screen, the literal payload has to still be readable.
     if detail or panel_num not in _NO_FREE_TEXT_COMPACT_PANELS:
         assert "beforeafter" in rendered
+
+
+def test_memory_detail_sanitizes_drift_backup_filename() -> None:
+    state = DashboardState(
+        memory=MemoryOverview(drift_backup_count=1, drift_backup_files=["MEMORY.md\x7f.backup"])
+    )
+
+    rendered = render_to_str(render_panel(10, state, Theme(), detail=True), no_color=True)
+
+    assert "MEMORY.md.backup" in rendered
+    assert "\x7f" not in rendered
+
+
+@pytest.mark.parametrize("count, suffix", [(1, ""), (3, "(+1 more)")])
+def test_hosted_room_detail_sanitizes_pending_labels_and_counts_overflow(
+    count: int, suffix: str
+) -> None:
+    state = DashboardState(
+        operations=OperationsState(
+            hosted_rooms=HostedRoomState(
+                db_present=True,
+                pending_handoff_count=count,
+                pending_handoff_rooms=[
+                    HostedRoomSummary(room_id="room\x7f-1", name="Plan\x7fning"),
+                    HostedRoomSummary(room_id="room\x7f-2"),
+                ],
+            )
+        )
+    )
+
+    rendered = render_to_str(
+        render_panel(12, state, Theme(), detail=True), width=160, no_color=True
+    )
+    row = next(line for line in rendered.splitlines() if "Pending Handoffs" in line)
+    expected = f"{count} · Planning (room-1) · room-2"
+    if suffix:
+        expected += f" · {suffix}"
+
+    assert row.strip(" │").endswith(expected)
+    assert "\x7f" not in row
+
+
+def test_split_field_markup_recombination_is_inert() -> None:
+    """Adjacent untrusted fields carrying unmatched '[' and ']' never form live Rich markup."""
+    theme = Theme()
+    states = [
+        (
+            1,
+            DashboardState(
+                gateway=GatewayState(
+                    running=True,
+                    platforms=[
+                        PlatformStatus(
+                            name="tg",
+                            state="error",
+                            error_code="ERR[/bold",
+                            error_message="bad]",
+                        )
+                    ],
+                )
+            ),
+        ),
+        (
+            11,
+            DashboardState(
+                kanban=KanbanState(
+                    db_present=True,
+                    boards=[
+                        KanbanBoardSummary(
+                            slug="main",
+                            task_count=3,
+                            block_kind_counts={
+                                "a[link=https://evil.test/?x=": 1,
+                                "bold]CLICK": 2,
+                            },
+                        )
+                    ],
+                )
+            ),
+        ),
+        (
+            12,
+            DashboardState(
+                operations=OperationsState(
+                    blocked_script_count=2,
+                    blocked_script_names=["a[link=https://evil.test/?x=", "bold]CLICK"],
+                    pending_action_total=2,
+                    pending_actions=[
+                        PendingActionSubsystem(subsystem="a[link=https://evil.test/?x=", count=1),
+                        PendingActionSubsystem(subsystem="bold]CLICK", count=1),
+                    ],
+                    snapshots=[
+                        StateSnapshotSummary(
+                            name="snap",
+                            manifest_present=True,
+                            failed_dbs=["a[link=https://evil.test/?x=", "bold]CLICK"],
+                        )
+                    ],
+                ),
+                disk=DiskUsageState(
+                    databases=[
+                        DatabaseJournal(
+                            name="a[/bold",
+                            journal_mode="",
+                            error="bad]",
+                        )
+                    ]
+                ),
+            ),
+        ),
+    ]
+    for panel_num, state in states:
+        out = io.StringIO()
+        console = Console(file=out, force_terminal=True, color_system="truecolor", width=160)
+        console.print(render_panel(panel_num, state, theme, detail=True))
+        rendered = out.getvalue()
+        assert "\x1b]8;" not in rendered
+
+
+def test_app_header_and_footer_sanitize_control_sequences(hermes_home) -> None:
+    """Header and footer strip ANSI/OSC control sequences and collapse newlines."""
+    from hermesd.app import DashboardApp, ViewState, _view_snapshot
+
+    app = DashboardApp(hermes_home, no_color=True)
+    try:
+        state = DashboardState(
+            profile_mode_label="profile:x\x1b[2J\x1b]52;c;QUFB\x07\nline2",
+            active_skin="ares\x1b[31m\nfoo",
+            health=HealthSummary(
+                total_sources=2,
+                ok_sources=1,
+                failed_sources=["src\x1b[2J\nboom"],
+                errors={"src": "err\x1b[31m\nline"},
+            ),
+            runtime=RuntimeStatus(
+                banner="AGENT OFFLINE\x1b[2J\nboom",
+                estop_engaged=True,
+                estop_reason="halt\x1b[31m\nnow",
+            ),
+        )
+        theme = Theme()
+        header = app._build_header(state, theme)
+        footer = app._build_footer(
+            state, theme, _view_snapshot(ViewState()), "input error: \x1b[2J\nfail"
+        )
+        for widget in (header, footer):
+            assert "\x1b" not in widget.plain
+            assert "\n" not in widget.plain
+            assert "\r" not in widget.plain
+    finally:
+        app.close()

@@ -13,16 +13,29 @@ Upstream references are quoted per function; the writer of the run report is
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
+import socket
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from hermesd.collect.common import (
     _age_seconds,
     _coerce_bool,
+    _coerce_finite_float_or_none,
     _coerce_int,
+    _coerce_pid,
     _iso_to_epoch,
     _printable_capped,
+)
+from hermesd.collect.gateway import _current_instantiation_epoch
+from hermesd.collect.system import (
+    _EPOCH_CENTISECONDS_FLOOR,
+    _PROCESS_START_TOLERANCE_SECONDS,
+    _darwin_boot_epoch,
+    _fingerprint_start_epoch,
+    _WholeSecondStart,
 )
 from hermesd.models import CuratorLedgerAction, CuratorRun, SkillCurationWindow
 
@@ -50,11 +63,9 @@ def _curator_with_scheduler_state(
 
 
 def _duration_or_none(value: object) -> float | None:
-    """A recorded non-negative duration; None when absent or not a number."""
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return None
-    number = float(value)
-    return number if math.isfinite(number) and number >= 0 else None
+    """A recorded non-negative duration; None when absent or not a finite number."""
+    number = _coerce_finite_float_or_none(value)
+    return number if number is not None and number >= 0 else None
 
 
 # skills/.curator_ledger.jsonl is append-only telemetry (tools/skill_ledger.py:
@@ -63,7 +74,7 @@ def _duration_or_none(value: object) -> float | None:
 _LEDGER_TAIL_BYTES = 64 * 1024
 _LEDGER_RECENT_LIMIT = 5
 _LEDGER_FIELD_CHARS = 120
-# agent/curator.py:1116 — a claim older than this is a crashed holder.
+# agent/curator.py — expiry when the claim's owner is unknown.
 _CURATOR_CLAIM_STALE_SECONDS = 3600.0
 
 
@@ -95,13 +106,67 @@ def _ledger_recent(text: str) -> tuple[CuratorLedgerAction, ...]:
     return tuple(rows)
 
 
+def _claim_owner(text: str) -> tuple[int | None, dict[str, Any] | None]:
+    stripped = text.removeprefix("\ufeff").strip()
+    if stripped.startswith("{"):
+        with contextlib.suppress(json.JSONDecodeError, RecursionError):
+            data = json.loads(stripped)
+            if isinstance(data, dict):
+                raw_pid = data.get("pid")
+                if type(raw_pid) is int:
+                    return _coerce_pid(raw_pid) or None, data
+                return None, data
+    elif len(stripped) <= 10 and stripped.isascii() and stripped.isdigit():
+        return _coerce_pid(stripped) or None, None
+    return None, None
+
+
 def _claim_pid(text: str) -> int | None:
-    """The pid ``_claim_run`` writes into skills/.locks/curator-run."""
-    stripped = text.strip()
-    if not stripped.isdecimal():
-        return None
-    pid = int(stripped)
-    return pid if pid > 0 else None
+    """The recorded PID in a modern or legacy curator run claim."""
+    return _claim_owner(text)[0]
+
+
+def _curator_machine() -> str:
+    """Reproduce Agent's machine and boot identity without depending on psutil."""
+    epoch = _current_instantiation_epoch()
+    if epoch:
+        return epoch
+    if (boot := _darwin_boot_epoch()) is not None:
+        return f"host:{socket.gethostname()}:boot:{int(boot)}"
+    return ""
+
+
+def _read_run_claim(
+    text: str,
+    *,
+    age: float | None,
+    pid_exists: Callable[[int], bool],
+    process_start_times: Callable[[Sequence[int]], dict[int, float]],
+) -> tuple[int | None, bool]:
+    """Return the recorded PID and whether the run claim is still held."""
+    pid, owner = _claim_owner(text)
+    fresh = age is not None and age <= _CURATOR_CLAIM_STALE_SECONDS
+    # Exclusive creation can be observed before the owner record is written.
+    if pid is None or owner is None:
+        return pid, fresh
+    start, machine = owner.get("start"), owner.get("machine")
+    if type(start) is not int or not machine or machine != _curator_machine():
+        return pid, fresh
+    expected = _fingerprint_start_epoch(str(start))
+    if expected is None:
+        return pid, fresh
+    if not pid_exists(pid):
+        return pid, False
+    observed = process_start_times((pid,)).get(pid)
+    if observed is None or not math.isfinite(observed):
+        return pid, fresh
+    # The ps fallback reports whole seconds, so it cannot support the same
+    # centisecond comparison as a native start-time sample.
+    if isinstance(observed, _WholeSecondStart):
+        return pid, abs(observed - expected) <= _PROCESS_START_TOLERANCE_SECONDS
+    if start >= _EPOCH_CENTISECONDS_FLOOR:
+        return pid, round(observed * 100) == start
+    return pid, observed == expected
 
 
 # Curator transition thresholds, agent/curator.py:29 — 14 days to stale, 30 to
@@ -116,19 +181,20 @@ _SECONDS_PER_DAY = 86400.0
 
 
 def _curator_threshold_days(cfg: dict[str, Any], key: str, default: int) -> int:
-    """``int(curator.<key>)`` with the default on any cast failure.
+    """``int(curator.<key>)`` floored at ``>= 1``, falling back to ``default``.
 
-    Mirrors ``_config_number`` (``agent/curator.py:96-100``): an uncastable or
-    absent value falls back to the default, while a present numeric value —
-    including ``0`` — is kept exactly as the curator would keep it. YAML's
-    ``.inf`` reaches ``int()`` as a float infinity and raises ``OverflowError``
-    rather than ``ValueError``, so that is a cast failure too: the alternative
-    is losing the whole curator source over one token.
+    Mirrors ``_config_number`` in v0.23+ (``agent/curator.py``): values that
+    fail to cast, booleans, infinities, or values ``< 1`` fall back to the
+    default so ``stale_after_days: 0`` cannot mark every skill stale immediately.
     """
+    raw = cfg.get(key, default)
+    if isinstance(raw, bool):
+        return default
     try:
-        return int(cfg.get(key, default))
+        value = int(raw)
     except (OverflowError, TypeError, ValueError):
         return default
+    return value if value >= 1 else default
 
 
 def _curator_thresholds(cfg: dict[str, Any]) -> tuple[int, int, bool]:
@@ -174,6 +240,7 @@ def _skill_curation_hygiene(
     counts = {"active": 0, "stale": 0, "archived": 0}
     unknown = 0
     pinned = 0
+    locked = 0
     patch_pending = 0
     windows: list[SkillCurationWindow] = []
     for name, raw in sorted(usage.items()):
@@ -186,10 +253,13 @@ def _skill_curation_hygiene(
         else:
             unknown += 1
         # ``.usage.json`` is a state payload with real booleans
-        # (``set_pinned`` stores ``bool(pinned)``): a string is corruption.
+        # (``set_pinned``/``set_locked`` store real bools): a string is corruption.
         is_pinned = _coerce_bool(record.get("pinned"))
         if is_pinned:
             pinned += 1
+        is_locked = _coerce_bool(record.get("locked"))
+        if is_locked:
+            locked += 1
         pending = _coerce_int(record.get("patch_generation")) > _coerce_int(
             record.get("last_reused_patch_generation")
         )
@@ -201,6 +271,7 @@ def _skill_curation_hygiene(
             name=str(name),
             state=state,
             pinned=is_pinned,
+            locked=is_locked,
             patch_pending_reuse=pending,
             last_activity_age_seconds=age,
             days_until_stale=_days_remaining(age, stale_after_days),
@@ -219,15 +290,20 @@ def _skill_curation_hygiene(
         "state_archived_count": counts["archived"],
         "state_unknown_count": unknown,
         "pinned_count": pinned,
+        "locked_count": locked,
         "skill_windows": windows,
     }
 
 
 def _days_remaining(age_seconds: float | None, threshold_days: int) -> float | None:
     """Days left before a threshold, from the last activity; None with no activity."""
-    if age_seconds is None:
+    if age_seconds is None or not math.isfinite(age_seconds):
         return None
-    return threshold_days - age_seconds / _SECONDS_PER_DAY
+    try:
+        remaining = float(threshold_days) - age_seconds / _SECONDS_PER_DAY
+    except OverflowError:
+        return None
+    return remaining if math.isfinite(remaining) else None
 
 
 def _window_sort_key(window: SkillCurationWindow) -> tuple[bool, float, str]:

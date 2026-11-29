@@ -7,11 +7,13 @@ import functools
 import heapq
 import json
 import math
+import os
 import sqlite3
-from collections.abc import Callable, Mapping
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
-from itertools import islice
-from pathlib import Path
+from pathlib import Path, PurePath
+from stat import S_ISDIR, S_ISREG
 from typing import Any
 
 from hermesd.collect.common import (
@@ -19,20 +21,24 @@ from hermesd.collect.common import (
     _MAX_TEXT_READ_BYTES,
     _age_seconds,
     _as_dict,
+    _bounded_directory_paths,
     _coerce_bool,
     _coerce_float,
     _coerce_int,
+    _excerpt,
     _exists_strict,
     _file_size,
     _iso_to_epoch,
     _mtime,
     _open_regular_file,
+    _optional_epoch,
     _optional_int,
     _path_resolves_under,
     _read_tail_text,
     _read_text_capped,
     _safe_child_path,
     _safe_mtime,
+    _strip_controls,
 )
 from hermesd.collect.logs import _MAX_LOG_LINE_CHARS
 from hermesd.collect.redaction import _redact_secret_text
@@ -41,6 +47,8 @@ from hermesd.collect.sqlite_util import (
     _connect_readonly_sqlite,
     _count_rows,
     _query_rows,
+    _table_columns,
+    _table_count_or_zero,
     _table_exists,
 )
 from hermesd.models import (
@@ -118,12 +126,19 @@ def _latest_cron_output_file(
     stop_at: Path | None = None,
 ) -> Path | None:
     """Locate the newest cron output file for job_id without reading it."""
-    if not job_id:
+    if not job_id or job_id in {".", ".."} or PurePath(job_id).name != job_id:
+        return None
+    if output_root.is_symlink():
+        return None
+    if stop_at is not None and not _safe_child_path(output_root, stop_at):
         return None
     job_output_dir = output_root / job_id
-    output_root_escaped = stop_at is not None and not _path_resolves_under(output_root, stop_at)
-    job_output_dir_escaped = not _path_resolves_under(job_output_dir, output_root)
-    if output_root_escaped or job_output_dir_escaped or not job_output_dir.is_dir():
+    if not _safe_child_path(job_output_dir, output_root):
+        return None
+    try:
+        if not job_output_dir.is_dir():
+            return None
+    except OSError:
         return None
     files = []
     for path in _newest_named_outputs(job_output_dir):
@@ -146,7 +161,7 @@ def _newest_named_outputs(job_output_dir: Path) -> list[Path]:
     try:
         return heapq.nlargest(
             _CRON_OUTPUT_STAT_LIMIT,
-            islice(job_output_dir.iterdir(), _CRON_OUTPUT_LIST_LIMIT),
+            _bounded_directory_paths(job_output_dir, _CRON_OUTPUT_LIST_LIMIT),
             key=lambda path: path.name,
         )
     except OSError:
@@ -172,7 +187,7 @@ def _latest_cron_output_excerpt(
     for line in lines:
         stripped = line.strip()
         if stripped and "[SILENT]" not in stripped.upper():
-            return stripped[:_EXCERPT_MAX_CHARS], silent, latest.name, latest_mtime
+            return _excerpt(stripped, _EXCERPT_MAX_CHARS), silent, latest.name, latest_mtime
     return "", silent, latest.name, latest_mtime
 
 
@@ -183,17 +198,26 @@ def _tail_latest_cron_output(
     *,
     stop_at: Path | None = None,
 ) -> list[LogLine]:
-    output_root_escaped = stop_at is not None and not _path_resolves_under(output_root, stop_at)
-    if output_root_escaped or not output_root.is_dir():
+    if output_root.is_symlink():
+        return []
+    if stop_at is not None and not _safe_child_path(output_root, stop_at):
+        return []
+    try:
+        if not output_root.is_dir():
+            return []
+    except OSError:
         return []
     latest_file: Path | None = None
     latest_mtime = 0.0
     try:
-        job_dirs = list(islice(output_root.iterdir(), _CRON_OUTPUT_LIST_LIMIT))
+        job_dirs = _bounded_directory_paths(output_root, _CRON_OUTPUT_LIST_LIMIT)
     except OSError:
         return []
     for job_dir in job_dirs:
-        if job_dir.is_symlink() or not job_dir.is_dir():
+        try:
+            if job_dir.is_symlink() or not job_dir.is_dir():
+                continue
+        except OSError:
             continue
         for path in _newest_named_outputs(job_dir):
             try:
@@ -233,23 +257,45 @@ def _cron_suggestion_count(cron_dir: Path) -> int:
             with contextlib.suppress(OSError):
                 total += sum(
                     1
-                    for child in path.iterdir()
-                    if child.is_file()
-                    and not child.is_symlink()
+                    for child in _bounded_directory_paths(path, 500)
+                    if not child.is_symlink()
+                    and child.is_file()
                     and child.suffix.lower() in {".json", ".yaml", ".yml", ".md"}
                     and _path_resolves_under(child, cron_dir.parent)
                 )
     return total
 
 
+def _count_pending_suggestions(items: list[object]) -> int:
+    """Count pending (or legacy status-less) suggestion records.
+
+    v0.23+ retains dismissed/accepted suggestion records permanently in
+    ``cron/suggestions.json`` so only entries without an explicit non-pending
+    status count as actionable suggestions.
+    """
+    count = 0
+    for item in items:
+        if isinstance(item, dict):
+            raw_status = item.get("status")
+            if raw_status is None:
+                count += 1
+            else:
+                status = str(raw_status).strip().lower()
+                if not status or status == "pending":
+                    count += 1
+        else:
+            count += 1
+    return count
+
+
 def _suggestion_count_from_data(data: object) -> int:
     if isinstance(data, list):
-        return len(data)
+        return _count_pending_suggestions(data)
     if isinstance(data, dict):
         for key in ("suggestions", "items", "jobs"):
             value = data.get(key)
             if isinstance(value, list):
-                return len(value)
+                return _count_pending_suggestions(value)
         return len(data)
     return 0
 
@@ -282,7 +328,7 @@ def _delivery_target_label(directory: dict[str, Any], deliver: str) -> str:
 
 def _cron_error_excerpt(error: str) -> str:
     """First non-blank line of an execution/incident error, redacted and capped."""
-    for line in error.splitlines():
+    for line in _strip_controls(error).splitlines():
         stripped = line.strip()
         if stripped:
             return _redact_secret_text(stripped)[:_EXCERPT_MAX_CHARS]
@@ -318,6 +364,7 @@ def _execution_from_row(
         status=str(row.get("status") or ""),
         started_age_seconds=_age_seconds(_iso_to_epoch(started_at), now),
         duration_seconds=_execution_duration(started_at, str(row.get("finished_at") or "")),
+        progress_age_seconds=_age_seconds(_iso_to_epoch(str(row.get("progress_at") or "")), now),
         error_excerpt=_cron_error_excerpt(str(row.get("error") or "")),
         delivery_outcome=str(row.get("delivery_outcome") or ""),
         scheduled_instant=str(row.get("scheduled_instant") or ""),
@@ -362,6 +409,8 @@ def _job_execution_stats(
         entry.completed_24h = int(row.get("completed_24h") or 0)
         entry.failed_24h = int(row.get("failed_24h") or 0)
         entry.running_24h = int(row.get("running_24h") or 0)
+        entry.cancelled_24h = int(row.get("cancelled_24h") or 0)
+        entry.missed_24h = int(row.get("missed_24h") or 0)
         entry.unknown_24h = int(row.get("unknown_24h") or 0)
     for row in delivery_rows:
         job_id = str(row.get("job_id") or "")
@@ -401,12 +450,20 @@ _EXECUTIONS_REQUIRED_COLUMNS = (
 # The status vocabulary hermes-agent writes (its own schema CHECK constraint).
 # Anything outside it — including a NULL or a value added by a newer agent — is
 # counted as unknown rather than dropped or guessed at.
-_EXECUTIONS_KNOWN_STATUSES = ("completed", "failed", "running", "claimed")
+_EXECUTIONS_KNOWN_STATUSES = ("completed", "failed", "running", "claimed", "cancelled", "missed")
 
-# Delivery, handoff and scheduled-occurrence columns were added to the executions
-# schema after the base ones. An older agent has none of them, so every read that
-# touches them is column-aware and degrades to "not recorded" rather than failing.
-_EXECUTIONS_OPTIONAL_COLUMNS = ("delivery_outcome", "handoff_pending", "scheduled_instant")
+# Delivery, handoff, scheduled-occurrence and progress columns were added to the
+# executions schema after the base ones. An older agent has none of them, so
+# every read that touches them is column-aware and degrades cleanly.
+_EXECUTIONS_OPTIONAL_COLUMNS = (
+    "delivery_outcome",
+    "handoff_pending",
+    "scheduled_instant",
+    "progress_at",
+)
+# Running/claimed rows without a progress_at (or claim) refresh past 2 hours
+# match upstream's abandoned-claim cutoff (cron/executions.py:52).
+_WEDGED_CLAIM_STALE_SECONDS = 7200.0
 # Bound on the distinct delivery outcomes retained per job; the count of rows is
 # never bounded, only the vocabulary, so an untrusted value cannot grow the map.
 _DELIVERY_OUTCOME_KIND_LIMIT = 8
@@ -414,9 +471,9 @@ _DELIVERY_OUTCOME_KIND_LIMIT = 8
 # Upstream's MAX_TERMINAL_EXECUTIONS: terminal history is pruned to this many
 # records, keeping the newest by finished_at. In-flight rows are never pruned.
 _MAX_TERMINAL_EXECUTIONS = 1000
-# The statuses upstream treats as terminal for that pruning. 'unknown' counts,
-# which is why it has to be a reported bucket rather than a discarded one.
-_EXECUTIONS_TERMINAL_STATUSES = ("completed", "failed", "unknown")
+# The statuses upstream treats as terminal for that pruning. 'unknown',
+# 'cancelled' and 'missed' all count as terminal in v0.23+.
+_EXECUTIONS_TERMINAL_STATUSES = ("completed", "failed", "unknown", "cancelled", "missed")
 
 
 def _executions_columns(conn: sqlite3.Connection) -> set[str]:
@@ -511,6 +568,8 @@ def _execution_window_rows(
         "SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_24h, "
         "SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_24h, "
         "SUM(CASE WHEN status IN ('running', 'claimed') THEN 1 ELSE 0 END) AS running_24h, "
+        "SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled_24h, "
+        "SUM(CASE WHEN status = 'missed' THEN 1 ELSE 0 END) AS missed_24h, "
         f"SUM(CASE WHEN status IS NULL OR status NOT IN ({known}) "
         "THEN 1 ELSE 0 END) AS unknown_24h "
         "FROM executions WHERE hermes_epoch(claimed_at) BETWEEN ? AND ? "
@@ -580,7 +639,28 @@ def _execution_retention_fields(
         "at_retention_cap": terminal >= _MAX_TERMINAL_EXECUTIONS,
         "oldest_claimed_age_seconds": _age_seconds(row.get("oldest_epoch"), now),
         "newest_claimed_age_seconds": _age_seconds(row.get("newest_epoch"), now),
+        "wedged_claim_count": _wedged_claim_count(conn, now=now, columns=columns),
     }
+
+
+def _wedged_claim_count(conn: sqlite3.Connection, *, now: float, columns: set[str]) -> int:
+    """Running/claimed executions whose latest progress/start/claim stamp is >2h old."""
+    if not _executions_schema_compatible(columns):
+        return 0
+    stamp_expr = (
+        "COALESCE(NULLIF(progress_at, ''), NULLIF(started_at, ''), claimed_at)"
+        if "progress_at" in columns
+        else "COALESCE(NULLIF(started_at, ''), claimed_at)"
+    )
+    rows = _execution_rows(
+        conn,
+        "SELECT COUNT(*) AS wedged FROM executions "
+        "WHERE status IN ('running', 'claimed') "
+        f"AND hermes_epoch({stamp_expr}) < ?",
+        (now - _WEDGED_CLAIM_STALE_SECONDS,),
+        columns=columns,
+    )
+    return int(rows[0].get("wedged") or 0) if rows else 0
 
 
 def _last_execution_rows(conn: sqlite3.Connection, *, columns: set[str]) -> list[dict[str, Any]]:
@@ -648,22 +728,23 @@ def _read_cron_incidents(
         conn,
         f"SELECT COUNT(*) FROM cron_incidents {open_clause} AND acked_at IS NULL",
     )
+    conn.create_function("hermes_epoch", 1, _memo_iso_to_epoch, deterministic=True)
     # ``alerted_at`` was added in place for older ledgers (``:83,90``).
     has_alerted = _column_exists(conn, "cron_incidents", "alerted_at")
     alerted = "alerted_at" if has_alerted else "NULL AS alerted_at"
     rows = _query_rows(
         conn,
         f"SELECT id, job_id, state, failure_type, first_seen_at, last_seen_at, {alerted}, error "
-        f"FROM cron_incidents {open_clause} ORDER BY last_seen_at DESC, id DESC "
+        f"FROM cron_incidents {open_clause} ORDER BY COALESCE(hermes_epoch(last_seen_at), 0) DESC, id DESC "
         f"LIMIT {_INCIDENTS_LIMIT}",
     )
-    conn.create_function("hermes_epoch", 1, _memo_iso_to_epoch, deterministic=True)
     resolved = _query_rows(
         conn,
         "SELECT COUNT(*) AS total, "
-        "SUM(CASE WHEN hermes_epoch(closed_at) >= ? THEN 1 ELSE 0 END) AS recent "
+        "SUM(CASE WHEN hermes_epoch(closed_at) >= ? AND hermes_epoch(closed_at) <= ? "
+        "THEN 1 ELSE 0 END) AS recent "
         "FROM cron_incidents WHERE state = 'resolved'",
-        (now - _EXECUTIONS_WINDOW_SECONDS,),
+        (now - _EXECUTIONS_WINDOW_SECONDS, now),
     )[0]
     return {
         "open_incident_count": open_count,
@@ -688,7 +769,7 @@ def _read_cron_executions_state(
     """
     if not _safe_child_path(db_path, root) or not db_path.is_file():
         return CronExecutionsState()
-    with _connect_readonly_sqlite(db_path) as conn:
+    with _connect_readonly_sqlite(db_path, protected_home=root) as conn:
         conn.row_factory = sqlite3.Row
         columns = _executions_columns(conn)
         recent_rows = _recent_execution_rows(conn, columns=columns)
@@ -724,9 +805,31 @@ def _epoch_from_text(raw: str) -> float | None:
     return parsed if math.isfinite(parsed) else None
 
 
+def _heartbeat_epoch_and_pid(raw: str) -> tuple[float | None, int | None]:
+    """Parse ``cron/ticker_heartbeat`` in either ``<epoch>`` or v0.23 ``<epoch> <pid>`` shape."""
+    parts = raw.strip().split()
+    if not parts or len(parts) > 2:
+        return None, None
+    epoch = _epoch_from_text(parts[0])
+    if epoch is None:
+        return None, None
+    if len(parts) == 1:
+        return epoch, None
+    pid_text = parts[1]
+    if not (len(pid_text) <= 10 and pid_text.isascii() and pid_text.isdigit()):
+        return epoch, None
+    pid = int(pid_text)
+    return epoch, (pid if 0 < pid <= 2**31 - 1 else None)
+
+
 def _cron_ticker_epoch(path: Path, root: Path) -> float | None:
     """The single epoch float held in a ticker stamp file, or None if unusable."""
     return _epoch_from_text(_read_text_capped(path, root))
+
+
+def _cron_ticker_heartbeat(path: Path, root: Path) -> tuple[float | None, int | None]:
+    """Epoch and optional writer pid from ``cron/ticker_heartbeat``."""
+    return _heartbeat_epoch_and_pid(_read_text_capped(path, root))
 
 
 def _cron_marker_present(cron_dir: Path, name: str, root: Path) -> bool:
@@ -768,7 +871,10 @@ def _cron_catch_up_occurrences(cron_dir: Path, root: Path) -> tuple[int, bool]:
     """
     if not _cron_marker_present(cron_dir, _CATCH_UP_OCCURRENCES_MARKER, root):
         return 0, False
-    raw = _read_cron_marker_text_strict(cron_dir / _CATCH_UP_OCCURRENCES_MARKER, root).strip()
+    try:
+        raw = _read_cron_marker_text_strict(cron_dir / _CATCH_UP_OCCURRENCES_MARKER, root).strip()
+    except FileNotFoundError:
+        return 0, False
     try:
         # Upstream clamps with max(0, ...); a negative marker is still a marker.
         return max(0, int(raw)), True
@@ -798,7 +904,10 @@ def _cron_ticker_last_error(
     """
     if not _cron_marker_present(cron_dir, _TICKER_ERROR_MARKER, root):
         return "", None
-    lines = _read_cron_marker_text_strict(cron_dir / _TICKER_ERROR_MARKER, root).splitlines()
+    try:
+        lines = _read_cron_marker_text_strict(cron_dir / _TICKER_ERROR_MARKER, root).splitlines()
+    except FileNotFoundError:
+        return "", None
     if len(lines) < _TICKER_ERROR_MIN_LINES:
         return "", None
     message = _cron_error_excerpt("\n".join(lines[1:]))
@@ -825,16 +934,18 @@ def _cron_catch_up_policy(cron_cfg: Mapping[str, Any]) -> tuple[bool, bool]:
     return cron_cfg[_CATCH_UP_MISSED_KEY] is not False, True
 
 
-def _cron_ticker_ages(
+def _cron_ticker_status(
     cron_dir: Path,
     *,
     now: float,
     root: Path,
-) -> tuple[float | None, float | None]:
-    """Ages of the ticker heartbeat and last-success stamps, clamped at zero."""
+) -> tuple[float | None, float | None, int | None]:
+    """Heartbeat age, last-success age, and optional heartbeat writer PID."""
+    hb_epoch, hb_pid = _cron_ticker_heartbeat(cron_dir / "ticker_heartbeat", root)
     return (
-        _age_seconds(_cron_ticker_epoch(cron_dir / "ticker_heartbeat", root), now),
+        _age_seconds(hb_epoch, now),
         _age_seconds(_cron_ticker_epoch(cron_dir / "ticker_last_success", root), now),
+        hb_pid,
     )
 
 
@@ -842,6 +953,7 @@ def _cron_ticker_health(
     heartbeat_age: float | None,
     last_success_age: float | None,
     *,
+    heartbeat_pid_alive: bool | None = None,
     ticker_error_recorded: bool = False,
 ) -> CronTickerHealth:
     """Ticker health from the two stamp ages; UNKNOWN when no heartbeat exists.
@@ -857,7 +969,7 @@ def _cron_ticker_health(
     """
     if heartbeat_age is None:
         return CronTickerHealth.UNKNOWN
-    if heartbeat_age > _TICKER_HEARTBEAT_STALE_SECONDS:
+    if heartbeat_pid_alive is False or heartbeat_age > _TICKER_HEARTBEAT_STALE_SECONDS:
         return CronTickerHealth.STALE
     if last_success_age is None or last_success_age > _TICKER_LAST_SUCCESS_STALE_SECONDS:
         return CronTickerHealth.FAILING
@@ -884,11 +996,17 @@ def _claim_owner_pid(claim: dict[str, Any], hostname: str) -> int | None:
     ``HERMES_MACHINE_ID`` or an unparseable owner never shortens the TTL.
     """
     parts = str(claim.get("by") or "").split(":")
-    # isdigit() alone admits "²" and other digits int() refuses.
+    # isdigit() alone admits "²" and other digits int() refuses; also bound
+    # digit length to stay below Python 3.11's 4300-digit int conversion cap
+    # and reject pid <= 0 / > _MAX_PID.
     pid_text = parts[1] if len(parts) >= 2 else ""
-    if not (pid_text.isascii() and pid_text.isdigit()) or parts[0] != hostname:
+    if (
+        not (pid_text and len(pid_text) <= 10 and pid_text.isascii() and pid_text.isdigit())
+        or parts[0] != hostname
+    ):
         return None
-    return int(parts[1])
+    pid = int(pid_text)
+    return pid if 0 < pid <= 2**31 - 1 else None
 
 
 def _cron_job_fire_claim(
@@ -986,7 +1104,7 @@ def _cron_job_dispatch(job: dict[str, Any]) -> tuple[float | None, str]:
 
 def _cron_job_paused(job: dict[str, Any]) -> tuple[bool, str]:
     """Paused flag and reason; a `paused_at` stamp alone is enough to be paused."""
-    reason = str(job.get("paused_reason") or "").strip()
+    reason = _redact_secret_text(str(job.get("paused_reason") or "").strip()[:4096])[:200]
     raw_paused_at = job.get("paused_at")
     paused_at_set = raw_paused_at is not None and str(raw_paused_at).strip() != ""
     return paused_at_set or bool(reason), reason
@@ -1172,19 +1290,65 @@ _DELIVERY_PENDING_STATUSES = ("pending", "delivering")
 _DELIVERY_FAILED_STATUSES = ("failed", "unknown")
 _DELIVERY_STATUS_KIND_LIMIT = 8
 _DELIVERY_FAILURES_LIMIT = 5
+# Agent retains at most 1,000 terminal deliveries. Larger stores can be read
+# exactly with SQL, without holding an unbounded list of timestamps in memory.
+_DELIVERY_TIMESTAMP_CACHE_LIMIT = 1000
 
 
-def _read_cron_delivery_queue(db_path: Path, *, now: float) -> CronDeliveryQueueState:
+@dataclass(frozen=True, slots=True)
+class _CronDeliveryReadout:
+    summary: CronDeliveryQueueState
+    oldest_pending_epoch: float | None = None
+    failure_epochs: tuple[float, ...] | None = ()
+    recent_failure_epochs: tuple[float | None, ...] = ()
+    failure_epoch_cutoff: float | None = None
+
+    def covers_window(self, now: float) -> bool:
+        return (
+            self.failure_epoch_cutoff is None
+            or now - _EXECUTIONS_WINDOW_SECONDS >= self.failure_epoch_cutoff
+        )
+
+    def at(self, now: float) -> CronDeliveryQueueState:
+        epochs = self.failure_epochs
+        failed_24h = self.summary.failed_24h
+        if epochs is not None:
+            failed_24h = bisect_right(epochs, now) - bisect_left(
+                epochs, now - _EXECUTIONS_WINDOW_SECONDS
+            )
+        return self.summary.model_copy(
+            update={
+                "oldest_pending_age_seconds": _age_seconds(self.oldest_pending_epoch, now),
+                "failed_24h": failed_24h,
+                "recent_failures": [
+                    failure.model_copy(update={"finished_age_seconds": _age_seconds(epoch, now)})
+                    for failure, epoch in zip(
+                        self.summary.recent_failures, self.recent_failure_epochs, strict=True
+                    )
+                ],
+            }
+        )
+
+
+def _read_cron_delivery_queue(
+    db_path: Path, *, now: float, protected_home: Path | None = None
+) -> CronDeliveryQueueState:
+    return _read_cron_delivery_readout(db_path, now=now, protected_home=protected_home).at(now)
+
+
+def _read_cron_delivery_readout(
+    db_path: Path, *, now: float, protected_home: Path | None = None
+) -> _CronDeliveryReadout:
     """Pending/failed counts, oldest pending age and the newest failures.
 
     ``content`` and ``job_json`` hold the message payload and are never read.
     The caller has already confined ``db_path``; read errors propagate so the
     source keeps its last-good value.
     """
-    with _connect_readonly_sqlite(db_path) as conn:
+    with _connect_readonly_sqlite(db_path, protected_home=protected_home) as conn:
         conn.row_factory = sqlite3.Row
         if not _table_exists(conn, "deliveries"):
-            return CronDeliveryQueueState(db_present=True)
+            return _CronDeliveryReadout(CronDeliveryQueueState(db_present=True))
         conn.create_function("hermes_epoch", 1, _memo_iso_to_epoch, deterministic=True)
         counts = {
             str(row.get("status") or ""): int(row.get("n") or 0)
@@ -1196,17 +1360,41 @@ def _read_cron_delivery_queue(db_path: Path, *, now: float) -> CronDeliveryQueue
         }
         pending = ", ".join(f"'{status}'" for status in _DELIVERY_PENDING_STATUSES)
         failed = ", ".join(f"'{status}'" for status in _DELIVERY_FAILED_STATUSES)
+        # Count pending rows directly rather than summing the 8-key capped map.
+        pending_count = _count_rows(
+            conn, f"SELECT COUNT(*) FROM deliveries WHERE status IN ({pending})"
+        )
         oldest = _query_rows(
             conn,
             f"SELECT MIN(hermes_epoch(created_at)) AS oldest FROM deliveries "
             f"WHERE status IN ({pending})",
         )[0].get("oldest")
-        failed_24h = _count_rows(
+        outcomes = f"SELECT finished_at FROM deliveries WHERE status IN ({failed})"
+        if {"terminal_status", "finished_at"} <= _table_columns(conn, "delivery_tombstones"):
+            # Pruning moves a terminal delivery to this table in the same transaction.
+            outcomes += (
+                " UNION ALL SELECT finished_at FROM delivery_tombstones "
+                f"WHERE terminal_status IN ({failed})"
+            )
+        cutoff = now - _EXECUTIONS_WINDOW_SECONDS
+        failure_rows = _query_rows(
             conn,
-            f"SELECT COUNT(*) FROM deliveries WHERE status IN ({failed}) "
-            "AND hermes_epoch(finished_at) >= ?",
-            (now - _EXECUTIONS_WINDOW_SECONDS,),
+            f"SELECT hermes_epoch(finished_at) AS epoch FROM ({outcomes}) "
+            "WHERE hermes_epoch(finished_at) >= ? LIMIT ?",
+            (cutoff, _DELIVERY_TIMESTAMP_CACHE_LIMIT + 1),
         )
+        failed_24h = 0
+        failure_epochs: tuple[float, ...] | None = None
+        if len(failure_rows) <= _DELIVERY_TIMESTAMP_CACHE_LIMIT:
+            failure_epochs = tuple(
+                sorted(float(row["epoch"]) for row in failure_rows if row["epoch"] is not None)
+            )
+        else:
+            failed_24h = _count_rows(
+                conn,
+                f"SELECT COUNT(*) FROM ({outcomes}) WHERE hermes_epoch(finished_at) BETWEEN ? AND ?",
+                (cutoff, now),
+            )
         for_failure = (
             "for_failure"
             if _column_exists(conn, "deliveries", "for_failure")
@@ -1214,29 +1402,35 @@ def _read_cron_delivery_queue(db_path: Path, *, now: float) -> CronDeliveryQueue
         )
         rows = _query_rows(
             conn,
-            f"SELECT execution_id, status, {for_failure}, finished_at, error FROM deliveries "
+            f"SELECT execution_id, status, {for_failure}, hermes_epoch(finished_at) AS epoch, error "
+            "FROM deliveries "
             f"WHERE status IN ({failed}) "
-            "ORDER BY hermes_epoch(finished_at) DESC, execution_id DESC "
+            "ORDER BY epoch DESC, execution_id DESC "
             f"LIMIT {_DELIVERY_FAILURES_LIMIT}",
         )
-    return CronDeliveryQueueState(
+        suppressed_count = _count_rows(
+            conn, "SELECT COUNT(*) FROM deliveries WHERE status = 'suppressed'"
+        )
+        tombstone_count = _table_count_or_zero(conn, "delivery_tombstones")
+    summary = CronDeliveryQueueState(
         db_present=True,
         status_counts=dict(sorted(counts.items())),
-        pending_count=sum(counts.get(status, 0) for status in _DELIVERY_PENDING_STATUSES),
-        oldest_pending_age_seconds=_age_seconds(oldest, now),
+        pending_count=pending_count,
         failed_24h=failed_24h,
+        suppressed_count=suppressed_count,
+        tombstone_count=tombstone_count,
         recent_failures=[
             CronDeliveryFailure(
                 execution_id=str(row.get("execution_id") or "")[:_EXCERPT_MAX_CHARS],
                 status=str(row.get("status") or ""),
                 for_failure=_coerce_bool(row.get("for_failure")),
-                finished_age_seconds=_age_seconds(
-                    _iso_to_epoch(str(row.get("finished_at") or "")), now
-                ),
                 error_excerpt=_cron_error_excerpt(str(row.get("error") or "")),
             )
             for row in rows
         ],
+    )
+    return _CronDeliveryReadout(
+        summary, oldest, failure_epochs, tuple(row.get("epoch") for row in rows), cutoff
     )
 
 
@@ -1282,9 +1476,9 @@ def _read_bot_chat_receipt(path: Path) -> _BotChatReceipt | None:
         return None
     job = _as_dict(data.get("job"))
     return _BotChatReceipt(
-        receipt_id=str(data.get("id") or path.stem)[:_EXCERPT_MAX_CHARS],
-        status=str(data.get("status") or "")[:_EXCERPT_MAX_CHARS],
-        job_name=str(job.get("name") or job.get("id") or "")[:_EXCERPT_MAX_CHARS],
+        receipt_id=_excerpt(data.get("id") or path.stem, _EXCERPT_MAX_CHARS),
+        status=_excerpt(data.get("status") or "", _EXCERPT_MAX_CHARS),
+        job_name=_excerpt(job.get("name") or job.get("id") or "", _EXCERPT_MAX_CHARS),
         for_failure=_coerce_bool(data.get("for_failure")),
         error_excerpt=_cron_error_excerpt(str(data.get("error") or "")),
     )
@@ -1302,9 +1496,10 @@ def _read_cron_bot_chat(
     inode), and is rewritten to the files seen this scan. The caller confines
     ``root_dir``; a listing error propagates so the source keeps its last-good.
     """
-    entries = list(islice(root_dir.iterdir(), _BOT_CHAT_SCAN_LIMIT + 1))
+    entries = _bounded_directory_paths(root_dir, _BOT_CHAT_SCAN_LIMIT + 1)
     truncated = len(entries) > _BOT_CHAT_SCAN_LIMIT
     counts: dict[str, int] = {}
+    unsettled_count = 0
     unreadable = 0
     oldest_unsettled: float | None = None
     attention: list[tuple[float, _BotChatReceipt]] = []
@@ -1331,6 +1526,7 @@ def _read_cron_bot_chat(
             counts[receipt.status] = counts.get(receipt.status, 0) + 1
         age = max(0.0, now - stat.st_mtime)
         if receipt.status in _BOT_CHAT_UNSETTLED_STATUSES:
+            unsettled_count += 1
             oldest_unsettled = age if oldest_unsettled is None else max(oldest_unsettled, age)
         if receipt.status in _BOT_CHAT_ATTENTION_STATUSES:
             attention.append((age, receipt))
@@ -1340,7 +1536,7 @@ def _read_cron_bot_chat(
     return CronBotChatState(
         present=True,
         status_counts=dict(sorted(counts.items())),
-        unsettled_count=sum(counts.get(status, 0) for status in _BOT_CHAT_UNSETTLED_STATUSES),
+        unsettled_count=unsettled_count,
         oldest_unsettled_age_seconds=oldest_unsettled,
         attention=[
             CronBotChatReceipt(
@@ -1422,9 +1618,10 @@ def _recovery_ledger(
 ) -> CronRecoveryLedger:
     """24h/7d counts and the newest entry of one parsed ledger at ``now``."""
     week_start = now - _USAGE_WINDOW_7D_SECONDS
-    in_window = [entry for entry in read.entries if week_start <= entry.epoch <= now]
-    newest = max(read.entries, key=lambda entry: entry.epoch, default=None)
-    oldest = min((entry.epoch for entry in read.entries), default=None)
+    past_entries = [entry for entry in read.entries if entry.epoch <= now]
+    in_window = [entry for entry in past_entries if entry.epoch >= week_start]
+    newest = max(past_entries, key=lambda entry: entry.epoch, default=None)
+    oldest = min((entry.epoch for entry in past_entries), default=None)
     return CronRecoveryLedger(
         kind=kind,
         label=label,
@@ -1435,3 +1632,179 @@ def _recovery_ledger(
         newest_detail="" if newest is None else newest.detail,
         window_truncated=read.cut and (oldest is None or oldest > week_start),
     )
+
+
+_CRON_NOTEPAD_JOB_CAP_BYTES = 64 * 1024
+_CRON_DEPTH_SCAN_LIMIT = 500
+_CRON_DISPATCH_HOLD_MAX_AGE_SECONDS = 120.0
+_CRON_DISPATCH_HOLD_CLOCK_SKEW_SECONDS = 1.0
+
+
+def _cron_job_last_failure(job: dict[str, Any], *, now: float) -> tuple[str, float | None]:
+    """Redacted sticky ``last_failure`` detail and age from ``jobs.json``."""
+    raw = job.get("last_failure")
+    if isinstance(raw, dict):
+        detail = _cron_error_excerpt(
+            str(raw.get("detail") or raw.get("error") or raw.get("message") or "")
+        )
+        if not detail:
+            return "", None
+        return detail, _age_seconds(_iso_to_epoch(str(raw.get("at") or raw.get("ts") or "")), now)
+    if isinstance(raw, str) and raw.strip():
+        return _cron_error_excerpt(raw), None
+    return "", None
+
+
+def _cron_job_unreachable_retry(job: dict[str, Any]) -> int:
+    """Retry attempt count from ``jobs.json`` ``unreachable_retry``."""
+    raw = job.get("unreachable_retry")
+    if isinstance(raw, dict):
+        if "attempt" in raw:
+            return max(0, _coerce_int(raw.get("attempt")))
+        count = _coerce_int(raw.get("attempts") or raw.get("count") or raw.get("retry_count"))
+        return max(1, count) if raw else 0
+    if isinstance(raw, bool):
+        return 1 if raw else 0
+    if isinstance(raw, int):
+        return max(0, raw)
+    return 0
+
+
+def _read_cron_notepad(db_path: Path, root: Path) -> dict[str, Any]:
+    """Return only aggregate metadata from the notepad database."""
+    with _connect_readonly_sqlite(db_path, protected_home=root) as conn:
+        conn.row_factory = sqlite3.Row
+        if not _table_exists(conn, "cron_notepad"):
+            return {"notepad_present": True}
+        # When available, octet_length obtains column sizes from SQLite metadata.
+        entry_size = (
+            "octet_length(key) + octet_length(value)"
+            if sqlite3.sqlite_version_info >= (3, 43, 0)
+            else "length(CAST(key AS BLOB)) + length(CAST(value AS BLOB))"
+        )
+        (totals,) = _query_rows(
+            conn,
+            f"WITH jobs AS (SELECT job_id, COUNT(*) AS keys, SUM({entry_size}) AS bytes "
+            "FROM cron_notepad GROUP BY job_id) "
+            "SELECT COUNT(job_id) AS jobs, SUM(keys) AS keys, SUM(bytes) AS total_bytes, "
+            "SUM(bytes = ?1) AS at_cap, SUM(bytes > ?1) AS over_cap FROM jobs",
+            (_CRON_NOTEPAD_JOB_CAP_BYTES,),
+        )
+        return {
+            "notepad_present": True,
+            "notepad_job_count": _coerce_int(totals.get("jobs")),
+            "notepad_key_count": _coerce_int(totals.get("keys")),
+            "notepad_bytes": _coerce_int(totals.get("total_bytes")),
+            "notepad_at_cap_count": _coerce_int(totals.get("at_cap")),
+            "notepad_over_cap_count": _coerce_int(totals.get("over_cap")),
+        }
+
+
+def _cron_journal_path(cron_dir: Path, root: Path, name: str) -> Path:
+    path = cron_dir / name
+    if not _safe_child_path(cron_dir, root) or not _safe_child_path(path, cron_dir):
+        raise RuntimeError(f"unsafe cron journal path: {name}")
+    return path
+
+
+def _cron_journal_entries(directory: Path, suffix: str) -> Iterator[Path]:
+    # A reader may race an atomic rename or the recovery sweep's unlink.
+    # Other errors leave the contents unknown and must reach the source.
+    with contextlib.suppress(FileNotFoundError):
+        if not S_ISDIR(directory.lstat().st_mode):
+            raise RuntimeError("cron journal path is not a directory")
+        for entry in _bounded_directory_paths(directory, _CRON_DEPTH_SCAN_LIMIT):
+            if entry.name.startswith(".") or entry.suffix != suffix:
+                continue
+            if not _safe_child_path(entry, directory):
+                raise RuntimeError("unsafe cron journal entry")
+            yield entry
+
+
+def _read_cron_journal_json(path: Path) -> tuple[dict[str, Any], float] | None:
+    try:
+        with _open_regular_file(path) as handle:
+            raw = handle.read(_MAX_TEXT_READ_BYTES + 1)
+            mtime = os.fstat(handle.fileno()).st_mtime
+    except FileNotFoundError:
+        return None
+    if len(raw) > _MAX_TEXT_READ_BYTES:
+        raise OSError("cron journal record exceeds read limit")
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (ValueError, RecursionError):
+        raise ValueError("malformed cron journal JSON") from None
+    if not isinstance(data, dict):
+        raise ValueError("cron journal record must be a JSON object")
+    return data, mtime
+
+
+def _read_cron_admissions(cron_dir: Path, root: Path, *, now: float) -> dict[str, Any]:
+    """Summarize admission status and age without retaining journal payloads."""
+    directory = _cron_journal_path(cron_dir, root, "admissions")
+    total = 0
+    paused = 0
+    refused = 0
+    oldest_mtime: float | None = None
+    for entry in _cron_journal_entries(directory, ".json"):
+        record = _read_cron_journal_json(entry)
+        if record is None:
+            continue
+        data, mtime = record
+        total += 1
+        if oldest_mtime is None or mtime < oldest_mtime:
+            oldest_mtime = mtime
+        if data.get("pause_recorded"):
+            paused += 1
+        status = str(data.get("status") or "").strip().lower()
+        receipt = _as_dict(data.get("receipt"))
+        outcome = str(receipt.get("outcome") or "").strip().lower()
+        if (
+            "refusal" in data
+            or status in {"refused", "rejected"}
+            or outcome in {"refused", "rejected"}
+        ):
+            refused += 1
+    return {
+        "admission_count": total,
+        "admission_paused_count": paused,
+        "admission_refused_count": refused,
+        "admission_oldest_age_seconds": _age_seconds(oldest_mtime, now),
+    }
+
+
+def _read_cron_cancels(cron_dir: Path, root: Path, *, now: float) -> int:
+    """Stat-only count of recent cancellation markers in ``cron/cancels/``."""
+    cancels_dir = _cron_journal_path(cron_dir, root, "cancels")
+    count = 0
+    # Agent prunes markers older than one day when publishing a cancellation.
+    cutoff = now - 24 * 3600
+    for entry in _cron_journal_entries(cancels_dir, ".cancel"):
+        try:
+            stat = entry.lstat()
+        except FileNotFoundError:
+            continue
+        if not S_ISREG(stat.st_mode):
+            raise RuntimeError("cron cancellation marker is not a regular file")
+        count += stat.st_mtime >= cutoff
+    return count
+
+
+def _read_cron_dispatch_held(
+    cron_dir: Path, root: Path, *, now: float
+) -> tuple[bool, float | None]:
+    """Report a recent held tick. Agent retains the marker after dispatch resumes."""
+    path = _cron_journal_path(cron_dir, root, "dispatch_held.json")
+    record = _read_cron_journal_json(path)
+    if record is None:
+        return False, None
+    data, _ = record
+    raw_since = data.get("since")
+    raw_last = data.get("last")
+    since = None if isinstance(raw_since, bool) else _optional_epoch(raw_since)
+    last = None if isinstance(raw_last, bool) else _optional_epoch(raw_last)
+    if since is None or last is None or not (0 < since <= last):
+        raise ValueError("invalid cron dispatch hold timestamps")
+    if -_CRON_DISPATCH_HOLD_CLOCK_SKEW_SECONDS <= now - last <= _CRON_DISPATCH_HOLD_MAX_AGE_SECONDS:
+        return True, _age_seconds(since, now)
+    return False, None

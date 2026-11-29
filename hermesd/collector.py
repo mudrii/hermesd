@@ -8,39 +8,51 @@ private name it resolved before the package split.
 
 from __future__ import annotations
 
+import contextlib
 import functools
+import hashlib
 import heapq
 import json
 import os
+import re
 import socket
 import sqlite3
-import subprocess  # noqa: F401  # re-exported: tests patch hermesd.collector.subprocess.run
+import subprocess  # also re-exported: tests patch hermesd.collector.subprocess.run
 import threading
 import time
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import islice
-from pathlib import Path
+from pathlib import Path, PurePath
+from stat import S_ISDIR
 from typing import Any, Literal, NamedTuple, Never, TypeVar
 
 from pydantic import BaseModel
 
-from hermesd.collect.api_runs import _read_api_runs
+from hermesd.collect.api_runs import _ApiRunReadout, _read_api_run_readout
 from hermesd.collect.common import (
     _MAX_TEXT_READ_BYTES,
     _age_seconds,
     _as_dict,
     _as_list,
+    _bounded_directory_paths,
     _coerce_bool,
+    _coerce_finite_float_or_none,
     _coerce_float,
     _coerce_int,
+    _coerce_pid,
     _db_source_signature,
     _DbSourceSignature,
+    _DirectoryEntries,
+    _excerpt,
     _exists_strict,
     _file_signature,
     _file_size,
+    _FileSignature,
     _int_mapping,
+    _is_regular_file_strict,
+    _iso_to_epoch,
     _len_if_sized,
     _local_date,
     _mtime,
@@ -48,16 +60,21 @@ from hermesd.collect.common import (
     _optional_epoch,
     _path_resolves_under,
     _printable_capped,
+    _read_db_source_signature,
     _read_tail_text,
     _read_text_capped,
+    _read_text_capped_strict,
+    _resolve_path_or_oserror,
     _safe_capped_file,
     _safe_child_path,
     _safe_mtime,
     _safe_or_absent_child_path,
+    _shared_directory_entries,
     _today_epoch,
 )
 from hermesd.collect.config import (
     _CONFIG_BACKUP_ENTRY_LIMIT,
+    SESSION_RESET_POLICY_PLUGIN,
     _active_model_cooldowns,
     _active_personality_name,
     _channel_capabilities,
@@ -79,6 +96,7 @@ from hermesd.collect.config import (
     _provider_routing_summary,
     _read_env_text,
     _scale_to_zero_relay_only,
+    _security_and_webapp_config,
     _select_pool_entry,
     _stale_alias_count,
 )
@@ -92,58 +110,85 @@ from hermesd.collect.cron import (
     _cron_job_dispatch,
     _cron_job_fire_claim,
     _cron_job_fire_error,
+    _cron_job_last_failure,
     _cron_job_model,
     _cron_job_paused,
     _cron_job_pending_slot,
     _cron_job_quota_hold,
     _cron_job_repeat,
+    _cron_job_unreachable_retry,
     _cron_suggestion_count,
-    _cron_ticker_ages,
     _cron_ticker_health,
     _cron_ticker_last_error,
+    _cron_ticker_status,
     _cron_usage_state,
+    _CronDeliveryReadout,
     _delivery_target_label,
     _latest_cron_output_excerpt,
     _latest_cron_output_file,
+    _read_cron_admissions,
     _read_cron_bot_chat,
-    _read_cron_delivery_queue,
+    _read_cron_cancels,
+    _read_cron_delivery_readout,
+    _read_cron_dispatch_held,
     _read_cron_executions_state,
+    _read_cron_notepad,
     _read_recovery_ledger,
     _read_usage_audit_records,
     _recovery_ledger,
     _tail_latest_cron_output,
 )
 from hermesd.collect.curator import (
-    _CURATOR_CLAIM_STALE_SECONDS,
     _LEDGER_TAIL_BYTES,
-    _claim_pid,
     _curator_thresholds,
     _curator_with_scheduler_state,
     _ledger_recent,
+    _read_run_claim,
     _skill_curation_hygiene,
     _state_transition_label,
     _suppressed_count,
 )
-from hermesd.collect.desktop_plugins import read_desktop_plugins
+from hermesd.collect.desktop_plugins import (
+    DesktopPluginScan,
+    read_desktop_installed_app_count,
+    scan_desktop_plugins,
+)
+from hermesd.collect.fleet import (
+    _BOOTSTRAP_INSTALL_LIMIT,
+    _HOME_ENTRY_SCAN_LIMIT,
+    _project_backend_migration,
+    _read_bot_live_delivery,
+    _read_default_plugins_preflight,
+    _read_fleet_connections,
+    _read_fleet_relay,
+    _read_plugin_update_checks,
+    _read_process_markers,
+    _read_update_runtime_markers,
+)
 from hermesd.collect.gateway import (
     _LOOP_TICK_SILENCE_STRIKES,
     _claims_serving,
     _config_generation,
     _config_stale,
+    _current_instantiation_epoch,
     _dashboard_client_status,
     _dead_target_fields,
     _dead_target_rows,
     _default_loop_tick_probe,
+    _drain_request_status,
     _gateway_ledger_fields,
     _gateway_start_epoch,
     _GatewayLedgerRows,
     _heartbeat_liveness,
     _heartbeat_memory,
+    _is_pm_receipt,
     _lifecycle_status,
+    _local_pid_namespace,
     _loop_tick_probe_plan,
     _loop_tick_verdict,
     _multiplex_standalone_reason,
     _platform_status,
+    _pm_receipt_fields,
     _read_exit_diag,
     _read_forensic_companions,
     _read_gateway_ledger_rows,
@@ -162,7 +207,20 @@ from hermesd.collect.gateway import (
     _update_receipt_status,
     _watchdog_exit_reason,
 )
-from hermesd.collect.hosted_rooms import _read_hosted_rooms
+from hermesd.collect.hosted_rooms import (
+    MAX_HOSTED_ROOM_LIST,
+    _hosted_rooms_from_raw,
+    _HostedRoomsRaw,
+    _known_room_handoff_ids,
+    _merge_hosted_rooms,
+    _PendingRoomHandoffs,
+    _read_handoff_room_ids,
+    _read_hosted_rooms,
+    _read_hosted_rooms_raw,
+    _read_hosted_rooms_readout,
+    _read_pending_room_handoffs,
+    _read_standalone_room_ids,
+)
 from hermesd.collect.integrations import (
     PAIRING_SUFFIXES,
     RATE_LIMIT_NAMES,
@@ -175,8 +233,21 @@ from hermesd.collect.integrations import (
 from hermesd.collect.kanban import (
     _kanban_claim_ttl_seconds,
     _read_kanban_board_summary,
+    _read_kanban_dir_depth,
     _read_kanban_notify,
     _read_kanban_state,
+)
+from hermesd.collect.local_runtime import (
+    _INSTALL_SCAN_LIMIT,
+    GGUFInventory,
+    GGUFInventoryCache,
+    _LocalRuntimeServerRecord,
+    _PendingPastes,
+    _read_local_runtime,
+    _read_local_runtime_server,
+    _read_package_facts,
+    _read_package_manager,
+    _read_pending_pastes,
 )
 from hermesd.collect.logs import (
     _ERROR_LOG_TAIL_LINES,
@@ -194,7 +265,9 @@ from hermesd.collect.migration import (
 )
 from hermesd.collect.operations import (
     _BOUNDED_SCAN_LIMIT,
+    InventoryBudget,
     LogGrowthSamples,
+    ProcessReceiptCache,
     StateDbRead,
     TreeSizeCache,
     _checkpoint_prune_interval_seconds,
@@ -215,22 +288,24 @@ from hermesd.collect.operations import (
     _read_projects_state,
     _read_state_snapshots,
     _read_verification_evidence,
+    _snapshot_manifest_update,
     _state_db_update,
 )
 from hermesd.collect.operations import (
     _read_state_db as _read_state_db_tables,
 )
 from hermesd.collect.plugins import (
-    CATALOG_SIDECAR_NAME,
+    FOREIGN_HARNESS_DIRS,
     INSTALL_METADATA_NAME,
+    LIVE_CATALOG_MAX_STALE_SECONDS,
     MANIFEST_NAMES,
     MAX_PLUGIN_SCAN_DEPTH,
+    PLUGIN_CATALOG_MAX_BYTES,
     PLUGIN_KIND_STANDALONE,
     CatalogCacheEntry,
-    CatalogProvenance,
     ManifestChoice,
-    RemovedCatalogEntry,
-    catalog_provenance,
+    RemovedCatalogIndex,
+    catalog_provenance_from_install,
     catalog_update_available,
     category_prefix,
     choose_manifest,
@@ -241,7 +316,6 @@ from hermesd.collect.plugins import (
     parse_portable_manifest,
     plugin_key,
     plugin_name_set,
-    removed_catalog_match,
     requires_hermes_spec,
     resolve_plugin_kind,
 )
@@ -252,9 +326,21 @@ from hermesd.collect.redaction import (
     _redact_secret_args,
     _redact_secret_text,
     _redact_secret_url,
+    _redact_url_capped,
     _safe_exception_text,
 )
+from hermesd.collect.security import (
+    _read_advisory_banner_seen,
+    _read_lsp_installed_servers,
+    _read_managed_config,
+    _read_mcp_event_subscriptions,
+    _read_shell_hooks_allowlist,
+    _read_telegram_flood_cooldowns,
+    _read_vault_status,
+    _read_webapp_sign_in_registered,
+)
 from hermesd.collect.sessions import (
+    _authority_fields,
     _background_process_from_ledger,
     _context_limit_for,
     _count_cost_statuses,
@@ -262,11 +348,15 @@ from hermesd.collect.sessions import (
     _gateway_route_fields,
     _generation_fields,
     _hygiene_fields,
+    _parse_prompt_cache_clock,
+    _parse_prompt_cache_routes,
     _read_session_coordination_rows,
     _read_session_tools,
     _resolved_session_cost,
+    _session_cost_is_reported,
     _session_lease_fields,
     _SessionCoordinationRows,
+    _subagent_expired_count,
     _summarize_breakdown,
     _summarize_tokens,
     _summarize_window,
@@ -274,6 +364,7 @@ from hermesd.collect.sessions import (
     _usage_analytics,
 )
 from hermesd.collect.skills import (
+    _char_count,
     _count_skills,
     _learning_summary,
     _mcp_schema_cache_summary,
@@ -287,27 +378,41 @@ from hermesd.collect.skills import (
     _word_count,
 )
 from hermesd.collect.sqlite_util import (
+    _column_exists,
     _connect_readonly_sqlite,
+    _count_rows,
     _snapshot_wal_if_present,
     _table_count_or_zero,
     clear_snapshot_cache,
 )
 from hermesd.collect.system import (
     _RECENT_ACTIVITY_WINDOW_SECONDS,
+    GitCheckpointRef,
+    GitStoreSignature,
+    _confined_git_signature,
+    _darwin_boot_epoch,
+    _fingerprint_start_epoch,
+    _git_checkpoint_count,
     _git_checkpoint_summary,
     _git_ref_signature,
+    _git_v2_project_refs,
+    _is_safe_checkpoint_hash,
     _kanban_worker_identity,
     _latest_runtime_activity_age,
     _lease_age_seconds,
+    _linked_git_checkout,
     _observed_process_start_times,
     _pid_exists,
+    _proc_boot_epoch,
     _read_estop,
+    _read_installed_git_identity,
     _surface_liveness,
+    _validate_confined_git_contents,
     _worker_identity,
 )
 from hermesd.db import HermesDB
 from hermesd.defaults import DEFAULT_LOG_TAIL_BYTES
-from hermesd.file_cache import JsonMapping, JsonObjectList, LastGoodFileCache
+from hermesd.file_cache import JsonMapping, JsonObjectList, LastGoodFileCache, _load_json_mapping
 from hermesd.models import (
     PORTABLE_MANIFEST_NAME,
     ActiveSurface,
@@ -326,12 +431,12 @@ from hermesd.models import (
     CronUsageState,
     CuratorRun,
     DashboardState,
-    DesktopPluginInfo,
     DiskUsageState,
     GatewayLoopHealth,
     GatewayState,
     HealthSummary,
     HookInfo,
+    HostedRoomState,
     IntegrationsState,
     KanbanBoardSummary,
     KanbanState,
@@ -345,6 +450,7 @@ from hermesd.models import (
     MigrationState,
     ModelCacheSummary,
     ModelUsage,
+    ModelUsageTotals,
     OperationsState,
     PluginActivation,
     PluginInfo,
@@ -369,7 +475,7 @@ from hermesd.models import (
     UsageAnalytics,
     WorkerIdentity,
 )
-from hermesd.paths import HermesPaths
+from hermesd.paths import HermesPaths, default_hermes_home
 from hermesd.theme import normalize_skin_name
 
 T = TypeVar("T")
@@ -382,12 +488,13 @@ def _closing_source() -> Never:
 
 @dataclass(frozen=True, slots=True)
 class _StateDbReadout:
-    """One state.db pass: operations tables, gateway ledgers and the
-    session-side coordination rows."""
+    """One state.db pass: operations tables, gateway ledgers, session-side
+    coordination rows, and WA-19 gateway hosted rooms."""
 
     state: StateDbRead
     ledgers: _GatewayLedgerRows
     coordination: _SessionCoordinationRows
+    hosted_rooms: _HostedRoomsRaw | None = None
     # sqlite errors keyed by the source that owns the failed table group: each
     # source re-raises only its own, so one broken table cannot fail the others.
     errors: Mapping[str, sqlite3.Error] = field(default_factory=dict)
@@ -407,6 +514,7 @@ _STATE_DB_SOURCES = frozenset(
         "gateway_hygiene",
         "gateway_routes",
         "generation_churn",
+        "authority",
     }
 )
 _EMPTY_STATE_DB_READ = StateDbRead(
@@ -414,7 +522,7 @@ _EMPTY_STATE_DB_READ = StateDbRead(
 )
 
 
-def _state_db_readout(conn: sqlite3.Connection) -> _StateDbReadout:
+def _state_db_readout(conn: sqlite3.Connection, *, now: float) -> _StateDbReadout:
     """Every state.db-backed source's raw rows, read from one connection.
 
     Each table group is read independently; a failed group reads as empty and
@@ -423,6 +531,7 @@ def _state_db_readout(conn: sqlite3.Connection) -> _StateDbReadout:
     errors: dict[str, sqlite3.Error] = {}
     state = _EMPTY_STATE_DB_READ
     ledgers = _GatewayLedgerRows()
+    hosted_rooms: _HostedRoomsRaw | None = None
     try:
         state = _read_state_db_tables(conn)
     except sqlite3.Error as exc:
@@ -432,11 +541,21 @@ def _state_db_readout(conn: sqlite3.Connection) -> _StateDbReadout:
     except sqlite3.Error as exc:
         errors["gateway_ledgers"] = exc
     coordination = _read_session_coordination_rows(conn, errors)
+    try:
+        hosted_rooms = _read_hosted_rooms_raw(conn, now=now)
+    except sqlite3.Error as exc:
+        errors["hosted_rooms_state_db"] = exc
     if errors.keys() >= _STATE_DB_SOURCES:
         # Nothing readable at all is a connection-level failure: raise it so
         # HermesDB counts it toward its reconnect threshold.
         raise next(iter(errors.values()))
-    return _StateDbReadout(state=state, ledgers=ledgers, coordination=coordination, errors=errors)
+    return _StateDbReadout(
+        state=state,
+        ledgers=ledgers,
+        coordination=coordination,
+        hosted_rooms=hosted_rooms,
+        errors=errors,
+    )
 
 
 # Fields each gateway sub-source owns, used to restore just that source's
@@ -449,6 +568,8 @@ _HEARTBEAT_FIELDS = (
     "memory_available_kib",
     "memory_swap_used_kib",
     "memory_pressure",
+    "heartbeat_host_oom_kills",
+    "heartbeat_cgroup_oom_kills",
 )
 # The probe refines the same verdict the heartbeat ages into, plus the armed stamp.
 _LOOP_TICK_FIELDS = ("loop_health", "loop_tick_armed")
@@ -463,9 +584,72 @@ _ACTIVE_SURFACE_LIMIT = 200
 # bounded inventory never presents itself as a complete one.
 _PLUGIN_DIR_ENTRY_LIMIT = 200
 _PLUGIN_LIMIT = 200
-# The desktop inventory enriches SkillsMemory through an independent health
-# source so a transient root listing failure cannot blank agent integrations.
-_DESKTOP_PLUGIN_FIELDS = ("desktop_plugins", "desktop_plugin_scan_truncated")
+_PLUGIN_UPDATE_FIELDS = (
+    "plugin_update_check_age_seconds",
+    "plugin_update_available_names",
+    "plugin_update_lock_count",
+)
+_DEFAULT_PLUGIN_FIELDS = (
+    "default_plugins_settled",
+    "default_plugins_lock_present",
+    "default_plugins_rerun_requested",
+    "default_plugins_owed",
+)
+_BACKEND_MIGRATION_FIELDS = (
+    "backend_migration_state",
+    "backend_migration_old_address",
+    "backend_migration_new_address",
+    "backend_migration_message",
+)
+_PROCESS_MARKER_FIELDS = (
+    "process_marker_running",
+    "process_marker_killed",
+    "process_marker_crash",
+    "process_marker_watchdog",
+)
+_GATEWAY_UPDATE_MARKER_FIELDS = (
+    "update_in_progress",
+    "update_in_progress_pid",
+    "update_in_progress_live",
+    "update_in_progress_age_seconds",
+    "paused_gateways_record_count",
+    "paused_gateways_orphaned_count",
+    "bootstrap_pending_count",
+    "bootstrap_failed_count",
+)
+_GATEWAY_VERSION_FIELDS = (
+    "hermes_version",
+    "updates_behind",
+    "update_available",
+    "update_channel",
+    "update_source_version",
+    "update_ahead_of_release",
+    "update_rollback",
+    "update_held",
+    "update_dirty",
+)
+_FLEET_RELAY_FIELDS = ("fleet_relay",)
+_FLEET_CONNECTION_FIELDS = (
+    "connections_present",
+    "launch_mode",
+    "connection_count",
+    "remote_connection_count",
+    "quarantined_connection_count",
+    "corrupt_connections_backup_count",
+    "connections",
+)
+_BOT_LIVE_DELIVERY_FIELDS = (
+    "live_delivery_present",
+    "live_delivery_status_counts",
+    "live_delivery_pending_count",
+    "live_delivery_oldest_pending_age_seconds",
+    "live_delivery_failed_count",
+)
+_LOCAL_RUNTIME_FIELDS = ("local_runtime",)
+_PACKAGE_MANAGER_FIELDS = ("package_manager",)
+_PACKAGE_FACT_FIELDS = ("tools_facts_present", "tools_facts_count", "tools_facts_corrupt")
+_INVENTORY_ENTRIES_PER_REFRESH = 12000
+_INSTALLED_GIT_RETRY_SECONDS = 15.0
 # skills/.hub — the fields the `skills_hub` source owns on SkillsMemory.
 _SKILLS_HUB_FIELDS = ("hub_lock_present", "hub_installed_count", "hub_quarantine_count")
 # skills/.hub/quarantine/ listing bound: one entry per quarantined skill.
@@ -485,8 +669,31 @@ _SHARED_METRICS_FIELDS = (
     "shared_metrics_outbox_by_state",
     "shared_metrics_outbox_error_count",
     "shared_metrics_consent_marks",
+    "shared_metrics_consent_windows",
+    "shared_metrics_open_consent_windows",
 )
 _RATE_LIMIT_FIELDS = ("rate_limit_holds",)
+_SHELL_HOOK_ALLOWLIST_FIELDS = (
+    "shell_hook_allowlist_present",
+    "shell_hook_allowlist_count",
+    "shell_hook_mtime_drift_count",
+)
+_VAULT_FIELDS = ("vault_present", "vault_key_storage", "vault_key_mode_safe")
+_MCP_EVENT_SUBSCRIPTION_FIELDS = (
+    "mcp_event_subscription_count",
+    "mcp_event_subscription_expired_count",
+    "mcp_event_subscription_renewal_due_count",
+)
+_TELEGRAM_FLOOD_FIELDS = (
+    "telegram_flood_active_count",
+    "telegram_flood_max_remaining_seconds",
+)
+_MANAGED_CONFIG_FIELDS = ("managed_config_present", "managed_locked_key_count")
+_CONFIG_PROFILE_POSTURE_FIELDS = (
+    "security_advisory_banner_seen",
+    "webapp_sign_in_registered",
+    "lsp_installed_servers",
+)
 # Pairing store listing bounds: files examined, platforms summarized.
 _PAIRING_DIR_ENTRY_LIMIT = 400
 _PAIRING_PLATFORM_LIMIT = 40
@@ -516,6 +723,7 @@ _CONFIG_BACKUP_FIELDS = (
 _PLUGIN_CATALOG_FIELDS = (
     "plugin_catalog_cache_present",
     "plugin_catalog_cache_usable",
+    "plugin_catalog_cache_stale",
     "plugin_catalog_cache_age_seconds",
     "plugin_catalog_update_count",
     "plugin_catalog_removed_count",
@@ -530,13 +738,21 @@ _BLOCKED_SCRIPT_FIELDS = (
     "newest_blocked_script_age_seconds",
     "blocked_script_names",
 )
+_MOA_TRACE_FIELDS = (
+    "moa_trace_count",
+    "moa_trace_size_bytes",
+    "moa_trace_newest_session_id",
+    "moa_trace_newest_mtime",
+    "moa_trace_latest_record_summary",
+    "moa_trace_latest_record_keys",
+)
 # The recovery source owns exactly one nested field, so a corrupt repair ledger or
 # retired-WAL manifest restores that whole value from its own last-good read.
 _DB_RECOVERY_FIELDS = ("db_recovery",)
 # Same shape for the two coordination databases: each source owns one nested
 # field, so a corrupt shared-state.db or runs_idempotency.db degrades only itself.
 _HOSTED_ROOM_FIELDS = ("hosted_rooms",)
-_API_RUN_FIELDS = ("api_runs",)
+_KANBAN_ARTIFACT_FIELDS = ("task_log_count", "task_log_bytes", "dispatcher_lock_present")
 # Fields the kanban_notify source owns on KanbanState, used to restore just
 # that source's values from the last good state when it fails.
 _KANBAN_NOTIFY_FIELDS = (
@@ -572,6 +788,11 @@ _LIFECYCLE_FIELDS = (
     "unclean_previous_exit",
     "prior_unclean_exit",
     "prior_suspected_oom",
+    "prior_oom_kill_seen",
+    "prior_oom_kill_scope",
+    "prior_exit_reason",
+    "prior_host_memory_pressure",
+    "previous_exit_class",
 )
 # gateway-starts.log: the respawn-storm ledger's fields.
 _RESTART_STORM_FIELDS = (
@@ -597,6 +818,7 @@ _EXIT_DIAG_FIELDS = (
     "exit_diag_unclean_24h",
     "exit_diag_size_bytes",
     "exit_diag_oversized",
+    "exit_diag_state_db_integrity",
     "forensic_files",
 )
 _UPDATE_RECEIPT_FIELDS = (
@@ -617,6 +839,9 @@ _UPDATE_RECEIPT_FIELDS = (
     "update_runtime_outcomes",
     "update_skip_count",
     "update_skip_names",
+    "pm_receipt_kind",
+    "pm_receipt_outcome",
+    "pm_receipt_age_seconds",
 )
 _RESTART_NOTICE_FIELDS = (
     "restart_notice_pending",
@@ -665,6 +890,23 @@ _GENERATION_FIELDS = (
     "generation_reset_total",
     "generation_count_shrank",
 )
+_AUTHORITY_FIELDS = ("authority",)
+_PROMPT_CACHE_ROUTES_FIELDS = ("prompt_cache_routes",)
+_CRON_ADMISSION_FIELDS = (
+    "admission_count",
+    "admission_paused_count",
+    "admission_refused_count",
+    "admission_oldest_age_seconds",
+)
+_CRON_DISPATCH_HOLD_FIELDS = ("dispatch_held", "dispatch_held_age_seconds")
+_CRON_NOTEPAD_FIELDS = (
+    "notepad_present",
+    "notepad_job_count",
+    "notepad_key_count",
+    "notepad_bytes",
+    "notepad_at_cap_count",
+    "notepad_over_cap_count",
+)
 # terminal-sessions/ scan bounds. One file per terminal identity upstream
 # (writer hermes_cli/terminal_breadcrumbs.py:85-92); the count is an upper
 # bound on live terminals, and only the newest rows are retained for display.
@@ -710,6 +952,8 @@ class _ModelUsageBundle:
     all_time: tuple[ModelUsage, ...] = ()
     last_24h: tuple[ModelUsage, ...] = ()
     last_7d: tuple[ModelUsage, ...] = ()
+    totals_24h: ModelUsageTotals | None = None
+    totals_7d: ModelUsageTotals | None = None
 
 
 _EMPTY_MODEL_USAGE_BUNDLE = _ModelUsageBundle()
@@ -723,48 +967,99 @@ class _ActiveSurfaceReadout:
     total_count: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class _StandaloneRoomsReadout:
+    rooms: HostedRoomState
+    handed_off: frozenset[str]
+    standalone: frozenset[str] | None
+    pending: _PendingRoomHandoffs
+    observed_at: float
+
+
+@dataclass(frozen=True, slots=True)
+class _StandaloneRoomsCache:
+    signature: _DbSourceSignature
+    include_standalone_ids: bool
+    raw: _HostedRoomsRaw
+    db_size_bytes: int
+    handed_off: frozenset[str]
+    standalone: frozenset[str] | None
+    pending: _PendingRoomHandoffs
+
+    def at(self, now: float) -> _StandaloneRoomsReadout:
+        return _StandaloneRoomsReadout(
+            _hosted_rooms_from_raw(self.raw, now=now, db_size_bytes=self.db_size_bytes),
+            self.handed_off,
+            self.standalone,
+            self.pending,
+            now,
+        )
+
+
 _EMPTY_ACTIVE_SURFACE_READOUT = _ActiveSurfaceReadout()
 
 
 def _model_usage_from_rows(rows: list[dict[str, Any]]) -> tuple[ModelUsage, ...]:
     return tuple(
         ModelUsage(
-            model=row.get("model") or "",
-            provider=row.get("provider") or "",
-            task=row.get("task") or "",
-            api_calls=row.get("api_calls") or 0,
-            input_tokens=row.get("input_tokens") or 0,
-            output_tokens=row.get("output_tokens") or 0,
-            cache_read_tokens=row.get("cache_read_tokens") or 0,
-            cache_write_tokens=row.get("cache_write_tokens") or 0,
-            reasoning_tokens=row.get("reasoning_tokens") or 0,
+            model=str(row.get("model") or ""),
+            provider=str(row.get("provider") or ""),
+            task=str(row.get("task") or ""),
+            api_calls=_coerce_int(row.get("api_calls")),
+            input_tokens=_coerce_int(row.get("input_tokens")),
+            output_tokens=_coerce_int(row.get("output_tokens")),
+            cache_read_tokens=_coerce_int(row.get("cache_read_tokens")),
+            cache_write_tokens=_coerce_int(row.get("cache_write_tokens")),
+            reasoning_tokens=_coerce_int(row.get("reasoning_tokens")),
             estimated_cost_usd=_coerce_float(row.get("estimated_cost_usd")),
             actual_cost_usd=_coerce_float(row.get("actual_cost_usd")),
             has_actual_cost=_coerce_float(row.get("actual_cost_usd")) > 0,
             reported_cost_usd=_coerce_float(row.get("reported_cost_usd")),
             estimated_only_cost_usd=_coerce_float(row.get("estimated_only_cost_usd")),
-            reported_row_count=row.get("reported_row_count") or 0,
-            row_count=row.get("row_count") or 0,
-            last_seen=row.get("last_seen") or 0.0,
+            reported_row_count=_coerce_int(row.get("reported_row_count")),
+            row_count=_coerce_int(row.get("row_count")),
+            last_seen=_coerce_float(row.get("last_seen")),
         )
         for row in rows
     )
 
 
-def _read_blocked_scripts(root: Path, home: Path, *, now: float) -> dict[str, Any]:
+def _model_usage_totals(rows: list[dict[str, Any]]) -> ModelUsageTotals | None:
+    if not rows:
+        return ModelUsageTotals()
+    first = rows[0]
+    if "window_model_count" not in first or "window_token_count" not in first:
+        return None
+    return ModelUsageTotals(
+        model_count=_coerce_int(first.get("window_model_count")),
+        token_count=_coerce_int(first.get("window_token_count")),
+    )
+
+
+def _read_blocked_scripts(
+    root: Path, home: Path, *, now: float, had_last_good: bool = False
+) -> dict[str, Any]:
     """Stat ``cache/blocked-scripts/`` (bounded); contents are never read.
 
     These are shell scripts the agent refused to run, so only the file name,
     the count and the newest mtime are surfaced.
     """
-    if not _safe_child_path(root, home) or not root.is_dir():
+    if not _safe_child_path(root, home):
+        if had_last_good:
+            raise RuntimeError("blocked-scripts directory became unsafe")
+        return {
+            "blocked_script_count": 0,
+            "newest_blocked_script_age_seconds": None,
+            "blocked_script_names": [],
+        }
+    if not root.is_dir():
         return {
             "blocked_script_count": 0,
             "newest_blocked_script_age_seconds": None,
             "blocked_script_names": [],
         }
     entries: list[tuple[float, str]] = []
-    for entry in sorted(islice(root.iterdir(), _BLOCKED_SCRIPT_SCAN_LIMIT)):
+    for entry in sorted(_bounded_directory_paths(root, _BLOCKED_SCRIPT_SCAN_LIMIT)):
         if entry.is_symlink() or not entry.is_file() or not _path_resolves_under(entry, home):
             continue
         entries.append((_mtime(entry) or 0.0, entry.name))
@@ -783,20 +1078,31 @@ def _read_blocked_scripts(root: Path, home: Path, *, now: float) -> dict[str, An
 def _path_confirmed_gone(path: Path) -> bool:
     """True only when the path is verifiably absent; stat errors keep the entry."""
     try:
-        return not path.exists()
+        return not _exists_strict(path)
     except OSError:
         return False
 
 
-def _memory_file_names(memories_dir: Path) -> list[str]:
-    """Sorted memory documents, excluding the agent's ``*.lock`` files and dotfiles."""
-    if not memories_dir.is_dir():
-        return []
-    return sorted(
-        path.name
-        for path in memories_dir.iterdir()
-        if path.is_file() and not path.name.startswith(".") and path.suffix != ".lock"
-    )
+def _is_memory_drift_backup(name: str) -> bool:
+    """True for v0.23 drift-protection backups like ``MEMORY.md.bak.<ts>``."""
+    return ".bak." in name or name.endswith(".bak")
+
+
+def _scan_memory_dir(memories_dir: Path, *, root: Path) -> tuple[list[str], list[str]]:
+    """Active memory files and drift backups from the same bounded listing."""
+    if not _safe_child_path(memories_dir, root) or not memories_dir.is_dir():
+        return [], []
+    active: list[str] = []
+    backups: list[str] = []
+    with os.scandir(memories_dir) as entries:
+        for entry in islice(entries, _BOUNDED_SCAN_LIMIT):
+            if entry.name.startswith(".") or not entry.is_file(follow_symlinks=False):
+                continue
+            if _is_memory_drift_backup(entry.name):
+                backups.append(entry.name)
+            elif not entry.name.endswith(".lock"):
+                active.append(entry.name)
+    return sorted(active), sorted(backups)
 
 
 def _pr_monitor_summary(filename: str, data: Mapping[str, Any]) -> PRMonitorSummary:
@@ -867,6 +1173,44 @@ class _CollectionHealth:
                 return default_factory()
 
 
+class _ProfileDirectoryReadout(NamedTuple):
+    live: tuple[Path, ...]
+    deleted_count: int
+    incomplete: tuple[str, ...]
+    truncated: bool
+
+
+class _ConfigYamlReadout(NamedTuple):
+    data: JsonMapping
+    stale: bool = False
+    error: str = ""
+
+
+# hermes_constants.py declares the named-profile grammar and identity files.
+_PROFILE_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+_PROFILE_IDENTITY_MARKERS = (
+    "config.yaml",
+    ".env",
+    "SOUL.md",
+    "profile.yaml",
+    "auth.json",
+    "state.db",
+)
+
+
+def _has_profile_identity(home: Path) -> bool:
+    # A dangling legacy marker still identifies the directory. Inspect only
+    # the link itself, and leave every content read to its confined reader.
+    return any(
+        (path := home / marker).is_symlink() or path.is_file()
+        for marker in _PROFILE_IDENTITY_MARKERS
+    )
+
+
+def _named_profile_id(name: str) -> bool:
+    return name != "default" and _PROFILE_ID_RE.fullmatch(name) is not None
+
+
 class Collector:
     def __init__(
         self,
@@ -883,8 +1227,29 @@ class Collector:
         hostname: str | None = None,
         text_reader: Callable[[Path, Path | None], str] | None = None,
         live_log_tail: Callable[[Path, Path], list[str]] | None = None,
+        host_rendezvous_path: Path | None = None,
+        managed_config_path: Path | None = None,
     ):
-        self._root_home = hermes_home
+        # File readers and open databases must share the same home for this
+        # Collector's lifetime, even if the caller later retargets an alias.
+        self._configured_home = hermes_home.absolute()
+        with contextlib.suppress(OSError):
+            hermes_home = _resolve_path_or_oserror(hermes_home)
+        self._host_rendezvous_path = host_rendezvous_path
+        self._gateway_launch_readout: tuple[int, tuple[Path, str]] | None = None
+        self._installed_git_probe: (
+            tuple[tuple[GitStoreSignature, str], float, tuple[str, str]] | None
+        ) = None
+        self._managed_config_path = managed_config_path
+        self._config_yaml_pass: tuple[int, _ConfigYamlReadout] | None = None
+        self._desktop_plugin_scan = DesktopPluginScan()
+        self._desktop_installed_app_count = 0
+        self._hosted_rooms_primary: _HostedRoomsRaw | None = None
+        self._hosted_rooms_shared: _StandaloneRoomsReadout | None = None
+        self._hosted_rooms_shared_cache: _StandaloneRoomsCache | None = None
+        self._hosted_rooms_imported: tuple[frozenset[str], HostedRoomState | None] | None = None
+        self._hosted_rooms_resolved_pending: frozenset[str] = frozenset()
+        self._hosted_rooms_default_projection: HostedRoomState | None = None
         self._file_cache = file_cache if file_cache is not None else LastGoodFileCache()
         self._log_cache: dict[str, list[LogLine]] = {}
         self._pid_exists = pid_exists or _pid_exists
@@ -900,13 +1265,21 @@ class Collector:
         self._loop_tick_strike_pid: int | None = None
         self._log_tail_bytes = max(1, log_tail_bytes)
         self._paths = HermesPaths(hermes_home, profile_name)
+        self._custom_db_factory = db_factory
         if db_factory is None:
             # Wire allowed_root so profile db targets are re-validated against
-            # symlink swaps on every (re)connect, not just at startup.
-            db_factory = functools.partial(HermesDB, allowed_root=self._paths.root_home)
+            # symlink swaps on every (re)connect, not just at startup. Confine
+            # the active profile's state.db strictly to profile_home so a
+            # symlink into a sibling profile is refused.
+            db_factory = functools.partial(
+                HermesDB,
+                allowed_root=self._paths.profile_home,
+                protected_home=self._paths.root_home,
+            )
         self._db_factory = db_factory
         self._db = db_factory(self._paths.profile_path("state.db"))
         self._env = env if env is not None else os.environ
+        self._env_is_injected = env is not None
         self._clock = clock
         # This host's name, as the cron fire-claim owner stamps it. Injected so
         # the claim parser is testable off a fixed host instead of the machine
@@ -921,46 +1294,51 @@ class Collector:
         self._live_log_tail = live_log_tail or _live_log_tail
         self._available_tools_cache_key: (
             tuple[
-                tuple[str, int, int] | None,
-                tuple[tuple[str, int, int] | None, ...],
+                _FileSignature | None,
+                tuple[_FileSignature | None, ...],
             ]
             | None
         ) = None
         self._available_tools_cache_value: tuple[int, list[str]] = (0, [])
+        self._gateway_last_good_state_path: Path | None = None
         # Once a gateway_state.json writer is observed dead, the unchanged file
         # cannot become authoritative merely because that numeric PID reappears.
-        self._invalidated_gateway_state_signature: tuple[str, int, int] | None = None
+        self._invalidated_gateway_state_signature: _FileSignature | None = None
         self._session_tool_names_cache: dict[
-            str, tuple[tuple[str, int, int] | None, tuple[str, ...]]
+            str, tuple[_FileSignature | None, tuple[str, ...]]
         ] = {}
         # Last successful value per source name. A source's fallback baseline
         # advances whenever that source succeeds, so one permanently failing
         # source cannot freeze every other source's last-good data (which a
         # whole-state snapshot taken only on fully clean passes did).
         self._last_good_by_source: dict[str, Any] = {}
+        self._last_local_runtime_server: _LocalRuntimeServerRecord | None = None
+        self._last_pending_pastes: _PendingPastes | None = None
         self._last_session_rows: list[dict[str, Any]] = []
         # conversation_generations is never pruned upstream, so its row count
         # must never shrink between refreshes; remembering the high-water count
         # is what turns a shrink into a visible warning — one that stands until
         # the table recovers — instead of a silent "fewer chats than last tick".
         self._last_generation_chat_count: int | None = None
-        self._log_stream_cache: dict[str, tuple[float | None, int, LogStream]] = {}
+        self._log_stream_cache: dict[str, tuple[tuple[int, int, int], LogStream]] = {}
         # Keyed by (output root, job id): a job id may itself contain ':'.
         # Per-receipt parse cache for cron/bot_chat_pending/, by file signature.
         self._bot_chat_cache: dict[str, tuple[_BotChatSignature, _BotChatReceipt | None]] = {}
         self._cron_excerpt_cache: dict[
             tuple[Path, str],
             tuple[
-                tuple[str, int, int] | tuple[str, float | None],
+                _FileSignature | tuple[str, float | None],
                 tuple[str, bool, str, float | None],
             ],
         ] = {}
         self._profile_count_cache: dict[str, tuple[_DbSourceSignature | None, int]] = {}
+        self._profile_directory_readout: tuple[int, _ProfileDirectoryReadout | None] | None = None
         self._kanban_board_cache: dict[str, KanbanBoardSummary] = {}
         # One state.db readout per changed mtime, shared by the goal/delegation
         # state and the gateway ledgers so a pass snapshots the (large, WAL)
         # db only once.
         self._state_db_cache: tuple[_DbSourceSignature, _StateDbReadout] | None = None
+        self._authority_had_state_db = False
         # Consecutive passes each previously-read file has been found absent,
         # keyed by its label — see _present_or_confirmed_absent.
         self._absent_passes: dict[str, int] = {}
@@ -969,6 +1347,9 @@ class Collector:
         # the same failure instead of re-reading the database, while the next
         # pass retries.
         self._collect_pass = 0
+        self._memory_listing_pass: tuple[int, Path] | None = None
+        self._memory_listing: tuple[list[str], list[str]] = ([], [])
+        self._plugin_idle_task_cache: dict[Path, tuple[tuple[int, int, int], int]] = {}
         self._state_db_pass_readout: tuple[int, _StateDbReadout | sqlite3.Error] | None = None
         # kanban.db's shared WAL snapshots, keyed by source path: each entry is
         # (source mtime, path to read, temp-dir owner). One per database, so the
@@ -977,22 +1358,49 @@ class Collector:
         # Bounded recursive directory sizes (state snapshots, disk usage),
         # memoized per directory signature with a TTL.
         self._tree_size_cache: TreeSizeCache = {}
+        self._inventory_budget = InventoryBudget(_INVENTORY_ENTRIES_PER_REFRESH)
+        self._gguf_inventory_cache = GGUFInventoryCache()
+        self._gguf_inventory_pass = (-1, GGUFInventory())
         # Per-file (observed-at, size) samples behind the log growth rates.
         self._log_growth_samples: LogGrowthSamples = {}
         # One incremental scanner per health-scanned log file (byte offset,
         # inode and 24h event window survive between refreshes).
         self._log_health_scanners: dict[str, IncrementalLogScanner] = {}
         self._checkpoint_summary_cache: dict[
-            str, tuple[tuple[int, ...], tuple[int, float | None, str]]
+            str, tuple[tuple[object, ...], tuple[int, float | None, str]]
         ] = {}
+        self._checkpoint_v2_counts: dict[str, int] = {}
+        self._checkpoint_v2_history: tuple[object, ...] | None = None
+        self._checkpoint_v2_refs_cache: (
+            tuple[GitStoreSignature, dict[str, GitCheckpointRef]] | None
+        ) = None
         # Derived values (word counts, card counts, excerpts, frontmatter)
         # keyed on the source file's signature, so an unchanged SKILL.md /
         # MEMORY.md / USER.md / SOUL.md is not re-read on every tick.
-        self._derived_file_cache: dict[str, tuple[tuple[str, int, int] | None, Any]] = {}
+        self._derived_file_cache: dict[str, tuple[_FileSignature | None, Any]] = {}
         self._kanban_board_errors: list[str] = []
+        self._checkpoint_errors: list[str] = []
         # telemetry/shared_metrics/metrics.sqlite3 readout keyed on the db+WAL
         # signature, so an idle store is not re-queried every refresh.
         self._shared_metrics_cache: tuple[_DbSourceSignature, dict[str, Any]] | None = None
+        self._sqlite_summary_cache: dict[Path, tuple[_DbSourceSignature, dict[str, Any]]] = {}
+        self._api_run_cache: tuple[_DbSourceSignature | None, _ApiRunReadout] | None = None
+        self._cron_delivery_cache: tuple[_DbSourceSignature, _CronDeliveryReadout] | None = None
+        self._process_receipt_cache: ProcessReceiptCache = {}
+        self._plugin_catalog_cache: (
+            tuple[
+                _FileSignature,
+                tuple[dict[str, CatalogCacheEntry], RemovedCatalogIndex] | None,
+            ]
+            | None
+        ) = None
+        self._update_history_cache: (
+            tuple[
+                tuple[tuple[str, _FileSignature | None], ...],
+                list[tuple[str, float | None, str, bool]],
+            ]
+            | None
+        ) = None
         # Session-row-derived values, one entry per derived name: the rows
         # list itself (compared by identity), then (local date, entry-specific
         # deps) — see _derived_from_rows.
@@ -1010,15 +1418,34 @@ class Collector:
         # per-profile DB snapshots) must not stall message search.
         self._lock = threading.RLock()
 
+    @property
+    def root_home(self) -> Path:
+        """Return the home shared by this Collector's readers."""
+        return self._paths.root_home
+
     def collect(self) -> DashboardState:
         with self._lock:
-            if self._closed:
+            if self._closed or self._closing.is_set():
                 raise RuntimeError("collector is closed")
+            if _resolve_path_or_oserror(self.root_home) != self.root_home:
+                raise OSError("Hermes home changed. Restart hermesd to read the new home.")
             self._prune_stale_caches()
             self._collect_pass += 1
+            self._inventory_budget.remaining = _INVENTORY_ENTRIES_PER_REFRESH
             health = _CollectionHealth()
             session_rows = self._collect_session_rows(health)
-            return self._build_dashboard_state(health, session_rows)
+            with (
+                _shared_directory_entries(
+                    self._paths.shared_path(), _HOME_ENTRY_SCAN_LIMIT
+                ) as home_entries,
+                _shared_directory_entries(
+                    self._paths.shared_path("installs"),
+                    max(_BOOTSTRAP_INSTALL_LIMIT, _INSTALL_SCAN_LIMIT + 1),
+                ) as install_entries,
+            ):
+                return self._build_dashboard_state(
+                    health, session_rows, home_entries=home_entries, install_entries=install_entries
+                )
 
     def _prune_stale_caches(self) -> None:
         """Evict path-keyed cache entries whose backing file or board is gone."""
@@ -1031,7 +1458,8 @@ class Collector:
         for db_path in [path for path in self._kanban_snapshots if _path_confirmed_gone(path)]:
             owner = self._kanban_snapshots.pop(db_path)[2]
             if owner is not None:
-                owner.cleanup()
+                with contextlib.suppress(OSError):
+                    owner.cleanup()
         self._derived_file_cache = {
             key: entry
             for key, entry in self._derived_file_cache.items()
@@ -1042,14 +1470,50 @@ class Collector:
             for key, entry in self._cron_excerpt_cache.items()
             if not _path_confirmed_gone(key[0] / key[1])
         }
+        self._checkpoint_summary_cache = {
+            key: entry
+            for key, entry in self._checkpoint_summary_cache.items()
+            if not _path_confirmed_gone(Path(key))
+        }
+        profiles_dir = self._paths.shared_path("profiles")
+        self._profile_count_cache = {
+            name: entry
+            for name, entry in self._profile_count_cache.items()
+            if not _path_confirmed_gone(profiles_dir / name)
+        }
+        self._log_stream_cache = {
+            key: entry
+            for key, entry in self._log_stream_cache.items()
+            if not _path_confirmed_gone(Path(key))
+        }
+        self._session_tool_names_cache = {
+            key: entry
+            for key, entry in self._session_tool_names_cache.items()
+            if not _path_confirmed_gone(Path(key))
+        }
+        self._tree_size_cache = {
+            key: entry
+            for key, entry in self._tree_size_cache.items()
+            if not _path_confirmed_gone(Path(key))
+        }
+        self._process_receipt_cache = {
+            key: entry
+            for key, entry in self._process_receipt_cache.items()
+            if not _path_confirmed_gone(Path(key))
+        }
 
     def _build_dashboard_state(
         self,
         health: _CollectionHealth,
         session_rows: list[dict[str, Any]],
+        *,
+        home_entries: tuple[_DirectoryEntries, _DirectoryEntries],
+        install_entries: tuple[_DirectoryEntries, _DirectoryEntries],
     ) -> DashboardState:
         session_rows_stale = "sessions" in health.failed_sources
         results: dict[str, Any] = {}
+        gateway_home, fleet_home = home_entries
+        gateway_installs, package_installs = install_entries
 
         def derived(
             name: str,
@@ -1105,6 +1569,17 @@ class Collector:
                 ToolsetAvailability,
             ),
             _SourceSpec("gateway", "gateway", self._collect_gateway, GatewayState),
+            _SourceSpec(
+                "gateway",
+                "gateway_update_markers",
+                lambda: self._with_gateway_update_markers(
+                    results["gateway"], home_entries=gateway_home, install_entries=gateway_installs
+                ),
+                lambda: results["gateway"],
+                fallback=lambda: self._last_source_fields(
+                    "gateway_update_markers", results["gateway"], _GATEWAY_UPDATE_MARKER_FIELDS
+                ),
+            ),
             # Four sources enrich the same `gateway` field in place: each one
             # fails (and falls back) independently, so a corrupt heartbeat file
             # cannot discard the freshly read gateway_state.json.
@@ -1237,6 +1712,15 @@ class Collector:
                 MigrationState,
             ),
             _SourceSpec(
+                "migration",
+                "backend_migration",
+                lambda: self._with_backend_migration(results["migration"]),
+                lambda: results["migration"],
+                fallback=lambda: self._last_source_fields(
+                    "backend_migration", results["migration"], _BACKEND_MIGRATION_FIELDS
+                ),
+            ),
+            _SourceSpec(
                 "tokens_today",
                 "tokens_today",
                 derived("tokens_today", self._collect_tokens_today),
@@ -1259,6 +1743,17 @@ class Collector:
                     deps=self._window_time_bucket,
                 ),
                 TokenAnalytics,
+            ),
+            _SourceSpec(
+                "token_analytics",
+                "prompt_cache_routes",
+                lambda: self._with_prompt_cache_routes(results["token_analytics"]),
+                lambda: results["token_analytics"],
+                fallback=lambda: self._last_source_fields(
+                    "prompt_cache_routes",
+                    results["token_analytics"],
+                    _PROMPT_CACHE_ROUTES_FIELDS,
+                ),
             ),
             _SourceSpec(
                 "usage_analytics",
@@ -1302,6 +1797,15 @@ class Collector:
             ),
             _SourceSpec("checkpoints", "checkpoints", self._collect_checkpoints, list),
             _SourceSpec("config", "config", self._collect_config, ConfigSummary),
+            _SourceSpec(
+                "config",
+                "managed_config",
+                lambda: self._with_managed_config(results["config"]),
+                lambda: results["config"],
+                fallback=lambda: self._last_source_fields(
+                    "managed_config", results["config"], _MANAGED_CONFIG_FIELDS
+                ),
+            ),
             # Second writer of the `config` field: backups/config/ is scanned and
             # grouped on its own source so a hostile directory (or a symlink
             # swap) degrades only the backup audit trail, not the settings read
@@ -1315,7 +1819,52 @@ class Collector:
                     "config_backups", results["config"], _CONFIG_BACKUP_FIELDS
                 ),
             ),
+            _SourceSpec(
+                "config",
+                "config_profile_posture",
+                lambda: self._with_config_profile_posture(results["config"]),
+                lambda: results["config"],
+                fallback=lambda: self._last_source_fields(
+                    "config_profile_posture", results["config"], _CONFIG_PROFILE_POSTURE_FIELDS
+                ),
+            ),
             _SourceSpec("cron", "cron", self._collect_cron, CronState),
+            _SourceSpec(
+                "cron",
+                "cron_admissions",
+                lambda: self._with_cron_admissions(results["cron"]),
+                lambda: results["cron"],
+                fallback=lambda: self._last_source_fields(
+                    "cron_admissions", results["cron"], _CRON_ADMISSION_FIELDS
+                ),
+            ),
+            _SourceSpec(
+                "cron",
+                "cron_cancels",
+                lambda: self._with_cron_cancels(results["cron"]),
+                lambda: results["cron"],
+                fallback=lambda: self._last_source_fields(
+                    "cron_cancels", results["cron"], ("cancel_pending_count",)
+                ),
+            ),
+            _SourceSpec(
+                "cron",
+                "cron_dispatch_hold",
+                lambda: self._with_cron_dispatch_hold(results["cron"]),
+                lambda: results["cron"],
+                fallback=lambda: self._last_source_fields(
+                    "cron_dispatch_hold", results["cron"], _CRON_DISPATCH_HOLD_FIELDS
+                ),
+            ),
+            _SourceSpec(
+                "cron",
+                "cron_notepad",
+                lambda: self._with_cron_notepad(results["cron"]),
+                lambda: results["cron"],
+                fallback=lambda: self._last_source_fields(
+                    "cron_notepad", results["cron"], _CRON_NOTEPAD_FIELDS
+                ),
+            ),
             # Split from "cron" so a corrupt executions.db keeps jobs.json data.
             _SourceSpec(
                 "cron_executions",
@@ -1354,6 +1903,15 @@ class Collector:
                 ChannelDirectoryState,
             ),
             _SourceSpec("kanban", "kanban", self._collect_kanban, KanbanState),
+            _SourceSpec(
+                "kanban",
+                "kanban_artifacts",
+                lambda: self._with_kanban_artifacts(results["kanban"]),
+                lambda: results["kanban"],
+                fallback=lambda: self._last_source_fields(
+                    "kanban_artifacts", results["kanban"], _KANBAN_ARTIFACT_FIELDS
+                ),
+            ),
             # Notify subscriptions share kanban.db but fail independently, so a
             # torn notifier-cursor read cannot blank the board already shown.
             _SourceSpec(
@@ -1429,13 +1987,11 @@ class Collector:
                     "db_recovery", results["operations"], _DB_RECOVERY_FIELDS
                 ),
             ),
-            # Fifth writer of `operations`: hosted-room coordination lives in its
-            # own ROOT-scoped database, so a corrupt shared-state.db must not take
-            # the rest of the panel's last-good values with it.
+            # Fifth writer of `operations`: the room stores refresh independently.
             _SourceSpec(
                 "operations",
                 "hosted_rooms",
-                lambda: self._with_hosted_rooms(results["operations"]),
+                lambda: self._with_hosted_rooms(results["operations"], health),
                 lambda: results["operations"],
                 fallback=lambda: self._last_source_fields(
                     "hosted_rooms", results["operations"], _HOSTED_ROOM_FIELDS
@@ -1449,9 +2005,7 @@ class Collector:
                 "api_runs",
                 lambda: self._with_api_runs(results["operations"]),
                 lambda: results["operations"],
-                fallback=lambda: self._last_source_fields(
-                    "api_runs", results["operations"], _API_RUN_FIELDS
-                ),
+                fallback=lambda: self._last_api_runs(results["operations"]),
             ),
             # Seventh writer of `operations`: process receipts live under the
             # profile's logs/, upstream's own location, so a vanished receipt
@@ -1463,6 +2017,97 @@ class Collector:
                 lambda: results["operations"],
                 fallback=lambda: self._last_source_fields(
                     "process_receipts", results["operations"], _PROCESS_RECEIPT_FIELDS
+                ),
+            ),
+            _SourceSpec(
+                "operations",
+                "moa_traces",
+                lambda: self._with_moa_traces(results["operations"]),
+                lambda: results["operations"],
+                fallback=lambda: self._last_moa_traces(results["operations"]),
+            ),
+            _SourceSpec(
+                "operations",
+                "process_markers",
+                lambda: self._with_process_markers(results["operations"]),
+                lambda: results["operations"],
+                fallback=lambda: self._last_source_fields(
+                    "process_markers", results["operations"], _PROCESS_MARKER_FIELDS
+                ),
+            ),
+            _SourceSpec(
+                "operations",
+                "fleet_relay",
+                lambda: self._with_fleet_relay(results["operations"]),
+                lambda: results["operations"],
+                fallback=lambda: self._last_source_fields(
+                    "fleet_relay", results["operations"], _FLEET_RELAY_FIELDS
+                ),
+            ),
+            _SourceSpec(
+                "operations",
+                "fleet_connections",
+                lambda: self._with_fleet_connections(results["operations"], fleet_home),
+                lambda: results["operations"],
+                fallback=lambda: self._last_fleet_fields(
+                    "fleet_connections", results["operations"], _FLEET_CONNECTION_FIELDS
+                ),
+            ),
+            _SourceSpec(
+                "operations",
+                "bot_live_delivery",
+                lambda: self._with_bot_live_delivery(results["operations"]),
+                lambda: results["operations"],
+                fallback=lambda: self._last_fleet_fields(
+                    "bot_live_delivery", results["operations"], _BOT_LIVE_DELIVERY_FIELDS
+                ),
+            ),
+            _SourceSpec(
+                "operations",
+                "local_runtime",
+                lambda: self._with_local_runtime(results["operations"]),
+                lambda: results["operations"],
+                fallback=lambda: self._last_source_fields(
+                    "local_runtime", results["operations"], _LOCAL_RUNTIME_FIELDS
+                ),
+            ),
+            _SourceSpec(
+                "operations",
+                "local_runtime_server",
+                lambda: self._with_local_runtime_server(results["operations"]),
+                lambda: results["operations"],
+                fallback=lambda: self._with_local_runtime_server(
+                    results["operations"], use_last_good=True
+                ),
+            ),
+            _SourceSpec(
+                "operations",
+                "package_manager",
+                lambda: self._with_package_manager(results["operations"], package_installs),
+                lambda: results["operations"],
+                fallback=lambda: self._last_source_fields(
+                    "package_manager", results["operations"], _PACKAGE_MANAGER_FIELDS
+                ),
+            ),
+            _SourceSpec(
+                "operations",
+                "package_manager_facts",
+                lambda: self._with_package_facts(results["operations"]),
+                lambda: results["operations"],
+                fallback=lambda: self._last_runtime_package_fields(
+                    "package_manager_facts",
+                    results["operations"],
+                    "package_manager",
+                    _PACKAGE_FACT_FIELDS,
+                ),
+            ),
+            _SourceSpec(
+                "operations",
+                "pending_pastes",
+                lambda: self._with_pending_pastes(results["operations"]),
+                lambda: results["operations"],
+                fallback=lambda: self._with_pending_pastes(
+                    results["operations"], use_last_good=True
                 ),
             ),
             # Eighth writer of `operations`: the live delegation manifests are a
@@ -1482,11 +2127,8 @@ class Collector:
             _SourceSpec(
                 "skills_memory",
                 "desktop_plugins",
-                lambda: self._with_desktop_plugins(results["skills_memory"]),
+                lambda: self._with_desktop_plugins(results["skills_memory"], health),
                 lambda: results["skills_memory"],
-                fallback=lambda: self._last_source_fields(
-                    "desktop_plugins", results["skills_memory"], _DESKTOP_PLUGIN_FIELDS
-                ),
             ),
             # Second writer of the `skills_memory` field: the live catalog cache
             # adds drift/removal verdicts on top of the discovered plugins. An
@@ -1506,6 +2148,24 @@ class Collector:
                 lambda: results["skills_memory"],
                 fallback=lambda: self._last_source_fields(
                     "skills_hub", results["skills_memory"], _SKILLS_HUB_FIELDS
+                ),
+            ),
+            _SourceSpec(
+                "skills_memory",
+                "plugin_updates",
+                lambda: self._with_plugin_updates(results["skills_memory"], health),
+                lambda: results["skills_memory"],
+                fallback=lambda: self._last_source_fields(
+                    "plugin_updates", results["skills_memory"], _PLUGIN_UPDATE_FIELDS
+                ),
+            ),
+            _SourceSpec(
+                "skills_memory",
+                "default_plugins",
+                lambda: self._with_default_plugins(results["skills_memory"]),
+                lambda: results["skills_memory"],
+                fallback=lambda: self._last_source_fields(
+                    "default_plugins", results["skills_memory"], _DEFAULT_PLUGIN_FIELDS
                 ),
             ),
             # Four stores enrich `integrations`, each failing (and falling back)
@@ -1548,6 +2208,44 @@ class Collector:
                     "rate_limits", results["integrations"], _RATE_LIMIT_FIELDS
                 ),
             ),
+            _SourceSpec(
+                "integrations",
+                "shell_hook_allowlist",
+                lambda: self._with_shell_hook_allowlist(results["integrations"]),
+                lambda: results["integrations"],
+                fallback=lambda: self._last_source_fields(
+                    "shell_hook_allowlist", results["integrations"], _SHELL_HOOK_ALLOWLIST_FIELDS
+                ),
+            ),
+            _SourceSpec(
+                "integrations",
+                "vault",
+                lambda: self._with_vault_status(results["integrations"]),
+                lambda: results["integrations"],
+                fallback=lambda: self._last_source_fields(
+                    "vault", results["integrations"], _VAULT_FIELDS
+                ),
+            ),
+            _SourceSpec(
+                "integrations",
+                "mcp_event_subscriptions",
+                lambda: self._with_mcp_event_subscriptions(results["integrations"]),
+                lambda: results["integrations"],
+                fallback=lambda: self._last_source_fields(
+                    "mcp_event_subscriptions",
+                    results["integrations"],
+                    _MCP_EVENT_SUBSCRIPTION_FIELDS,
+                ),
+            ),
+            _SourceSpec(
+                "integrations",
+                "telegram_flood_cooldowns",
+                lambda: self._with_telegram_flood_cooldowns(results["integrations"]),
+                lambda: results["integrations"],
+                fallback=lambda: self._last_source_fields(
+                    "telegram_flood_cooldowns", results["integrations"], _TELEGRAM_FLOOD_FIELDS
+                ),
+            ),
             _SourceSpec("mcp_cache", "mcp_cache", self._collect_mcp_cache, MCPSchemaCache),
             _SourceSpec(
                 "skills_prompt",
@@ -1579,7 +2277,19 @@ class Collector:
                     "log_health", results["logs"], ("health",)
                 ),
             ),
-            _SourceSpec("version_behind", "version_check", self._collect_version_behind, int),
+            _SourceSpec(
+                "gateway",
+                "version_check",
+                lambda: (
+                    self._with_version_check(results["gateway"])
+                    if "gateway" in health.failed_sources
+                    else results["gateway"]
+                ),
+                lambda: results["gateway"],
+                fallback=lambda: self._last_source_fields(
+                    "version_check", results["gateway"], _GATEWAY_VERSION_FIELDS
+                ),
+            ),
             # Without a last good read the fallback is the shipped skin name,
             # not the "" that the str default factory would yield.
             _SourceSpec("active_skin", "skin", self._collect_skin, str, fallback=self._last_skin),
@@ -1652,6 +2362,15 @@ class Collector:
                 ),
             ),
             _SourceSpec(
+                "session_coordination",
+                "authority",
+                lambda: self._with_authority(results["session_coordination"]),
+                lambda: results["session_coordination"],
+                fallback=lambda: self._last_source_fields(
+                    "authority", results["session_coordination"], _AUTHORITY_FIELDS
+                ),
+            ),
+            _SourceSpec(
                 "terminal_sessions",
                 "terminal_sessions",
                 self._collect_terminal_sessions,
@@ -1678,6 +2397,7 @@ class Collector:
         )
 
         self._kanban_board_errors = []
+        self._checkpoint_errors = []
         pass_good: dict[str, Any] = {}
         for spec in specs:
             # close() sets _closing before it queues for the collect lock, so a
@@ -1694,6 +2414,8 @@ class Collector:
                 pass_good[spec.source_name] = results[spec.field]
         if self._kanban_board_errors:
             health.mark_failed("kanban", "; ".join(self._kanban_board_errors))
+        if self._checkpoint_errors:
+            health.mark_failed("checkpoints", "; ".join(self._checkpoint_errors))
         # Advance each source's last-good baseline only when that source
         # succeeded this pass; a failed source's fallback/default value must
         # never become the next pass's baseline. Kanban board errors are
@@ -1703,6 +2425,7 @@ class Collector:
                 self._last_good_by_source[source_name] = value
 
         tool_count, tool_names = results.pop("available_tools")
+        gateway: GatewayState = results["gateway"]
         model_usage = results.pop("model_usage")
         active_surface_readout = results.pop("active_surface_readout")
         results["token_analytics"] = results["token_analytics"].model_copy(
@@ -1711,8 +2434,18 @@ class Collector:
                 "model_usage_all": list(model_usage.all_time),
                 "model_usage_24h": list(model_usage.last_24h),
                 "model_usage_7d": list(model_usage.last_7d),
+                "model_usage_24h_totals": model_usage.totals_24h,
+                "model_usage_7d_totals": model_usage.totals_7d,
             }
         )
+        config: ConfigSummary = results["config"]
+        skills: SkillsMemory = results["skills_memory"]
+        if (
+            config.retired_session_reset_warning
+            and "skills" not in health.failed_sources
+            and any(p.name == SESSION_RESET_POLICY_PLUGIN and p.enabled for p in skills.plugins)
+        ):
+            results["config"] = config.model_copy(update={"retired_session_reset_warning": ""})
         health_summary = HealthSummary(
             total_sources=health.total_sources,
             ok_sources=health.total_sources - len(health.failed_sources),
@@ -1722,6 +2455,8 @@ class Collector:
         # Every remaining `results` key is a DashboardState field name by
         # construction: _SourceSpec.field is what this expansion keys off.
         return DashboardState(
+            version_behind=gateway.updates_behind,
+            update_available=gateway.update_available,
             hermes_home=self._paths.root_home,
             selected_profile=self._paths.profile_name,
             profile_mode_label=self._paths.profile_mode_label,
@@ -1758,15 +2493,36 @@ class Collector:
         last: SkillsMemory | None = self._last_good_by_source.get("plugin_catalog")
         if last is None:
             return restored
+
+        def receipt_identity(plugin: PluginInfo) -> tuple[str, str, str, str, str, str | None]:
+            return (
+                plugin.manifest_key,
+                plugin.name,
+                plugin.catalog_name,
+                plugin.catalog_repo,
+                plugin.catalog_sha,
+                plugin.catalog_pin,
+            )
+
         flags = {
-            plugin.name: {name: getattr(plugin, name) for name in _PLUGIN_CATALOG_FLAGS}
+            receipt_identity(plugin): {
+                name: getattr(plugin, name) for name in _PLUGIN_CATALOG_FLAGS
+            }
             for plugin in last.plugins
         }
         plugins = [
-            plugin.model_copy(update=flags[plugin.name]) if plugin.name in flags else plugin
+            plugin.model_copy(update=previous)
+            if (previous := flags.get(receipt_identity(plugin))) is not None
+            else plugin
             for plugin in current.plugins
         ]
-        return restored.model_copy(update={"plugins": plugins})
+        return restored.model_copy(
+            update={
+                "plugins": plugins,
+                "plugin_catalog_update_count": sum(p.catalog_update_available for p in plugins),
+                "plugin_catalog_removed_count": sum(p.catalog_removed for p in plugins),
+            }
+        )
 
     def _fresh_session_rows(
         self,
@@ -1850,6 +2606,9 @@ class Collector:
     def _cached_word_count(self, path: Path, root: Path) -> int:
         return self._signature_cached("words", path, lambda: _word_count(path, root))
 
+    def _cached_char_count(self, path: Path, root: Path) -> int:
+        return self._signature_cached("chars", path, lambda: _char_count(path, root))
+
     def _cached_card_count(self, path: Path, root: Path) -> int:
         return self._signature_cached("cards", path, lambda: _memory_card_count(path, root))
 
@@ -1859,32 +2618,79 @@ class Collector:
     def _cached_frontmatter(self, path: Path, root: Path | None = None) -> dict[str, Any]:
         return self._signature_cached("frontmatter", path, lambda: _skill_frontmatter(path, root))
 
-    def _read_json_cached(self, path: Path) -> JsonMapping:
-        return self._file_cache.read_json_mapping(path)
+    def _read_json_cached(self, path: Path, *, max_bytes: int | None = None) -> JsonMapping:
+        if max_bytes is None:
+            return self._file_cache.read_json_mapping(path)
+        return self._file_cache.read_json_mapping(path, max_bytes=max_bytes)
 
-    def _read_json_confined(self, path: Path) -> JsonMapping:
-        """Read a JSON mapping under ~/.hermes; a path that escapes reads as absent."""
-        if not _safe_child_path(path, self._paths.root_home):
+    def _read_json_confined(
+        self, path: Path, *, root: Path | None = None, max_bytes: int | None = None
+    ) -> JsonMapping:
+        """Read a JSON mapping under ``root`` (default ~/.hermes); escapes read as absent."""
+        confinement = root if root is not None else self._paths.root_home
+        if not _safe_child_path(path, confinement):
             return {}
-        return self._read_json_cached(path)
+        return self._read_json_cached(path, max_bytes=max_bytes)
 
-    def _read_json_reporting_stale(self, path: Path) -> JsonMapping:
-        """Read a JSON mapping, raising when the file cache had to serve last-good.
+    def _read_json_reporting_stale(
+        self, path: Path, *, allow_unparsed: bool = False, max_bytes: int | None = None
+    ) -> JsonMapping:
+        """Read a JSON mapping, distinguishing a failed read from a missing file.
 
         Silently reusing the cached value would leave a corrupt source invisible
         in ``health.failed_sources``; raising names the source while the caller's
         fallback still preserves the cached data.
         """
-        data = self._read_json_cached(path)
-        if self._file_cache.last_read_was_stale(path):
-            raise RuntimeError(f"{path.name} is unreadable; keeping last-good values")
+        data = self._read_json_cached(path, max_bytes=max_bytes)
+        failed = (
+            self._file_cache.last_read_was_stale(path)
+            if allow_unparsed
+            else self._file_cache.last_read_failed(path)
+        )
+        if failed:
+            raise RuntimeError(f"{path.name} is unreadable")
         return data
 
     def _read_json_list_cached(self, path: Path) -> JsonObjectList:
         return self._file_cache.read_json_list(path)
 
+    def _read_config_yaml(self) -> _ConfigYamlReadout:
+        previous = self._config_yaml_pass
+        if previous is not None and previous[0] == self._collect_pass:
+            return previous[1]
+
+        path = self._paths.shared_path("config.yaml")
+        prior = previous[1].data if previous is not None else {}
+
+        def confirm_absence() -> None:
+            self._present_or_confirmed_absent(path.name, False, had_last_good=bool(prior))
+
+        # config.yaml is the one shared file explicitly permitted to be a
+        # dotfiles symlink (see tests/test_collector_config.py).
+        try:
+            data = self._file_cache.read_yaml_mapping(
+                path, follow_symlinks=True, confirm_absence=confirm_absence
+            )
+        except RuntimeError as exc:
+            # During the removal grace, consumers can still use the same
+            # mapping while Config reports the unconfirmed absence.
+            readout = _ConfigYamlReadout(prior, error=str(exc))
+        else:
+            if self._file_cache.last_read_failed(path):
+                stale = self._file_cache.last_read_was_stale(path)
+                error = "config.yaml is unreadable"
+                if stale:
+                    error += ". Keeping last-good values"
+                readout = _ConfigYamlReadout(data, stale, error)
+            else:
+                self._absent_passes.pop(path.name, None)
+                readout = _ConfigYamlReadout(data)
+
+        self._config_yaml_pass = (self._collect_pass, readout)
+        return readout
+
     def _read_yaml_cached(self) -> JsonMapping:
-        return self._file_cache.read_yaml_mapping(self._paths.shared_path("config.yaml"))
+        return self._read_config_yaml().data
 
     def _read_yaml_reporting_stale(self) -> JsonMapping:
         """Read config.yaml, raising when the file cache had to serve last-good.
@@ -1894,10 +2700,10 @@ class Collector:
         source's health instead of silently showing the stale mapping. A file
         that was never readable (or is absent) is not stale and does not raise.
         """
-        data = self._read_yaml_cached()
-        if self._file_cache.last_read_was_stale(self._paths.shared_path("config.yaml")):
-            raise RuntimeError("config.yaml is unreadable; keeping last-good values")
-        return data
+        readout = self._read_config_yaml()
+        if readout.stale:
+            raise RuntimeError(readout.error)
+        return readout.data
 
     def search_session_ids_by_message(self, query: str) -> set[str]:
         # Intentionally no self._lock here: HermesDB serializes its own reads,
@@ -1911,15 +2717,184 @@ class Collector:
     def _session_rows_or_read(self, rows: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
         return rows if rows is not None else self._db.read_sessions()
 
+    def _is_default_home(self) -> bool:
+        try:
+            return self._paths.shared_path().resolve() == default_hermes_home().resolve()
+        except (OSError, RuntimeError):
+            return False
+
+    def _host_rendezvous_file(self) -> Path | None:
+        """Path to ``host-gateway.json``, gated to default home unless injected.
+
+        A custom ``--hermes-home /tmp/...`` must never leak host-global state
+        from the machine's ``$XDG_STATE_HOME``.
+        """
+        if self._host_rendezvous_path is not None:
+            return self._host_rendezvous_path
+        if not self._is_default_home():
+            return None
+        override = (self._env.get("HERMES_GATEWAY_LOCK_DIR") or "").strip()
+        if override and "\x00" not in override and Path(override).is_absolute():
+            return Path(override) / "host-gateway.json"
+        state_home = (self._env.get("XDG_STATE_HOME") or "").strip()
+        if state_home and "\x00" not in state_home and Path(state_home).is_absolute():
+            base = Path(state_home)
+        else:
+            base = Path.home() / ".local" / "state"
+        return base / "hermes" / "gateway-locks" / "host-gateway.json"
+
+    def _managed_config_file(self) -> Path | None:
+        """Path to IT-managed ``config.yaml``, gated to default home unless injected."""
+        if self._managed_config_path is not None:
+            return self._managed_config_path
+        if not self._is_default_home():
+            return None
+        override = (self._env.get("HERMES_MANAGED_DIR") or "").strip()
+        if override and "\x00" not in override and Path(override).is_absolute():
+            return Path(override) / "config.yaml"
+        return Path("/etc/hermes/config.yaml")
+
+    def _gateway_launch_home(self) -> tuple[Path, str]:
+        prior = self._gateway_launch_readout
+        if prior is not None and prior[0] == self._collect_pass:
+            return prior[1]
+        resolved = self._resolve_gateway_launch_home()
+        self._gateway_launch_readout = (self._collect_pass, resolved)
+        return resolved
+
+    def _resolve_gateway_launch_home(self) -> tuple[Path, str]:
+        """``(launch_home, launch_profile)`` for the active host gateway.
+
+        Always resolves through ``self._paths.shared_path()`` by default; when
+        ``host-gateway.json`` names a live gateway launched from a profile
+        directory strictly inside ``root_home``, returns that profile home and
+        its profile name.
+        """
+        default_root = self._paths.shared_path()
+        rendezvous = self._host_rendezvous_file()
+        if rendezvous is None:
+            return default_root, ""
+        try:
+            if rendezvous.is_symlink() or not _exists_strict(rendezvous):
+                return default_root, ""
+        except (OSError, ValueError):
+            return default_root, ""
+        try:
+            data = _as_dict(json.loads(_read_text_capped(rendezvous, rendezvous.parent)))
+        except (OSError, ValueError, RecursionError):
+            return default_root, ""
+        if not data or data.get("role") != "gateway":
+            return default_root, ""
+        if data.get("protocolVersion", 1) != 1:
+            return default_root, ""
+        recorded_epoch = data.get("bootEpoch")
+        if recorded_epoch and recorded_epoch != _current_instantiation_epoch():
+            return default_root, ""
+        if not recorded_epoch:
+            created = _coerce_finite_float_or_none(data.get("createTime"))
+            if created is not None:
+                boot = _proc_boot_epoch() or _darwin_boot_epoch()
+                # Legacy records from before this boot cannot establish ownership
+                # without probing the Agent's lock, which we do not take.
+                if boot is not None and created < boot - 120.0:
+                    return default_root, ""
+        pid = _coerce_pid(data.get("pid"))
+        if (
+            self._gateway_process_matches(
+                pid,
+                data.get("startTime"),
+                create_time=data.get("createTime"),
+            )
+            is not True
+        ):
+            return default_root, ""
+        raw_home = data.get("home")
+        if not isinstance(raw_home, str) or not raw_home.strip() or "\x00" in raw_home:
+            return default_root, ""
+        candidate = Path(raw_home.strip())
+        if not candidate.is_absolute() or candidate.is_symlink():
+            return default_root, ""
+        if not _path_resolves_under(candidate, self._paths.root_home):
+            return default_root, ""
+        try:
+            if not candidate.is_dir():
+                return default_root, ""
+            resolved_cand = candidate.resolve()
+            resolved_root = self._paths.root_home.resolve()
+        except (OSError, ValueError, RuntimeError):
+            return default_root, ""
+        if resolved_cand == resolved_root:
+            return default_root, ""
+        if resolved_cand.parent != resolved_root / "profiles":
+            return default_root, ""
+        state = self._read_json_confined(resolved_cand / "gateway_state.json")
+        runtime_namespace = state.get("pidns")
+        if runtime_namespace and runtime_namespace != _local_pid_namespace():
+            return default_root, ""
+        return resolved_cand, resolved_cand.name
+
+    def _gateway_process_matches(
+        self, pid: int, start_time: object, *, create_time: object = None
+    ) -> bool | None:
+        if pid <= 0 or not self._pid_exists(pid):
+            return False
+        start = _coerce_int(start_time)
+        expected = None
+        if start > 0 and not isinstance(start_time, bool):
+            expected = _fingerprint_start_epoch(str(start))
+        elif not isinstance(create_time, bool):
+            expected = _coerce_finite_float_or_none(create_time)
+        if expected is None or expected <= 0:
+            return None
+        observed = self._process_start_times((pid,)).get(pid)
+        return None if observed is None else abs(observed - expected) <= 2.0
+
+    def _with_gateway_update_markers(
+        self,
+        current: GatewayState,
+        *,
+        home_entries: _DirectoryEntries,
+        install_entries: _DirectoryEntries,
+    ) -> GatewayState:
+        return current.model_copy(
+            update=_read_update_runtime_markers(
+                self._paths.shared_path(),
+                now=self._clock(),
+                pid_exists=self._pid_exists,
+                process_start_times=self._process_start_times,
+                home_entries=home_entries,
+                install_entries=install_entries,
+            )
+        )
+
     def _collect_gateway(self) -> GatewayState:
-        path = self._paths.shared_path("gateway_state.json")
+        launch_home, launch_profile = self._gateway_launch_home()
+        now = self._clock()
+        version, source_check = self._collect_hermes_version_and_source_check(
+            launch_home=launch_home
+        )
+        update_state = {
+            "hermes_version": version,
+            "gateway_launch_profile": _printable_capped(launch_profile, 64),
+            **source_check,
+        }
+        path = launch_home / "gateway_state.json"
+        had_gw = self._gateway_last_good_state_path == path
+        if not self._present_or_confirmed_absent(
+            path.name,
+            path.is_symlink() or _exists_strict(path),
+            had_last_good=had_gw,
+        ):
+            self._gateway_last_good_state_path = None
+            return GatewayState(**update_state, **self._gateway_drain_fields(launch_home, now))
         if not _safe_child_path(path, self._paths.root_home):
-            if "gateway" in self._last_good_by_source:
+            if had_gw:
                 raise RuntimeError(f"{path.name} became unsafe")
-            return GatewayState()
+            return GatewayState(**update_state)
         data = self._read_json_reporting_stale(path)
         if not data:
-            return GatewayState()
+            self._gateway_last_good_state_path = None
+            return GatewayState(**update_state, **self._gateway_drain_fields(launch_home, now))
         state_signature = _file_signature(path)
         if (
             state_signature is not None
@@ -1927,35 +2902,36 @@ class Collector:
             and state_signature != self._invalidated_gateway_state_signature
         ):
             self._invalidated_gateway_state_signature = None
-        now = self._clock()
         writer = _record_writer(data)
         # A non-positive PID is absent, never a target: os.kill(0)/os.kill(-1)
         # would signal a process group or every process the user owns.
         recorded_pid = writer.pid or 0
         pid = recorded_pid
         recorded_state = str(data.get("gateway_state") or "unknown")
-        running = _claims_serving(recorded_state)
+        recorded_namespace = data.get("pidns")
+        same_namespace = not recorded_namespace or recorded_namespace == _local_pid_namespace()
+        recorded_home = data.get("hermes_home")
+        same_home = not recorded_home or recorded_home == str(_resolve_path_or_oserror(launch_home))
+        local_record = same_namespace and same_home
+        if not local_record:
+            pid = 0
+        claims_serving = _claims_serving(recorded_state)
+        running = claims_serving and local_record
+        writer_verified = False
         recorded_writer_live = False
         # The PID in gateway_state.json can be stale if launchd restarted
         # the gateway. A replacement PID proves a process is running, but it does
         # not make topology written by the previous process current.
         if running:
-            if pid:
-                if self._pid_exists(pid):
-                    recorded_writer_live = self._invalidated_gateway_state_signature is None
-                else:
-                    if state_signature is not None:
-                        self._invalidated_gateway_state_signature = state_signature
-                    # Recorded PID is dead — check if launchd has a live gateway
-                    launchd_pid = self._find_gateway_launchd_pid()
-                    if launchd_pid:
-                        pid = launchd_pid
-                    else:
-                        running = False
+            match = self._gateway_process_matches(pid, writer.start_time)
+            invalidated = self._invalidated_gateway_state_signature is not None
+            if match is True or (match is None and not invalidated):
+                writer_verified = match is True
+                recorded_writer_live = not invalidated
             else:
                 if state_signature is not None:
                     self._invalidated_gateway_state_signature = state_signature
-                launchd_pid = self._find_gateway_launchd_pid()
+                launchd_pid = self._find_gateway_launchd_pid(disproved_pid=recorded_pid)
                 if launchd_pid:
                     pid = launchd_pid
                 else:
@@ -1983,58 +2959,139 @@ class Collector:
             for name, raw_info in _as_dict(data.get("platforms")).items()
             if (info := _as_dict(raw_info))
         ]
-        version, behind = self._collect_hermes_version()
         cfg = self._read_yaml_reporting_stale()
         gateway_cfg = _as_dict(cfg.get("gateway"))
         scale_cfg = _as_dict(cfg.get("scale_to_zero")) or _as_dict(gateway_cfg.get("scale_to_zero"))
         active_agents = _coerce_int(data.get("active_agents"))
-        drain_request = self._read_json_confined(self._paths.shared_path(".drain_request.json"))
+        legacy_epoch = (
+            str(data.get("boot_epoch") or data.get("epoch") or "") if local_record else ""
+        )
+        drain_fields = self._gateway_drain_fields(
+            launch_home,
+            now,
+            # A stopped record can outlive a namespace restart. The local boot
+            # can judge the marker unless a foreign writer still claims to serve.
+            compare_epoch=local_record or not claims_serving,
+            legacy_epoch=legacy_epoch,
+        )
         config_generation = _config_generation(data)
-        return GatewayState(
-            code_sha=str(data.get("code_sha") or ""),
-            code_version=str(data.get("code_version") or ""),
+        raw_parked = _as_dict(data.get("parked_profiles"))
+        parked_profiles = {
+            _printable_capped(k, 64): _printable_capped(
+                _redact_secret_text(_redact_secret_url(str(v or "")[:1024])), 200
+            )
+            for k, v in list(raw_parked.items())[:32]
+            if str(k).strip()
+        }
+        raw_active_work = _as_list(data.get("active_work"))
+        active_work_kinds: dict[str, int] = {}
+        for item in raw_active_work[:200]:
+            kind = _printable_capped(_as_dict(item).get("kind") or "work", 32) or "work"
+            active_work_kinds[kind] = active_work_kinds.get(kind, 0) + 1
+        api_metrics = _as_dict(
+            _as_dict(_as_dict(data.get("platforms")).get("api_server")).get("metrics")
+        )
+        api_today = _as_dict(api_metrics.get("metrics_today"))
+        api_counts = api_today or api_metrics
+        api_p95_ms = _coerce_finite_float_or_none(
+            api_counts.get("latency_p95_ms" if api_today else "p95_ms")
+        )
+        reported_version = _excerpt(data.get("code_version") or "", 64)
+        state = GatewayState(
+            code_sha=_excerpt(data.get("code_sha") or "", 64),
+            code_version=reported_version,
+            running_code_version=(
+                reported_version
+                if recorded_writer_live
+                and writer_verified
+                and reported_version not in {"0.0.0", "unknown"}
+                else ""
+            ),
+            writer_identity_verified=recorded_writer_live and writer_verified,
             config_fingerprint=config_generation.fingerprint,
             config_generation_short=config_generation.short,
             config_sources=config_generation.sources,
-            config_stale=self._config_stale(data, now),
-            session_store_status=str(_as_dict(data.get("session_store")).get("status") or ""),
-            exit_reason=str(data.get("exit_reason") or ""),
+            config_stale=self._config_stale(data, now, launch_home=launch_home),
+            session_store_status=_excerpt(
+                _as_dict(data.get("session_store")).get("status") or "", 64
+            ),
+            exit_reason=_excerpt(data.get("exit_reason") or "", 200),
             pid=pid,
             running=running,
             state=recorded_state,
             watchdog_exit_reason=_watchdog_exit_reason(data, running=running),
             platforms=platforms,
-            hermes_version=version,
-            updates_behind=behind,
             active_agents=active_agents,
             restart_requested=_coerce_bool(data.get("restart_requested")),
             busy=running and active_agents > 0,
             drainable=running and active_agents == 0,
-            drain_active=bool(drain_request),
-            drain_requested_at=str(drain_request.get("requested_at") or ""),
-            drain_principal=str(
-                drain_request.get("principal") or drain_request.get("requested_by") or ""
-            ),
-            drain_suppress_notification=_coerce_bool(drain_request.get("suppress_notification")),
             served_profiles=served_names,
             served_profiles_recorded=served_recorded,
             multiplex_standalone_reason=_multiplex_standalone_reason(
                 data, record_current=recorded_writer_live
             ),
             scale_to_zero_idle_timeout_minutes=_coerce_int(scale_cfg.get("idle_timeout_minutes")),
-            scale_to_zero_relay_only=_scale_to_zero_relay_only(scale_cfg, platforms),
+            scale_to_zero_relay_only=_scale_to_zero_relay_only(platforms),
+            parked_profiles=parked_profiles,
+            active_work_count=len(raw_active_work),
+            active_work_kinds=active_work_kinds,
+            api_requests_total=max(0, _coerce_int(api_counts.get("requests"))),
+            api_errors_total=max(0, _coerce_int(api_metrics.get("errors"))),
+            api_errors_recorded="errors" in api_metrics and api_metrics.get("errors") is not None,
+            api_p95_ms=api_p95_ms,
+            api_metrics_day=_excerpt(api_today.get("day") or "", 16),
+            api_messages_today=max(0, _coerce_int(api_today.get("messages"))),
+            api_tokens_today=max(0, _coerce_int(api_today.get("tokens"))),
+            api_active_runs=max(0, _coerce_int(api_metrics.get("active_runs"))),
+            api_stored_runs=max(0, _coerce_int(api_metrics.get("stored_runs"))),
+            **drain_fields,
+            **update_state,
         )
+        self._gateway_last_good_state_path = path
+        return state
 
-    def _config_stale(self, gateway_state: JsonMapping, now: float) -> bool:
+    def _gateway_drain_fields(
+        self, launch_home: Path, now: float, *, compare_epoch: bool = True, legacy_epoch: str = ""
+    ) -> dict[str, Any]:
+        root = self._paths.root_home
+        path = launch_home / ".drain_request.json"
+        present = _safe_child_path(path, root) and _exists_strict(path)
+        if not present and launch_home != root:
+            path = self._paths.shared_path(".drain_request.json")
+            present = _safe_child_path(path, root) and _exists_strict(path)
+        request = self._read_json_confined(path) if present else {}
+        current_epoch = ""
+        if compare_epoch and request.get("epoch"):
+            current_epoch = _current_instantiation_epoch() or legacy_epoch
+        active, stale = _drain_request_status(
+            request, present=present, now=now, current_epoch=current_epoch
+        )
+        return {
+            "drain_active": active,
+            "drain_stale": stale,
+            "drain_requested_at": _excerpt(request.get("requested_at") or "", 64) if active else "",
+            "drain_principal": (
+                _excerpt(request.get("principal") or request.get("requested_by") or "", 120)
+                if active
+                else ""
+            ),
+            "drain_suppress_notification": active
+            and _coerce_bool(request.get("suppress_notification")),
+        }
+
+    def _config_stale(
+        self, gateway_state: JsonMapping, now: float, *, launch_home: Path | None = None
+    ) -> bool:
         """Whether config.yaml changed since the running gateway started.
 
         The recorded ``config_generation`` mtimes are not used: no current
         hermes-agent writes them, so the stamps left in gateway_state.json are
         months old and would report stale forever.
         """
+        home = launch_home if launch_home is not None else self._paths.shared_path()
         start_epoch = _gateway_start_epoch(
-            self._read_json_confined(self._paths.shared_path("state", "gateway.heartbeat")),
-            self._read_json_confined(self._paths.shared_path("state", "gateway.lifecycle.json")),
+            self._read_json_confined(home / "state" / "gateway.heartbeat"),
+            self._read_json_confined(home / "state" / "gateway.lifecycle.json"),
             gateway_state,
             now,
         )
@@ -2042,9 +3099,12 @@ class Collector:
             self._paths.shared_path("config.yaml"), self._paths.root_home, start_epoch
         )
 
-    def _read_liveness_json(self, path: Path, had_last_good: bool) -> JsonMapping:
+    def _read_liveness_json(
+        self, path: Path, had_last_good: bool, *, root: Path | None = None
+    ) -> JsonMapping:
         """Read a gateway liveness file, failing the source on a last-good fallback."""
-        if not _safe_child_path(path, self._paths.root_home):
+        confinement = root if root is not None else self._paths.root_home
+        if not _safe_child_path(path, confinement):
             if had_last_good:
                 raise RuntimeError(f"{path.name} became unsafe")
             return {}
@@ -2054,7 +3114,8 @@ class Collector:
         return data
 
     def _with_heartbeat(self, gateway: GatewayState) -> GatewayState:
-        path = self._paths.shared_path("state", "gateway.heartbeat")
+        launch_home, _ = self._gateway_launch_home()
+        path = launch_home / "state" / "gateway.heartbeat"
         last = self._last_good_by_source.get("gateway_heartbeat")
         had_last_good = last is not None and last.loop_health is not GatewayLoopHealth.UNKNOWN
         data = self._read_liveness_json(path, had_last_good)
@@ -2074,7 +3135,8 @@ class Collector:
         )
 
     def _probed_loop_tick(self, pid: int, tcp_port: int | None) -> bool | None:
-        return _default_loop_tick_probe(pid, tcp_port, self._paths.root_home)
+        launch_home, _ = self._gateway_launch_home()
+        return _default_loop_tick_probe(pid, tcp_port, launch_home)
 
     def _with_loop_tick(self, gateway: GatewayState) -> GatewayState:
         """Refine the loop verdict with one loop-tick witness probe.
@@ -2088,14 +3150,21 @@ class Collector:
         strike count, and so does a change of witness pid: the node is named after
         the gateway process, so a restart starts a fresh count.
         """
-        path = self._paths.shared_path("state", "gateway.heartbeat")
-        heartbeat = (
-            self._read_json_cached(path) if _safe_child_path(path, self._paths.root_home) else {}
-        )
+        launch_home, _ = self._gateway_launch_home()
+        path = launch_home / "state" / "gateway.heartbeat"
+        last_hb = self._last_good_by_source.get("gateway_heartbeat")
+        had_hb = last_hb is not None and last_hb.loop_health is not GatewayLoopHealth.UNKNOWN
+        if not _safe_child_path(path, self._paths.root_home):
+            if had_hb:
+                raise RuntimeError(f"{path.name} became unsafe")
+            return gateway
+        heartbeat = self._read_json_cached(path)
+        if self._file_cache.last_read_was_stale(path):
+            raise RuntimeError(f"{path.name} is unreadable; keeping last-good values")
         plan = _loop_tick_probe_plan(
             heartbeat,
             gateway.pid,
-            running=_claims_serving(gateway.state),
+            running=gateway.running,
         )
         if plan is None:
             self._loop_tick_silent_strikes = 0
@@ -2104,10 +3173,17 @@ class Collector:
         if plan.pid != self._loop_tick_strike_pid:
             self._loop_tick_strike_pid = plan.pid
             self._loop_tick_silent_strikes = 0
-        probe_result = self._loop_tick_probe(plan.pid, plan.tcp_port)
-        if probe_result is False:
-            self._loop_tick_silent_strikes += 1
+        # Only probe the witness when the gateway explicitly armed it; probing
+        # a disarmed/unadvertised port or socket risks hitting unrelated services
+        # or stalling the collector tick.
+        if plan.armed is True:
+            probe_result = self._loop_tick_probe(plan.pid, plan.tcp_port)
+            if probe_result is False:
+                self._loop_tick_silent_strikes += 1
+            else:
+                self._loop_tick_silent_strikes = 0
         else:
+            probe_result = None
             self._loop_tick_silent_strikes = 0
         health = _loop_tick_verdict(
             gateway.loop_health,
@@ -2128,7 +3204,8 @@ class Collector:
         launch input.
         """
         cap, window_seconds = _respawn_storm_policy(self._read_yaml_cached())
-        path = self._paths.shared_path("gateway-starts.log")
+        launch_home, _ = self._gateway_launch_home()
+        path = launch_home / "gateway-starts.log"
         storm = _read_start_storm(
             path,
             self._paths.root_home,
@@ -2147,8 +3224,10 @@ class Collector:
         the log panels use, because upstream never rotates this file.
         """
         now = self._clock()
+        launch_home, _ = self._gateway_launch_home()
+        logs = launch_home / "logs"
         diag = _read_exit_diag(
-            self._paths.shared_path("logs", "gateway-exit-diag.log"),
+            logs / "gateway-exit-diag.log",
             self._paths.root_home,
             now,
             self._log_tail_bytes,
@@ -2163,15 +3242,15 @@ class Collector:
                 "exit_diag_unclean_24h": diag.unclean_24h,
                 "exit_diag_size_bytes": diag.size_bytes,
                 "exit_diag_oversized": diag.oversized,
-                "forensic_files": _read_forensic_companions(
-                    self._paths.shared_path("logs"), self._paths.root_home, now
-                ),
+                "exit_diag_state_db_integrity": diag.state_db_integrity,
+                "forensic_files": _read_forensic_companions(logs, self._paths.root_home, now),
             }
         )
 
     def _with_dashboard_client(self, gateway: GatewayState) -> GatewayState:
         """Web dashboard attachment from the marker file's mtime; the socket is never touched."""
-        path = self._paths.shared_path("state", "dashboard_clients.heartbeat")
+        launch_home, _ = self._gateway_launch_home()
+        path = launch_home / "state" / "dashboard_clients.heartbeat"
         status = _dashboard_client_status(path, self._paths.root_home, self._clock())
         return gateway.model_copy(
             update={
@@ -2181,10 +3260,17 @@ class Collector:
         )
 
     def _with_lifecycle(self, gateway: GatewayState) -> GatewayState:
-        path = self._paths.shared_path("state", "gateway.lifecycle.json")
+        launch_home, _ = self._gateway_launch_home()
+        path = launch_home / "state" / "gateway.lifecycle.json"
         last = self._last_good_by_source.get("gateway_lifecycle")
         data = self._read_liveness_json(path, bool(last is not None and last.lifecycle_phase))
-        status = _lifecycle_status(data, self._pid_exists)
+        recorded_namespace = data.get("pidns")
+        status = _lifecycle_status(
+            data,
+            self._pid_exists,
+            namespace_comparable=not recorded_namespace
+            or recorded_namespace == _local_pid_namespace(),
+        )
         return gateway.model_copy(
             update={
                 "lifecycle_phase": status.phase,
@@ -2193,22 +3279,53 @@ class Collector:
                 "unclean_previous_exit": status.unclean_previous_exit,
                 "prior_unclean_exit": status.prior_unclean_exit,
                 "prior_suspected_oom": status.prior_suspected_oom,
+                "prior_oom_kill_seen": status.prior_oom_kill_seen,
+                "prior_oom_kill_scope": status.prior_oom_kill_scope,
+                "prior_exit_reason": status.prior_exit_reason,
+                "prior_host_memory_pressure": status.prior_host_memory_pressure,
+                "previous_exit_class": status.previous_exit_class,
             }
         )
 
     def _with_update_receipt(self, gateway: GatewayState) -> GatewayState:
-        path = self._paths.shared_path("logs", "update_receipts", "latest.json")
+        receipts_dir = self._paths.shared_path("logs", "update_receipts")
+        path = receipts_dir / "latest.json"
         last = self._last_good_by_source.get("update_receipt")
-        data = self._read_liveness_json(path, bool(last is not None and last.last_update_outcome))
-        receipt = _update_receipt_status(data, self._clock(), gateway.code_sha)
-        return gateway.model_copy(update=receipt.as_update())
+        data = self._read_liveness_json(
+            path,
+            bool(last is not None and (last.last_update_outcome or last.update_receipt_unfinished)),
+        )
+        now = self._clock()
+        pm_fields = _pm_receipt_fields(data, now)
+        update_data = data
+        if _is_pm_receipt(data):
+            # pm sync overwrote latest.json: fall back to the newest archived
+            # update_*.json receipt so update skew/version telemetry is preserved.
+            update_data = {}
+            for archived in _update_history_paths(receipts_dir, self._paths.root_home):
+                if not _safe_child_path(archived, self._paths.root_home):
+                    continue
+                candidate = self._read_json_cached(archived)
+                if candidate and not _is_pm_receipt(candidate):
+                    update_data = candidate
+                    break
+        receipt = _update_receipt_status(update_data, now, gateway.code_sha)
+        return gateway.model_copy(update={**receipt.as_update(), **pm_fields})
 
     def _with_gateway_ledgers(self, gateway: GatewayState) -> GatewayState:
         last = self._last_good_by_source.get("gateway_ledgers")
         readout = self._state_db_for(
             "gateway_ledgers",
             "state.db gateway ledgers",
-            had_last_good=last is not None and bool(last.gateway_incarnation_count),
+            had_last_good=bool(
+                last is not None
+                and (
+                    last.gateway_incarnation_count
+                    or last.pending_delivery_count
+                    or last.failed_delivery_count
+                    or last.gateway_backend_groups
+                )
+            ),
         )
         if readout is None:
             return gateway
@@ -2227,8 +3344,16 @@ class Collector:
         """
         path = self._paths.profile_path("gateway", "dead_targets.json")
         last = self._last_good_by_source.get("dead_targets")
-        data = self._read_liveness_json(path, bool(last is not None and last.dead_target_count))
-        rows = self._signature_cached("dead_targets", path, lambda: _dead_target_rows(data))
+        had_last_good = bool(last is not None and last.dead_target_count)
+        # Capture signature BEFORE reading inside _signature_cached so a write
+        # racing the read cannot pin V1 rows under V2's signature.
+        rows = self._signature_cached(
+            "dead_targets",
+            path,
+            lambda: _dead_target_rows(
+                self._read_liveness_json(path, had_last_good, root=self._paths.profile_home)
+            ),
+        )
         return gateway.model_copy(update=_dead_target_fields(rows, self._clock()))
 
     def _with_restart_loop(self, gateway: GatewayState) -> GatewayState:
@@ -2242,7 +3367,9 @@ class Collector:
         path = self._paths.profile_path("gateway", "restart_loop.json")
         last = self._last_good_by_source.get("restart_loop")
         data = self._read_liveness_json(
-            path, bool(last is not None and last.restart_loop_boots_recorded)
+            path,
+            bool(last is not None and last.restart_loop_boots_recorded),
+            root=self._paths.profile_home,
         )
         policy = _restart_loop_policy(self._read_yaml_cached())
         return gateway.model_copy(update=_restart_loop_fields(data, self._clock(), policy))
@@ -2256,7 +3383,9 @@ class Collector:
         path = self._paths.profile_path(".restart_pending.json")
         last = self._last_good_by_source.get("restart_pending")
         data = self._read_liveness_json(
-            path, bool(last is not None and last.restart_notice_pending)
+            path,
+            bool(last is not None and last.restart_notice_pending),
+            root=self._paths.profile_home,
         )
         return gateway.model_copy(update=_restart_notice_fields(data, self._clock()))
 
@@ -2269,7 +3398,7 @@ class Collector:
         another process is not owed; one whose identity cannot be checked still is.
         """
         directory = self._paths.profile_path("serve_restart_pending")
-        root = self._paths.root_home
+        root = self._paths.profile_home
         paths, truncated = _serve_obligation_paths(directory, root)
         rows = [
             row
@@ -2298,18 +3427,28 @@ class Collector:
         """
         directory = self._paths.shared_path("logs", "update_receipts")
         root = self._paths.root_home
-
-        def read_rows() -> list[tuple[str, float | None, str, bool]]:
+        candidate_paths = [
+            path for path in _update_history_paths(directory, root) if _safe_child_path(path, root)
+        ]
+        # Key on per-file signatures so in-place edits or permission recoveries
+        # invalidate the cache even when the directory's own mtime is unchanged.
+        file_sigs = tuple((path.name, _file_signature(path)) for path in candidate_paths)
+        cached_hist = self._update_history_cache
+        if cached_hist is not None and cached_hist[0] == file_sigs:
+            rows = cached_hist[1]
+        else:
             rows = []
-            for path in _update_history_paths(directory, root):
-                if not _safe_child_path(path, root):
-                    continue
+            all_readable = True
+            for path in candidate_paths:
                 data = self._read_json_cached(path)
-                if data and not self._file_cache.last_read_was_stale(path):
+                if self._file_cache.last_read_was_stale(path) or (
+                    not data and _exists_strict(path)
+                ):
+                    all_readable = False
+                elif data and not _is_pm_receipt(data):
                     rows.append(_receipt_history_row(data))
-            return rows
-
-        rows = self._signature_cached("update_history", directory, read_rows)
+            if all_readable:
+                self._update_history_cache = (file_sigs, rows)
         return gateway.model_copy(update=_update_history_fields(rows, self._clock()))
 
     def _collect_migration(self, gateway: GatewayState, *, gateway_fresh: bool) -> MigrationState:
@@ -2332,43 +3471,98 @@ class Collector:
         path = self._paths.shared_path(_MANIFEST_NAME)
         last = self._last_good_by_source.get("migration")
         had_last_good = bool(last is not None and last.manifest_present)
+        cfg = self._read_yaml_reporting_stale()
+        now = self._clock()
         if not _safe_child_path(path, self._paths.root_home):
             if had_last_good:
                 raise RuntimeError(f"{path.name} became unsafe")
-            return MigrationState()
+            return _migration_state({}, now=now, cfg=cfg, gateway=gateway, manifest_present=False)
         if not self._present_or_confirmed_absent(
             path.name, _exists_strict(path), had_last_good=had_last_good
         ):
-            return MigrationState()
+            return _migration_state({}, now=now, cfg=cfg, gateway=gateway, manifest_present=False)
         return _migration_state(
-            self._read_json_reporting_stale(path),
-            now=self._clock(),
-            cfg=self._read_yaml_reporting_stale(),
+            self._read_json_reporting_stale(path, allow_unparsed=True),
+            now=now,
+            cfg=cfg,
             gateway=gateway,
         )
 
-    def _find_gateway_launchd_pid(self) -> int | None:
-        """Check if launchd has a live hermes gateway process."""
-        pid_file = self._paths.shared_path("gateway.pid")
-        if pid_file.exists():
-            try:
-                content = _read_text_capped(pid_file, self._paths.root_home).strip()
-                if content:
-                    data = json.loads(content)
-                    raw_pid = data.get("pid") if isinstance(data, dict) else data
-                    # A JSON true is not pid 1, and an overflowing or non-scalar
-                    # value is no pid at all.
-                    lpid = 0 if isinstance(raw_pid, bool) else _coerce_int(raw_pid)
-                    if lpid > 0 and self._pid_exists(lpid):
-                        return lpid
-            except (ValueError, json.JSONDecodeError, ProcessLookupError, PermissionError, OSError):
-                pass
+    def _with_backend_migration(self, current: MigrationState) -> MigrationState:
+        """Read PROFILE ``backend_migration.json`` (never reads secret ``backend_migration/`` files)."""
+        path = self._paths.profile_path("backend_migration.json")
+        if not _safe_or_absent_child_path(path, self._paths.profile_home):
+            raise RuntimeError(f"unsafe migration status file: {path.name}")
+        last = self._last_good_by_source.get("backend_migration")
+        if not self._present_or_confirmed_absent(
+            path.name,
+            _exists_strict(path),
+            had_last_good=last is not None and bool(last.backend_migration_state),
+        ):
+            return current
+        fields = self._signature_cached(
+            "backend_migration", path, lambda: _project_backend_migration(_load_json_mapping(path))
+        )
+        return current.model_copy(update=fields)
+
+    def _find_gateway_launchd_pid(self, *, disproved_pid: int = 0) -> int | None:
+        """Use a live, same-home gateway PID marker when runtime state is stale."""
+        launch_home, _ = self._gateway_launch_home()
+        pid_file = launch_home / "gateway.pid"
+        try:
+            raw = json.loads(_read_text_capped(pid_file, launch_home))
+            record = _as_dict(raw)
+            pid = _coerce_pid(record.get("pid") if isinstance(raw, dict) else raw)
+            if pid <= 0 or record.get("kind") not in (None, "", "hermes-gateway"):
+                return None
+            home = record.get("hermes_home")
+            if home not in (None, "", str(launch_home.resolve())):
+                return None
+            namespace = record.get("pidns")
+            if namespace not in (None, "") and namespace != _local_pid_namespace():
+                return None
+            start = record.get("start_time")
+            if start is not None:
+                return pid if self._gateway_process_matches(pid, start) is True else None
+            # Old markers do not carry a birth stamp. They cannot overturn
+            # evidence that this particular process incarnation is gone.
+            if pid != disproved_pid and self._pid_exists(pid):
+                return pid
+        except (ValueError, RuntimeError, OSError):
+            pass
         return None
 
-    def _collect_hermes_version(self) -> tuple[str, int]:
-        """Read hermes-agent version from pyproject.toml and update status."""
+    def _collect_hermes_version_and_source_check(
+        self, *, launch_home: Path | None = None
+    ) -> tuple[str, dict[str, Any]]:
+        version, commit = self._read_installed_hermes_version()
+        return version, self._read_source_check_info(
+            launch_home=launch_home, installed_commit=commit
+        )
+
+    def _read_installed_hermes_version(self) -> tuple[str, str]:
+        install = self._paths.shared_path("hermes-agent")
+        stamp = self._read_json_confined(install / "install-stamp.json")
+        commit = stamp.get("commit")
+        if (
+            isinstance(commit, str)
+            and re.fullmatch(r"[0-9a-f]{7,64}", commit) is not None
+            and commit.strip("0")
+            and stamp.get("payload") != "light"
+        ):
+            version = _excerpt(stamp.get("displayVersion") or stamp.get("baseVersion") or "", 64)
+            if version and version not in {"0.0.0", "unknown"}:
+                if stamp.get("source") != "git" or not os.path.lexists(install / ".git"):
+                    return version, commit
+                git_version, git_commit = self._read_installed_git_version(install)
+                if not git_commit or commit == git_commit:
+                    return version, git_commit
+                return git_version, git_commit
+        version, git_commit = self._read_installed_git_version(install)
+        if git_commit:
+            return version, git_commit
+        pyproject = install / "pyproject.toml"
         version = ""
-        pyproject = self._paths.shared_path("hermes-agent", "pyproject.toml")
         if _exists_strict(pyproject) and (
             # Bounded, confined, regular-file-only read. An I/O failure (FIFO,
             # unreadable file) propagates so the gateway source falls back to
@@ -2390,8 +3584,124 @@ class Collector:
                 )
             except tomllib.TOMLDecodeError:
                 project = {}
-            version = str(project.get("version") or "")
-        return version, self._collect_version_behind()
+            version = _excerpt(project.get("version") or "", 64)
+        return ("" if version == "0.0.0" else version), ""
+
+    def _read_installed_git_version(self, install: Path) -> tuple[str, str]:
+        git_dir = install / ".git"
+        root = self._paths.root_home
+        if not _safe_child_path(git_dir, root):
+            return "", ""
+        revision = "HEAD"
+        try:
+            if not git_dir.is_dir():
+                linked = _linked_git_checkout(git_dir, root) if git_dir.is_file() else None
+                if linked is None:
+                    return "", ""
+                git_dir, revision = linked
+            signature = _confined_git_signature(git_dir)
+        except (OSError, UnicodeError):
+            return "", ""
+        if not any(entry[0] == "HEAD" for entry in signature):
+            return "", ""
+        cache_key = signature, revision
+        now = self._clock()
+        previous = self._installed_git_probe
+        if (
+            previous is not None
+            and previous[0] == cache_key
+            and (previous[2][0] or 0 <= now - previous[1] < _INSTALLED_GIT_RETRY_SECONDS)
+        ):
+            version, commit = previous[2]
+        else:
+            version, commit = _read_installed_git_identity(git_dir, timeout=1.0, revision=revision)
+            self._installed_git_probe = (cache_key, now, (version, commit))
+        return version or (f"git.{commit[:8]}" if commit else ""), commit
+
+    def _matching_source_check(
+        self, home: Path, install: Path, installed_commit: str
+    ) -> dict[str, Any]:
+        if not installed_commit:
+            return {}
+        sc_dir = home / "source-checks"
+        if not _safe_child_path(sc_dir, self._paths.root_home) or not sc_dir.is_dir():
+            return {}
+        try:
+            root = _resolve_path_or_oserror(self._paths.root_home)
+            canonical_home = _resolve_path_or_oserror(home)
+            canonical_install = _resolve_path_or_oserror(install)
+        except OSError:
+            return {}
+        if not canonical_install.is_relative_to(root) or not canonical_home.is_relative_to(root):
+            return {}
+        install_id = hashlib.sha256(str(canonical_install).encode("utf-8")).hexdigest()[:16]
+        expected = sc_dir / f"{install_id}.json"
+
+        def matching_status(path: Path) -> dict[str, Any]:
+            raw = self._read_json_confined(path)
+            identity = _as_dict(raw.get("identity"))
+            if identity.get("root") != str(canonical_install) or identity.get("home") not in (
+                None,
+                str(canonical_home),
+            ):
+                return {}
+            if identity.get("head") != installed_commit:
+                return {}
+            return _as_dict(raw.get("status"))
+
+        if status := matching_status(expected):
+            return status
+        candidates: list[tuple[float, str, Path]] = []
+        with contextlib.suppress(OSError), os.scandir(sc_dir) as entries:
+            for entry in islice(entries, _BOUNDED_SCAN_LIMIT):
+                if not entry.name.endswith(".json") or entry.name == "release-runtime.json":
+                    continue
+                with contextlib.suppress(OSError):
+                    if entry.is_file(follow_symlinks=False) and entry.path != str(expected):
+                        candidate = (
+                            entry.stat(follow_symlinks=False).st_mtime,
+                            entry.name,
+                            Path(entry.path),
+                        )
+                        if len(candidates) < 32:
+                            heapq.heappush(candidates, candidate)
+                        else:
+                            heapq.heappushpop(candidates, candidate)
+        for _, _, path in sorted(candidates, reverse=True):
+            if status := matching_status(path):
+                return status
+        return {}
+
+    def _read_source_check_info(
+        self, *, launch_home: Path | None = None, installed_commit: str = ""
+    ) -> dict[str, Any]:
+        root = self._paths.shared_path()
+        install = self._paths.shared_path("hermes-agent")
+        status = self._matching_source_check(launch_home or root, install, installed_commit)
+        if not status and launch_home and launch_home != root:
+            status = self._matching_source_check(root, install, installed_commit)
+        if not status:
+            status = dict(self._read_json_confined(self._paths.shared_path(".update_check")))
+        raw_behind = status.get("behind")
+        behind_int = (
+            raw_behind
+            if isinstance(raw_behind, int) and not isinstance(raw_behind, bool)
+            else _coerce_int(raw_behind)
+        )
+        updates_behind = max(0, behind_int)
+        update_available = bool(
+            status.get("updateAvailable") is True or behind_int < 0 or updates_behind > 0
+        )
+        return {
+            "updates_behind": updates_behind,
+            "update_available": update_available,
+            "update_channel": _excerpt(status.get("channel") or "", 64),
+            "update_source_version": _excerpt(status.get("sourceVersion") or "", 64),
+            "update_ahead_of_release": status.get("aheadOfRelease") is True,
+            "update_rollback": status.get("rollback") is True,
+            "update_held": _excerpt(status.get("held") or "", 64),
+            "update_dirty": status.get("dirty") is True,
+        }
 
     def _read_context_lengths(self) -> dict[str, int]:
         path = self._paths.shared_path("context_length_cache.yaml")
@@ -2419,72 +3729,85 @@ class Collector:
                 # NULL id must stay None so the row fails validation and the
                 # source falls back to last-good; only a missing column defaults.
                 session_id=r.get("id", ""),  # row-get-ok
-                source=r.get("source") or "",
-                model=r.get("model") or "",
-                parent_session_id=r.get("parent_session_id") or "",
-                billing_provider=r.get("billing_provider") or "",
-                billing_base_url=_redact_secret_url(r.get("billing_base_url") or ""),
-                billing_mode=r.get("billing_mode") or "",
-                end_reason=r.get("end_reason") or "",
+                source=str(r.get("source") or ""),
+                created_source=_redact_url_capped(r.get("created_source"), 64),
+                model=str(r.get("model") or ""),
+                parent_session_id=str(r.get("parent_session_id") or ""),
+                billing_provider=str(r.get("billing_provider") or ""),
+                billing_base_url=_redact_secret_url(str(r.get("billing_base_url") or "")[:4096]),
+                billing_mode=str(r.get("billing_mode") or ""),
+                end_reason=str(r.get("end_reason") or ""),
                 context_limit=_context_limit_for(
                     context_lengths,
                     str(r.get("model") or ""),
                     str(r.get("billing_base_url") or ""),
                 ),
-                cost_status=r.get("cost_status") or "",
-                pricing_version=r.get("pricing_version") or "",
-                message_count=r.get("message_count") or 0,
-                tool_call_count=r.get("tool_call_count") or 0,
-                input_tokens=r.get("input_tokens") or 0,
-                output_tokens=r.get("output_tokens") or 0,
-                cache_read_tokens=r.get("cache_read_tokens") or 0,
-                cache_write_tokens=r.get("cache_write_tokens") or 0,
-                reasoning_tokens=r.get("reasoning_tokens") or 0,
+                cost_status=str(r.get("cost_status") or ""),
+                pricing_version=str(r.get("pricing_version") or ""),
+                message_count=_coerce_int(r.get("message_count")),
+                tool_call_count=_coerce_int(r.get("tool_call_count")),
+                input_tokens=_coerce_int(r.get("input_tokens")),
+                output_tokens=_coerce_int(r.get("output_tokens")),
+                cache_read_tokens=_coerce_int(r.get("cache_read_tokens")),
+                cache_write_tokens=_coerce_int(r.get("cache_write_tokens")),
+                reasoning_tokens=_coerce_int(r.get("reasoning_tokens")),
                 estimated_cost_usd=_resolved_session_cost(r),
-                api_call_count=r.get("api_call_count") or 0,
-                cwd=r.get("cwd") or "",
+                cost_is_estimated=not _session_cost_is_reported(r),
+                api_call_count=_coerce_int(r.get("api_call_count")),
+                cwd=str(r.get("cwd") or ""),
                 # Strict, like every other flag read from a DB row: INTEGER
                 # affinity converts a numeric spelling, but a text 'false'
                 # survives as TEXT and bool() would call it archived.
                 archived=_coerce_bool(r.get("archived")),
-                rewind_count=r.get("rewind_count") or 0,
-                handoff_state=r.get("handoff_state") or "",
-                handoff_platform=r.get("handoff_platform") or "",
-                # Chat-controlled or exception-derived free text is redacted at
-                # this boundary, before any panel clips it — like cron
-                # last_error and gateway route display names.
-                handoff_error=_redact_secret_text(r.get("handoff_error") or ""),
+                auto_archived=_coerce_bool(r.get("auto_archived")),
+                rewind_count=_coerce_int(r.get("rewind_count")),
+                handoff_state=str(r.get("handoff_state") or ""),
+                handoff_platform=str(r.get("handoff_platform") or ""),
+                # Chat-controlled or exception-derived free text is bounded and
+                # redacted at this boundary, before any panel clips it.
+                handoff_error=_redact_secret_text(str(r.get("handoff_error") or "")[:4096])[:400],
                 # SQLite columns are untyped: a text value in an epoch column must
                 # coerce, not fail model validation and blank the whole source.
                 started_at=_coerce_float(r.get("started_at")),
                 ended_at=None if r.get("ended_at") is None else _coerce_float(r.get("ended_at")),
-                title=None if r.get("title") is None else _redact_secret_text(str(r.get("title"))),
+                title=(
+                    None
+                    if r.get("title") is None
+                    else _redact_secret_text(str(r.get("title"))[:4096])[:400]
+                ),
                 is_active=r.get("ended_at") is None and not _coerce_bool(r.get("archived")),
-                git_branch=r.get("git_branch") or "",
-                chat_type=r.get("chat_type") or "",
-                display_name=_redact_secret_text(r.get("display_name") or ""),
-                title_source=r.get("title_source") or "",
-                profile_name=r.get("profile_name") or "",
+                git_branch=str(r.get("git_branch") or ""),
+                chat_type=str(r.get("chat_type") or ""),
+                display_name=_redact_secret_text(str(r.get("display_name") or "")[:4096])[:200],
+                title_source=str(r.get("title_source") or ""),
+                profile_name=str(r.get("profile_name") or ""),
                 pinned=_coerce_bool(r.get("pinned")),
                 last_activity_at=_coerce_float(r.get("last_activity_at")),
                 last_activity_description=_redact_secret_text(
-                    r.get("last_activity_description") or ""
-                ),
+                    str(r.get("last_activity_description") or "")[:4096]
+                )[:400],
                 actual_cost_usd=_coerce_float(r.get("actual_cost_usd")),
-                cost_source=r.get("cost_source") or "",
-                transport_profile=r.get("transport_profile") or "",
+                cost_source=str(r.get("cost_source") or ""),
+                transport_profile=str(r.get("transport_profile") or ""),
                 compression_failure_error=_redact_secret_text(
-                    r.get("compression_failure_error") or ""
-                ),
+                    str(r.get("compression_failure_error") or "")[:4096]
+                )[:400],
                 # 0 and NULL both mean "no deadline" — see _optional_epoch.
                 compression_failure_cooldown_until=_optional_epoch(
                     r.get("compression_failure_cooldown_until")
                 ),
                 compression_fallback_streak=_coerce_int(r.get("compression_fallback_streak")),
                 compression_ineffective_count=_coerce_int(r.get("compression_ineffective_count")),
+                compression_overload_streak=_coerce_int(r.get("compression_overload_streak")),
                 compression_recovery_deadline=_optional_epoch(
                     r.get("compression_recovery_deadline")
                 ),
+                **(
+                    _parse_prompt_cache_clock(r["prompt_cache_clock"], session=r)
+                    if "prompt_cache_clock" in r and "prompt_cache_fields" not in r
+                    else _as_dict(r.get("prompt_cache_fields"))
+                ),
+                yolo_mode=_coerce_bool(r.get("yolo_mode")),
             )
             for r in rows
         ]
@@ -2500,6 +3823,8 @@ class Collector:
             all_time=_model_usage_from_rows(usage["all"]),
             last_24h=_model_usage_from_rows(usage["24h"]),
             last_7d=_model_usage_from_rows(usage["7d"]),
+            totals_24h=_model_usage_totals(usage["24h"]),
+            totals_7d=_model_usage_totals(usage["7d"]),
         )
 
     def _collect_active_surfaces(self) -> _ActiveSurfaceReadout:
@@ -2524,7 +3849,10 @@ class Collector:
         reports is one registry's — leases held under other profiles are invisible
         here and a cross-profile capacity picture would need every home read.
         """
-        data = self._read_json_confined(self._paths.profile_path("runtime", "active_sessions.json"))
+        data = self._read_json_confined(
+            self._paths.profile_path("runtime", "active_sessions.json"),
+            root=self._paths.profile_home,
+        )
         entries: list[dict[str, Any]] = []
         total_count = 0
         for raw_entry in _as_list(data.get("entries")):
@@ -2533,12 +3861,13 @@ class Collector:
                 total_count += 1
                 if len(entries) < _ACTIVE_SURFACE_LIMIT:
                     entries.append(entry)
-        pids = sorted({_coerce_int(entry.get("pid")) for entry in entries} - {0})
+        pids = sorted({_coerce_pid(entry.get("pid")) for entry in entries} - {0})
         observed = self._process_start_times(pids) if pids else {}
         now = self._clock()
         surfaces = []
         for entry in entries:
-            pid = _coerce_int(entry.get("pid"))
+            raw_pid = entry.get("pid")
+            pid = 0 if isinstance(raw_pid, bool) else _coerce_int(raw_pid)
             raw_start = entry.get("process_start_time")
             recorded = _coerce_float(raw_start) if raw_start is not None else 0.0
             # Presence of metadata.shared_runtime_url is the whole joinable
@@ -2663,6 +3992,66 @@ class Collector:
             }
         )
 
+    def _with_authority(self, coord: SessionCoordinationState) -> SessionCoordinationState:
+        """Unified gateway authority, workers & durable subagents from PROFILE ``state.db``
+        plus stat-only entry count of PROFILE ``worker-outboxes/``."""
+        readout = self._state_db_for(
+            "authority",
+            "state.db unified authority",
+            had_last_good=self._authority_had_state_db,
+        )
+        outbox_dir = self._paths.profile_path("worker-outboxes")
+        outbox_count = 0
+        if not _safe_child_path(outbox_dir, self._paths.profile_home):
+            raise OSError("Worker outbox directory is unsafe or unreadable")
+        with contextlib.suppress(FileNotFoundError), os.scandir(outbox_dir) as entries:
+            for entry in islice(entries, _BOUNDED_SCAN_LIMIT):
+                if entry.name.startswith(".") or entry.is_symlink():
+                    continue
+                outbox_count += 1
+        rows = readout.coordination if readout is not None else _SessionCoordinationRows()
+        if rows.authority_present or outbox_count:
+            expired = rows.subagent_by_state.get("expired", 0)
+            if rows.subagent_expiry_available and rows.subagent_total:
+                # Deadlines pass even when the shared state.db readout stays cached.
+                now = self._clock()
+                expired = self._db.run_readout(lambda conn: _subagent_expired_count(conn, now))
+            owner_pids = tuple(sorted({pid for pid, _, _ in rows.subagent_owner_rows}))
+            coord = coord.model_copy(
+                update=_authority_fields(
+                    rows,
+                    expired=expired,
+                    pid_exists=self._pid_exists,
+                    observed_owner_start_times=self._process_start_times(owner_pids)
+                    if owner_pids
+                    else {},
+                    worker_outbox_count=outbox_count,
+                )
+            )
+        self._authority_had_state_db = readout is not None
+        return coord
+
+    def _with_prompt_cache_routes(self, analytics: TokenAnalytics) -> TokenAnalytics:
+        """Learned prompt-cache routes from PROFILE ``cache/prompt_cache_routes.json``."""
+        path = self._paths.profile_path("cache", "prompt_cache_routes.json")
+        if not _safe_or_absent_child_path(path, self._paths.profile_home):
+            raise RuntimeError(f"unsafe prompt cache routes file: {path.name}")
+        last = self._last_good_by_source.get("prompt_cache_routes")
+        if not self._present_or_confirmed_absent(
+            path.name,
+            _exists_strict(path),
+            had_last_good=last is not None and last.prompt_cache_routes.present,
+        ):
+            return analytics
+        readout = self._signature_cached(
+            "prompt_cache_routes",
+            path,
+            lambda: _parse_prompt_cache_routes(_load_json_mapping(path)),
+        )
+        return analytics.model_copy(
+            update={"prompt_cache_routes": readout.summarize(self._clock())}
+        )
+
     def _collect_terminal_sessions(self) -> TerminalSessionReadout:
         """Recent terminal breadcrumbs from ``terminal-sessions/``.
 
@@ -2686,7 +4075,7 @@ class Collector:
         # Bound the listing before sorting, like the config-backups scan: a
         # hostile directory must not be materialised whole, and one extra entry
         # is enough to know the scan was cut.
-        examined = list(islice(directory.iterdir(), _TERMINAL_SESSION_SCAN_LIMIT + 1))
+        examined = _bounded_directory_paths(directory, _TERMINAL_SESSION_SCAN_LIMIT + 1)
         truncated = len(examined) > _TERMINAL_SESSION_SCAN_LIMIT
         for entry in sorted(examined[:_TERMINAL_SESSION_SCAN_LIMIT], key=lambda path: path.name):
             if entry.name.startswith(".") or not entry.is_file():
@@ -2708,8 +4097,8 @@ class Collector:
             rows.append(
                 TerminalBreadcrumb(
                     terminal=_printable_capped(entry.name, _MAX_FILE_LABEL_CHARS),
-                    session_id=str(data.get("session_id") or ""),
-                    cwd=str(data.get("cwd") or ""),
+                    session_id=_excerpt(data.get("session_id") or "", 120),
+                    cwd=_excerpt(data.get("cwd") or "", 256),
                     age_seconds=age,
                 )
             )
@@ -2764,44 +4153,64 @@ class Collector:
         if self._db.last_read_tool_stats_stale:
             raise RuntimeError("tool stats are stale")
         if rows:
-            return [ToolStats(name=r["tool_name"], call_count=r["call_count"]) for r in rows]
+            return [
+                ToolStats(
+                    name=str(r.get("tool_name") or ""),
+                    call_count=_coerce_int(r.get("call_count")),
+                )
+                for r in rows
+            ]
         # Fall back to per-session tool_call_count
         if session_rows_stale:
             raise RuntimeError("session rows are stale")
         sessions = session_rows if session_rows is not None else self._db.read_sessions()
         stats = []
         for s in sessions:
-            tc = s.get("tool_call_count") or 0
+            tc = _coerce_int(s.get("tool_call_count"))
             if tc > 0:
                 sid = str(s.get("id") or "?")
-                src = s.get("source") or "?"
+                src = str(s.get("source") or "?")
                 label = f"{src}:{sid[-6:]}"
                 stats.append(ToolStats(name=label, call_count=tc))
         return sorted(stats, key=lambda t: t.call_count, reverse=True)
 
     def _collect_total_tool_calls(self, rows: list[dict[str, Any]] | None = None) -> int:
         rows = self._session_rows_or_read(rows)
-        return sum(r.get("tool_call_count") or 0 for r in rows)
+        return sum(_coerce_int(r.get("tool_call_count")) for r in rows)
 
     def _collect_background_processes(self) -> list[BackgroundProcessInfo]:
         # hermes-agent >= 0.21 registers live processes in spawn-ledger.json;
         # processes.json is the legacy (now usually empty) registry.
         ledger_path = self._paths.shared_path("spawn-ledger.json")
-        ledger = self._read_json_list_cached(ledger_path)
+        ledger = (
+            self._read_json_list_cached(ledger_path)
+            if _safe_child_path(ledger_path, self._paths.root_home)
+            else []
+        )
         if self._file_cache.last_read_was_stale(ledger_path):
             raise RuntimeError(f"{ledger_path.name} is unreadable; keeping last-good values")
         if ledger:
             return [
                 _background_process_from_ledger(entry, self._pid_exists)
-                for entry in ledger
-                if _coerce_int(entry.get("pid")) > 0 or str(entry.get("session_id") or "")
+                for entry in ledger[:500]
+                if (
+                    (0 if isinstance(entry.get("pid"), bool) else _coerce_int(entry.get("pid"))) > 0
+                    or str(entry.get("session_id") or "")
+                )
             ]
-        entries = self._read_json_list_cached(self._paths.shared_path("processes.json"))
+        processes_path = self._paths.shared_path("processes.json")
+        entries = (
+            self._read_json_list_cached(processes_path)
+            if _safe_child_path(processes_path, self._paths.root_home)
+            else []
+        )
+        if self._file_cache.last_read_was_stale(processes_path):
+            raise RuntimeError(f"{processes_path.name} is unreadable; keeping last-good values")
         return [
             BackgroundProcessInfo(
                 session_id=str(entry.get("session_id") or ""),
-                command=str(entry.get("command") or ""),
-                pid=_coerce_int(entry.get("pid")),
+                command=_redact_command_string(str(entry.get("command") or "")[:4096])[:400],
+                pid=(proc_pid := _coerce_pid(entry.get("pid"))),
                 pid_scope=str(entry.get("pid_scope") or ""),
                 cwd=str(entry.get("cwd") or ""),
                 started_at=_coerce_float(entry.get("started_at")),
@@ -2815,10 +4224,10 @@ class Collector:
                 watcher_thread_id=str(entry.get("watcher_thread_id") or ""),
                 watcher_message_id=str(entry.get("watcher_message_id") or ""),
                 watcher_interval=_coerce_int(entry.get("watcher_interval")),
-                watch_patterns=[str(item) for item in _as_list(entry.get("watch_patterns"))],
-                alive=self._process_alive(_coerce_int(entry.get("pid"))),
+                watch_patterns=[str(item) for item in _as_list(entry.get("watch_patterns"))[:50]],
+                alive=self._process_alive(proc_pid),
             )
-            for entry in entries
+            for entry in entries[:500]
             if str(entry.get("session_id") or "")
         ]
 
@@ -2839,14 +4248,16 @@ class Collector:
         ``background_processes`` source already made.
         """
         ledger_path = self._paths.shared_path("spawn-ledger.json")
+        if not _safe_child_path(ledger_path, self._paths.root_home):
+            return processes
         by_pid = {
-            _coerce_int(entry.get("pid")): entry
-            for entry in self._read_json_list_cached(ledger_path)
-            if _coerce_int(entry.get("pid")) > 0
+            pid: entry
+            for entry in self._read_json_list_cached(ledger_path)[:500]
+            if (pid := _coerce_pid(entry.get("pid"))) > 0
         }
         if not by_pid:
             return processes
-        spawners = {_coerce_int(entry.get("spawner_pid")) for entry in by_pid.values()}
+        spawners = {_coerce_pid(entry.get("spawner_pid")) for entry in by_pid.values()}
         observed = self._process_start_times(sorted((set(by_pid) | spawners) - {0}))
         enriched: list[BackgroundProcessInfo] = []
         for process in processes:
@@ -2857,7 +4268,7 @@ class Collector:
             identity = _worker_identity(
                 process.pid, _optional_epoch(entry.get("create_time")), observed, self._pid_exists
             )
-            spawner_pid = _coerce_int(entry.get("spawner_pid"))
+            spawner_pid = _coerce_pid(entry.get("spawner_pid"))
             spawner_create = _optional_epoch(entry.get("spawner_create"))
             spawner = _worker_identity(
                 spawner_pid,
@@ -2923,6 +4334,8 @@ class Collector:
 
     def _session_file_tool_names(self) -> tuple[int, list[str]]:
         sessions_root = self._paths.profile_path("sessions")
+        if not _safe_child_path(sessions_root, self._paths.profile_home):
+            raise OSError("Refusing unsafe sessions directory")
         sessions_index = sessions_root / "sessions.json"
         if sessions_index.is_symlink() or not _path_resolves_under(sessions_index, sessions_root):
             raise OSError("Refusing unsafe sessions index")
@@ -2955,7 +4368,7 @@ class Collector:
         # Cache the extracted names per file, not the parsed document: routing
         # every session file through the last-good file cache kept every session
         # JSON alive for the lifetime of the process.
-        fresh_name_cache: dict[str, tuple[tuple[str, int, int] | None, tuple[str, ...]]] = {}
+        fresh_name_cache: dict[str, tuple[_FileSignature | None, tuple[str, ...]]] = {}
         for session_file in session_files:
             key = str(session_file)
             signature = signatures[key]
@@ -2980,16 +4393,15 @@ class Collector:
         return self._available_tools_cache_value
 
     def _collect_config(self) -> ConfigSummary:
-        cfg = self._read_yaml_reporting_stale()
+        readout = self._read_config_yaml()
+        if readout.error:
+            raise RuntimeError(readout.error)
+        cfg = readout.data
+        config_backend_remote = self._config_backend_is_remote()
         if not cfg:
-            # A config.yaml that parses to nothing after a good read is a
-            # truncated or emptied write, not a real "no configuration": fail
-            # the source so the last-good summary survives instead of blanking
-            # the config panel (same guard shape as the kanban.db readers).
-            last = self._last_good_by_source.get("config")
-            if last is not None and last != ConfigSummary():
-                raise RuntimeError("config.yaml parsed empty")
-            return ConfigSummary()
+            return ConfigSummary(
+                config_backend_remote=config_backend_remote,
+            )
         model_cfg = _as_dict(cfg.get("model"))
         agent_cfg = _as_dict(cfg.get("agent"))
         comp_cfg = _as_dict(cfg.get("compression"))
@@ -3078,7 +4490,42 @@ class Collector:
             moa_trace_dir=str(moa_cfg.get("trace_dir") or ""),
             **_config_agent_limits(cfg),
             **_integration_flags(cfg),
-            **_doctor_config_findings(cfg),
+            **_doctor_config_findings(cfg, probe_local_install_paths=self._is_default_home()),
+            **_security_and_webapp_config(cfg),
+            config_backend_remote=config_backend_remote,
+        )
+
+    def _config_backend_is_remote(self) -> bool:
+        if (self._env.get("HERMES_CONFIG_BACKEND") or "").strip().lower() != "remote":
+            return False
+        if self._env_is_injected:
+            return True
+        return self._is_default_home()
+
+    def _with_managed_config(self, current: ConfigSummary) -> ConfigSummary:
+        present, locked = _read_managed_config(self._managed_config_file())
+        return current.model_copy(
+            update={"managed_config_present": present, "managed_locked_key_count": locked}
+        )
+
+    def _with_config_profile_posture(self, current: ConfigSummary) -> ConfigSummary:
+        """Profile-scoped security & developer-tooling markers (advisory banner, webapp sign-in, LSP bins)."""
+        profile_home = self._paths.profile_home
+        advisory_seen = _read_advisory_banner_seen(
+            self._paths.profile_path("cache", "advisory_banner_seen"), profile_home
+        )
+        webapp_registered = _read_webapp_sign_in_registered(
+            self._paths.profile_path("webapp", "sign-in-registration.json"), profile_home
+        )
+        lsp_servers = _read_lsp_installed_servers(
+            self._paths.profile_path("lsp", "bin"), profile_home
+        )
+        return current.model_copy(
+            update={
+                "security_advisory_banner_seen": advisory_seen,
+                "webapp_sign_in_registered": webapp_registered,
+                "lsp_installed_servers": lsp_servers,
+            }
         )
 
     def _with_config_backups(self, current: ConfigSummary) -> ConfigSummary:
@@ -3111,7 +4558,7 @@ class Collector:
             raise RuntimeError(f"unsafe config backups directory: {backups_dir.name}")
         # The directory scan is bounded before sorting: a hostile directory can
         # hold far more entries than the five-per-reason writer would leave.
-        examined = list(islice(backups_dir.iterdir(), _CONFIG_BACKUP_ENTRY_LIMIT + 1))
+        examined = _bounded_directory_paths(backups_dir, _CONFIG_BACKUP_ENTRY_LIMIT + 1)
         scan_truncated = len(examined) > _CONFIG_BACKUP_ENTRY_LIMIT
         entries = sorted(
             entry.name
@@ -3147,7 +4594,7 @@ class Collector:
         cron_cfg = _as_dict(cfg.get("cron"))
         tick_path = self._paths.shared_path("cron", ".tick.lock")
         last_tick: float | None = None
-        if tick_path.exists():
+        if _safe_child_path(tick_path, self._paths.root_home) and tick_path.exists():
             try:
                 mtime = tick_path.stat().st_mtime
                 last_tick = max(0.0, self._clock() - mtime)
@@ -3157,9 +4604,14 @@ class Collector:
         jobs: list[CronJob] = []
         error_count = 0
         now = self._clock()
-        data = self._read_json_reporting_stale(self._paths.shared_path("cron", "jobs.json"))
+        jobs_path = self._paths.shared_path("cron", "jobs.json")
+        data = (
+            self._read_json_reporting_stale(jobs_path)
+            if _safe_child_path(jobs_path, self._paths.root_home)
+            else {}
+        )
         if data:
-            directory = self._read_json_cached(self._paths.shared_path("channel_directory.json"))
+            directory = self._read_json_confined(self._paths.shared_path("channel_directory.json"))
             for j in _as_list(data.get("jobs")):
                 if not isinstance(j, dict):
                     continue
@@ -3191,7 +4643,9 @@ class Collector:
                 )
                 pending_slot_at, pending_slot_age = _cron_job_pending_slot(j, now=now)
                 fire_error, fire_error_age = _cron_job_fire_error(j, now=now)
+                last_failure_detail, last_failure_age = _cron_job_last_failure(j, now=now)
                 effective_model, model_source = _cron_job_model(j, cfg)
+                unverified_deliveries = j.get("last_delivery_unverified")
                 jobs.append(
                     CronJob(
                         job_id=str(j.get("id") or ""),
@@ -3210,13 +4664,13 @@ class Collector:
                         silent_run=silent_run,
                         next_run_at=str(j.get("next_run_at") or ""),
                         last_status=str(last_status) if last_status is not None else None,
-                        last_error=_redact_secret_text(str(j.get("last_error") or "")),
+                        last_error=_redact_secret_text(str(j.get("last_error") or "")[:4096])[:400],
                         failure_streak=_coerce_int(j.get("failure_streak")),
                         paused=paused,
                         paused_reason=paused_reason,
                         last_delivery_error=_redact_secret_text(
-                            str(j.get("last_delivery_error") or "")
-                        ),
+                            str(j.get("last_delivery_error") or "")[:4096]
+                        )[:400],
                         dispatch_lateness_seconds=dispatch_lateness,
                         dispatch_kind=dispatch_kind,
                         repeat_times=repeat_times,
@@ -3231,6 +4685,11 @@ class Collector:
                         last_fire_error=fire_error,
                         last_fire_error_age_seconds=fire_error_age,
                         preflight_alerted=_coerce_bool(j.get("preflight_alerted")),
+                        last_failure_detail=last_failure_detail,
+                        last_failure_age_seconds=last_failure_age,
+                        unreachable_retry_count=_cron_job_unreachable_retry(j),
+                        last_delivery_unverified=bool(_as_list(unverified_deliveries))
+                        or _coerce_bool(unverified_deliveries),
                         effective_model=effective_model,
                         model_source=model_source,
                         quota_hold_until=_cron_job_quota_hold(j, now=now),
@@ -3239,17 +4698,36 @@ class Collector:
 
         cron_dir = self._paths.shared_path("cron")
         root = self._paths.root_home
-        heartbeat_age, last_success_age = _cron_ticker_ages(cron_dir, now=now, root=root)
+        heartbeat_age, last_success_age, heartbeat_pid = _cron_ticker_status(
+            cron_dir, now=now, root=root
+        )
+        heartbeat_pid_alive = (
+            self._process_alive(heartbeat_pid) if heartbeat_pid is not None else None
+        )
         ticker_error, ticker_error_age = _cron_ticker_last_error(cron_dir, now=now, root=root)
         catch_up_count, catch_up_recorded = _cron_catch_up_occurrences(cron_dir, root)
         catch_up_missed, catch_up_missed_set = _cron_catch_up_policy(cron_cfg)
+        disk_free_bytes: int | None = None
+        statvfs = getattr(os, "statvfs", None)
+        if statvfs is not None:
+            stat_target = (
+                cron_dir if _safe_child_path(cron_dir, root) and _exists_strict(cron_dir) else root
+            )
+            if _exists_strict(stat_target):
+                with contextlib.suppress(OSError):
+                    vfs = statvfs(stat_target)
+                    disk_free_bytes = int(vfs.f_frsize) * int(vfs.f_bavail)
+        disk_low_space = disk_free_bytes is not None and disk_free_bytes < 100 * 1024 * 1024
         return CronState(
             last_tick_ago_seconds=last_tick,
             ticker_heartbeat_age_seconds=heartbeat_age,
+            ticker_heartbeat_pid=heartbeat_pid,
+            ticker_heartbeat_pid_alive=heartbeat_pid_alive,
             ticker_last_success_age_seconds=last_success_age,
             ticker_health=_cron_ticker_health(
                 heartbeat_age,
                 last_success_age,
+                heartbeat_pid_alive=heartbeat_pid_alive,
                 ticker_error_recorded=bool(ticker_error),
             ),
             ticker_last_error=ticker_error,
@@ -3271,16 +4749,54 @@ class Collector:
             ),
             chronos_jwks_configured=bool(_as_dict(cron_cfg.get("chronos")).get("nas_jwks_url")),
             suggestion_count=_cron_suggestion_count(cron_dir),
+            disk_free_bytes=disk_free_bytes,
+            disk_low_space=disk_low_space,
             jobs=jobs,
         )
+
+    def _with_cron_admissions(self, cron: CronState) -> CronState:
+        return cron.model_copy(
+            update=_read_cron_admissions(
+                self._paths.shared_path("cron"), self._paths.root_home, now=self._clock()
+            )
+        )
+
+    def _with_cron_cancels(self, cron: CronState) -> CronState:
+        count = _read_cron_cancels(
+            self._paths.shared_path("cron"), self._paths.root_home, now=self._clock()
+        )
+        return cron.model_copy(update={"cancel_pending_count": count})
+
+    def _with_cron_dispatch_hold(self, cron: CronState) -> CronState:
+        active, age = _read_cron_dispatch_held(
+            self._paths.shared_path("cron"), self._paths.root_home, now=self._clock()
+        )
+        return cron.model_copy(update={"dispatch_held": active, "dispatch_held_age_seconds": age})
+
+    def _with_cron_notepad(self, cron: CronState) -> CronState:
+        db_path = self._paths.shared_path("cron", "notepad.db")
+        root = self._paths.root_home
+        if not _safe_or_absent_child_path(db_path, root):
+            raise RuntimeError("unsafe cron notepad database path")
+        last = self._last_good_by_source.get("cron_notepad")
+        if not self._present_or_confirmed_absent(
+            "cron/notepad.db",
+            _exists_strict(db_path),
+            had_last_good=last is not None and last.notepad_present,
+        ):
+            self._sqlite_summary_cache.pop(db_path, None)
+            return cron
+        update = self._cached_sqlite_summary(db_path, lambda: _read_cron_notepad(db_path, root))
+        return cron.model_copy(update=update)
 
     def _collect_cron_executions(self, cron: CronState) -> CronExecutionsState:
         """Execution history and incidents, named from the already-collected jobs."""
         job_names = {job.job_id: job.name for job in cron.jobs if job.job_id}
         db_path = self._paths.shared_path("cron", "executions.db")
-        # A database that still exists but no longer resolves under ~/.hermes
-        # was swapped for something else; that is a failure, not an absence.
-        if _exists_strict(db_path) and not _safe_child_path(db_path, self._paths.root_home):
+        # A symlink is an unsafe replacement even when its target is absent.
+        if db_path.is_symlink() or (
+            _exists_strict(db_path) and not _safe_child_path(db_path, self._paths.root_home)
+        ):
             last = self._last_good_by_source.get("cron_executions")
             if last is not None and last.db_present:
                 raise RuntimeError("cron/executions.db replaced by unsafe path")
@@ -3319,11 +4835,22 @@ class Collector:
         store with the rest of ``cron``.
         """
         db_path = self._paths.shared_path("cron", "deliveries.db")
-        if not _exists_strict(db_path):
+        if not db_path.is_symlink() and not _exists_strict(db_path):
+            self._cron_delivery_cache = None
             return CronDeliveryQueueState()
         if not _safe_child_path(db_path, self._paths.root_home) or not db_path.is_file():
             raise RuntimeError("cron/deliveries.db replaced by unsafe path")
-        return _read_cron_delivery_queue(db_path, now=self._clock())
+        signature = _read_db_source_signature(db_path)
+        now = self._clock()
+        cached = self._cron_delivery_cache
+        if cached is not None and cached[0] == signature and cached[1].covers_window(now):
+            return cached[1].at(now)
+        readout = _read_cron_delivery_readout(
+            db_path, now=now, protected_home=self._paths.root_home
+        )
+        if readout.failure_epochs is not None and _read_db_source_signature(db_path) == signature:
+            self._cron_delivery_cache = (signature, readout)
+        return readout.at(now)
 
     def _collect_cron_bot_chat(self) -> CronBotChatState:
         """Deferred Bot Chat receipts under ``cron/bot_chat_pending/``.
@@ -3366,10 +4893,15 @@ class Collector:
         return CronRecoveryState(ledgers=ledgers)
 
     def _collect_channels(self, gateway: GatewayState) -> ChannelDirectoryState:
-        directory = self._read_json_reporting_stale(
-            self._paths.shared_path("channel_directory.json")
+        directory_path = self._paths.shared_path("channel_directory.json")
+        directory = (
+            self._read_json_reporting_stale(directory_path)
+            if _safe_child_path(directory_path, self._paths.root_home)
+            else {}
         )
-        aliases = _as_dict(self._read_json_cached(self._paths.shared_path("channel_aliases.json")))
+        aliases = _as_dict(
+            self._read_json_confined(self._paths.shared_path("channel_aliases.json"))
+        )
         platforms = _as_dict(directory.get("platforms"))
         gateway_states = {platform.name: platform.state for platform in gateway.platforms}
         missing_platforms = sorted(name for name in gateway_states if name not in platforms)
@@ -3445,7 +4977,7 @@ class Collector:
             if owner is not None:
                 owner.cleanup()
             del self._kanban_snapshots[db_path]
-        snapshot = _snapshot_wal_if_present(db_path)
+        snapshot = _snapshot_wal_if_present(db_path, protected_home=self._paths.root_home)
         if snapshot is None:
             self._kanban_snapshots[db_path] = (key, db_path, None)
             return db_path, False
@@ -3456,8 +4988,10 @@ class Collector:
     def _collect_kanban(self) -> KanbanState:
         cfg = self._read_yaml_reporting_stale()
         kanban_cfg = _as_dict(cfg.get("kanban"))
+        db_path = self._paths.shared_path("kanban.db")
+        symlinked = db_path.is_symlink()
         base_state = KanbanState(
-            db_present=_exists_strict(self._paths.shared_path("kanban.db")),
+            db_present=symlinked or _exists_strict(db_path),
             current_board=self._read_current_kanban_board(),
             dispatch_in_gateway=bool(kanban_cfg.get("dispatch_in_gateway")),
             dispatch_interval_seconds=_coerce_int(kanban_cfg.get("dispatch_interval_seconds")),
@@ -3465,18 +4999,18 @@ class Collector:
             auto_decompose=bool(kanban_cfg.get("auto_decompose")),
             failure_limit=_coerce_int(kanban_cfg.get("failure_limit")),
         )
-        db_path = self._paths.shared_path("kanban.db")
         last_kanban = self._last_good_by_source.get("kanban")
         if not self._present_or_confirmed_absent(
             "kanban.db",
-            _exists_strict(db_path),
+            base_state.db_present,
             had_last_good=last_kanban is not None and last_kanban.db_present,
         ):
             return self._with_kanban_boards(base_state)
-        if db_path.is_symlink() or not _path_resolves_under(db_path, self._paths.root_home):
+        if symlinked or not _path_resolves_under(db_path, self._paths.root_home):
             if last_kanban is not None and last_kanban.db_present:
                 raise RuntimeError("kanban.db replaced by unsafe path")
-            return self._with_kanban_boards(base_state)
+            # Keep the rejected entry out of the last-good database baseline.
+            return self._with_kanban_boards(base_state.model_copy(update={"db_present": False}))
         read_path, snapshotted = self._kanban_read_path(db_path)
         return self._with_kanban_boards(
             _read_kanban_state(
@@ -3484,6 +5018,7 @@ class Collector:
                 base_state,
                 now=self._clock(),
                 resolved=snapshotted,
+                protected_home=self._paths.root_home,
             )
         )
 
@@ -3513,26 +5048,9 @@ class Collector:
         return raw.decode("utf-8", errors="replace").strip()
 
     def _with_kanban_boards(self, state: KanbanState) -> KanbanState:
-        boards: list[KanbanBoardSummary] = []
-        root_db = self._paths.shared_path("kanban.db")
-        if (
-            root_db.exists()
-            and not root_db.is_symlink()
-            and _path_resolves_under(root_db, self._paths.root_home)
-        ):
-            boards.append(
-                KanbanBoardSummary(
-                    slug="root",
-                    current=state.current_board in {"", "root", "default"},
-                    task_count=state.task_count,
-                    run_count=state.run_count,
-                    problem_count=sum(
-                        state.status_counts.get(status, 0)
-                        for status in ("blocked", "failed", "error")
-                    ),
-                    stale_claim_count=state.stale_claim_count,
-                )
-            )
+        boards = list(state.boards)
+        archived_slugs: set[str] = set()
+        active_slugs: set[str] = set()
 
         boards_dir = self._paths.shared_path("kanban", "boards")
         if (
@@ -3541,41 +5059,71 @@ class Collector:
             and not boards_dir.is_symlink()
             and _path_resolves_under(boards_dir, self._paths.root_home)
         ):
-            for board_dir in sorted(boards_dir.iterdir()):
+            for board_dir in sorted(_bounded_directory_paths(boards_dir, _BOUNDED_SCAN_LIMIT)):
+                if not board_dir.is_dir() or board_dir.is_symlink():
+                    continue
+                if board_dir.name == "_archived":
+                    with contextlib.suppress(OSError):
+                        for child in _bounded_directory_paths(board_dir, _BOUNDED_SCAN_LIMIT):
+                            if child.is_dir() and not child.is_symlink():
+                                archive = re.fullmatch(r"(.+)-[0-9]{9,}(?:-[0-9]+)?", child.name)
+                                archived_slugs.add(archive[1] if archive else child.name)
+                    continue
+                slug = board_dir.name
+                if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", slug) or slug == "default":
+                    continue
+                board_meta_path = board_dir / "board.json"
+                if (
+                    not _safe_child_path(board_meta_path, self._paths.root_home)
+                    or not board_meta_path.is_file()
+                ):
+                    continue
+                if _coerce_bool(self._read_json_cached(board_meta_path).get("archived")):
+                    archived_slugs.add(slug)
+                    continue
+                active_slugs.add(slug)
                 db_path = board_dir / "kanban.db"
                 if (
-                    not board_dir.is_dir()
-                    or board_dir.is_symlink()
-                    or not db_path.exists()
+                    not db_path.exists()
                     or db_path.is_symlink()
                     or not _path_resolves_under(db_path, self._paths.root_home)
                 ):
+                    board = self._kanban_board_cache.get(slug) or KanbanBoardSummary(slug=slug)
+                    boards.append(board.model_copy(update={"current": slug == state.current_board}))
                     continue
                 try:
                     read_path, snapshotted = self._kanban_read_path(db_path)
                     summary = _read_kanban_board_summary(
                         read_path,
-                        slug=board_dir.name,
-                        current=board_dir.name == state.current_board,
-                        claim_ttl_seconds=state.claim_ttl_seconds,
+                        slug=slug,
+                        current=slug == state.current_board,
                         now=self._clock(),
                         resolved=snapshotted,
+                        protected_home=self._paths.root_home,
                     )
                 except (sqlite3.Error, OSError) as exc:
-                    self._kanban_board_errors.append(
-                        f"{board_dir.name}: {_safe_exception_text(exc)}"
-                    )
-                    cached = self._kanban_board_cache.get(board_dir.name)
+                    self._kanban_board_errors.append(f"{slug}: {_safe_exception_text(exc)}")
+                    cached = self._kanban_board_cache.get(slug)
                     if cached is not None:
                         boards.append(
-                            cached.model_copy(
-                                update={"current": board_dir.name == state.current_board}
-                            )
+                            cached.model_copy(update={"current": slug == state.current_board})
                         )
                     continue
-                self._kanban_board_cache[board_dir.name] = summary
+                self._kanban_board_cache[slug] = summary
                 boards.append(summary)
-        return state.model_copy(update={"board_count": len(boards), "boards": boards})
+        return state.model_copy(
+            update={
+                "board_count": len(boards),
+                "archived_board_count": len(archived_slugs),
+                "current_board_archived": state.current_board in archived_slugs
+                and state.current_board not in active_slugs,
+                "boards": boards,
+            }
+        )
+
+    def _with_kanban_artifacts(self, state: KanbanState) -> KanbanState:
+        fields = _read_kanban_dir_depth(self._paths.shared_path("kanban"), self._paths.root_home)
+        return state.model_copy(update=fields)
 
     def _with_kanban_notify(self, state: KanbanState) -> KanbanState:
         """Merge notify-subscription health into the board state.
@@ -3588,8 +5136,8 @@ class Collector:
         """
         db_path = self._paths.shared_path("kanban.db")
         if (
-            not _exists_strict(db_path)
-            or db_path.is_symlink()
+            db_path.is_symlink()
+            or not _exists_strict(db_path)
             or not _path_resolves_under(db_path, self._paths.root_home)
         ):
             return state
@@ -3599,6 +5147,7 @@ class Collector:
                 read_path,
                 known_profiles=self._kanban_notifier_profile_names(),
                 resolved=snapshotted,
+                protected_home=self._paths.root_home,
             )
         )
 
@@ -3617,8 +5166,11 @@ class Collector:
         } | {(run.worker_pid, run.worker_started_at) for run in state.recent_runs}
         pids = sorted({pid for pid, _ in pairs if pid > 0})
         observed = self._process_start_times(pids) if pids else {}
+        epoch = _current_instantiation_epoch() if any("|" in item for _, item in pairs) else ""
         verdicts = {
-            pair: _kanban_worker_identity(pair[0], pair[1], observed, self._pid_exists)
+            pair: _kanban_worker_identity(
+                pair[0], pair[1], observed, self._pid_exists, current_epoch=epoch
+            )
             for pair in pairs
         }
         return self._kanban_with_verdicts(
@@ -3689,20 +5241,10 @@ class Collector:
         """Profile names under the root ``profiles/`` store, or None when the
         store cannot be read safely (orphan detection stays silent rather than
         reporting every stamped subscription orphaned)."""
-        profiles_dir = self._paths.shared_path("profiles")
-        if (
-            profiles_dir.is_symlink()
-            or not _path_resolves_under(profiles_dir, self._paths.root_home)
-            or not profiles_dir.is_dir()
-        ):
+        listing = self._read_named_profiles()
+        if listing is None or listing.truncated:
             return None
-        return frozenset(
-            entry.name
-            for entry in profiles_dir.iterdir()
-            if entry.is_dir()
-            and not entry.is_symlink()
-            and _path_resolves_under(entry, profiles_dir)
-        )
+        return frozenset(path.name for path in listing.live)
 
     def _collect_operations(
         self,
@@ -3724,20 +5266,34 @@ class Collector:
             or ""
         )
         web_ui_stamp = self._read_json_confined(self._paths.shared_path("web-ui-build-stamp.json"))
+        subagent_timeout_count = 0
+        profile_logs = self._paths.profile_path("logs")
+        if _safe_child_path(profile_logs, self._paths.profile_home) and profile_logs.is_dir():
+            with contextlib.suppress(OSError), os.scandir(profile_logs) as entries:
+                for entry in islice(entries, _BOUNDED_SCAN_LIMIT):
+                    if (
+                        entry.name.startswith("subagent-timeout-")
+                        and entry.name.endswith(".log")
+                        and not entry.is_symlink()
+                        and entry.is_file(follow_symlinks=False)
+                    ):
+                        subagent_timeout_count += 1
+        pr_monitors, pr_monitor_scan_incomplete = self._collect_pr_monitors()
         operations = OperationsState(
             dashboard_process_count=dashboard_process_count,
             desktop_build_stamp=stamp_label,
             model_caches=self._collect_model_caches(),
-            pr_monitors=self._collect_pr_monitors(),
+            pr_monitors=pr_monitors,
+            pr_monitor_scan_incomplete=pr_monitor_scan_incomplete,
             web_ui_build_hash=str(web_ui_stamp.get("contentHash") or "")[:12],
             web_ui_built_age_seconds=_iso_age_seconds(
                 str(web_ui_stamp.get("builtAt") or ""), self._clock()
             ),
+            subagent_timeout_log_count=subagent_timeout_count,
         )
         operations = self._with_response_store(operations)
         operations = self._with_verification_evidence(operations)
         operations = self._with_goals(operations)
-        operations = self._with_moa_traces(operations)
         operations = self._with_projects(operations)
         # Two small marker stats that belong with the panel's forensics rows:
         # the PROFILE checkpoint auto-prune marker and the ROOT corrupt
@@ -3759,35 +5315,77 @@ class Collector:
         )
 
     def _with_response_store(self, operations: OperationsState) -> OperationsState:
-        db_path = self._paths.shared_path("response_store.db")
+        """Read PROFILE-scoped ``response_store.db`` (``gateway/platforms/api_server.py:714``)."""
+        db_path = self._paths.profile_path("response_store.db")
         last = self._last_good_by_source.get("operations")
         if not self._present_or_confirmed_absent(
             db_path.name,
-            _exists_strict(db_path),
+            db_path.is_symlink() or _exists_strict(db_path),
             had_last_good=last is not None and last.response_store_present,
         ):
+            self._sqlite_summary_cache.pop(db_path, None)
             return operations
-        if db_path.is_symlink() or not _path_resolves_under(db_path, self._paths.root_home):
+        if db_path.is_symlink() or not _path_resolves_under(db_path, self._paths.profile_home):
             if last is not None and last.response_store_present:
                 raise RuntimeError("response_store.db replaced by unsafe path")
             return operations
-        with _connect_readonly_sqlite(db_path) as conn:
+        update = self._cached_sqlite_summary(db_path, lambda: self._response_store_fields(db_path))
+        return operations.model_copy(update=update)
+
+    def _response_store_fields(self, db_path: Path) -> dict[str, Any]:
+        with _connect_readonly_sqlite(db_path, protected_home=self._paths.root_home) as conn:
             conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
-            return operations.model_copy(
-                update={
-                    "response_store_present": True,
-                    "conversation_count": _table_count_or_zero(conn, "conversations"),
-                    "response_count": _table_count_or_zero(conn, "responses"),
-                    "response_store_size_bytes": _file_size(db_path),
-                }
+            response_id_column = next(
+                (
+                    column
+                    for column in ("response_id", "id")
+                    if _column_exists(conn, "responses", column)
+                ),
+                None,
             )
+            if response_id_column is not None:
+                counts = conn.execute(
+                    f"SELECT SUM({response_id_column} NOT GLOB 'idem:*'), "
+                    f"SUM({response_id_column} GLOB 'idem:*') FROM responses"
+                ).fetchone()
+                response_count, response_idem_count = (int(count or 0) for count in counts)
+            else:
+                response_count = _table_count_or_zero(conn, "responses")
+                response_idem_count = 0
+            if _column_exists(conn, "response_keys", "settled_at"):
+                unsettled_key_count = _count_rows(
+                    conn, "SELECT COUNT(*) FROM response_keys WHERE settled_at IS NULL"
+                )
+            else:
+                unsettled_key_count = _table_count_or_zero(conn, "response_keys")
+            return {
+                "response_store_present": True,
+                "conversation_count": _table_count_or_zero(conn, "conversations"),
+                "response_count": response_count,
+                "response_idem_count": response_idem_count,
+                "response_unsettled_key_count": unsettled_key_count,
+                "response_store_size_bytes": _file_size(db_path),
+            }
+
+    def _cached_sqlite_summary(
+        self, db_path: Path, read: Callable[[], dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Reuse only content-derived aggregates from an unchanged local DB and its sidecars."""
+        signature = _read_db_source_signature(db_path)
+        cached = self._sqlite_summary_cache.get(db_path)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+        fields = read()
+        if _read_db_source_signature(db_path) == signature:
+            self._sqlite_summary_cache[db_path] = (signature, fields)
+        return fields
 
     def _with_verification_evidence(self, operations: OperationsState) -> OperationsState:
         db_path = self._paths.profile_path("verification_evidence.db")
         last = self._last_good_by_source.get("operations")
         if not self._present_or_confirmed_absent(
             db_path.name,
-            _exists_strict(db_path),
+            db_path.is_symlink() or _exists_strict(db_path),
             had_last_good=last is not None and last.verification_db_present,
         ):
             return operations
@@ -3798,10 +5396,14 @@ class Collector:
             if last is not None and last.verification_db_present:
                 raise RuntimeError("verification_evidence.db replaced by unsafe path")
             return operations
-        with _connect_readonly_sqlite(db_path) as conn:
+        with _connect_readonly_sqlite(db_path, protected_home=self._paths.root_home) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
             return _read_verification_evidence(conn, operations)
+
+    def _last_moa_traces(self, operations: OperationsState) -> OperationsState:
+        retained = self._last_source_fields("moa_traces", operations, _MOA_TRACE_FIELDS)
+        return retained.model_copy(update={"moa_trace_scan_status": "unreadable"})
 
     def _with_moa_traces(self, operations: OperationsState) -> OperationsState:
         cfg = self._read_yaml_reporting_stale()
@@ -3814,7 +5416,7 @@ class Collector:
         )
         if not trace_dir.is_absolute():
             trace_dir = self._paths.shared_path(trace_dir_value)
-        last = self._last_good_by_source.get("operations")
+        last = self._last_good_by_source.get("moa_traces")
         had_last_good = last is not None and bool(last.moa_trace_count)
         if not self._present_or_confirmed_absent(
             "MoA trace directory",
@@ -3832,21 +5434,25 @@ class Collector:
             return operations
         # Bounded like the sibling cache scans: the directory is untrusted and
         # listed every refresh.
+        entries = _bounded_directory_paths(trace_dir, _BOUNDED_SCAN_LIMIT)
+        # Reaching the limit leaves completeness unverified without another visit.
+        scan_status = "incomplete" if len(entries) == _BOUNDED_SCAN_LIMIT else "complete"
         traces = [
             path
-            for path in islice(trace_dir.glob("*.jsonl"), _BOUNDED_SCAN_LIMIT)
-            if path.is_file()
-            and not path.is_symlink()
+            for path in entries
+            if path.name.endswith(".jsonl")
+            and _is_regular_file_strict(path)
             and _path_resolves_under(path, self._paths.root_home)
         ]
         if not traces:
-            return operations
+            return operations.model_copy(update={"moa_trace_scan_status": scan_status})
         # A trace deleted after the listing stats as mtime 0 rather than raising.
         newest = max(traces, key=_safe_mtime)
         latest_record = _moa_latest_record_summary(newest, self._log_tail_bytes)
         return operations.model_copy(
             update={
                 "moa_trace_count": len(traces),
+                "moa_trace_scan_status": scan_status,
                 "moa_trace_size_bytes": sum(_file_size(path) for path in traces),
                 "moa_trace_newest_session_id": newest.stem,
                 "moa_trace_newest_mtime": _mtime(newest),
@@ -3860,7 +5466,7 @@ class Collector:
         last = self._last_good_by_source.get("operations")
         if not self._present_or_confirmed_absent(
             db_path.name,
-            _exists_strict(db_path),
+            db_path.is_symlink() or _exists_strict(db_path),
             had_last_good=last is not None and last.projects_db_present,
         ):
             return operations
@@ -3870,7 +5476,7 @@ class Collector:
             if last is not None and last.projects_db_present:
                 raise RuntimeError("projects.db replaced by unsafe path")
             return operations
-        with _connect_readonly_sqlite(db_path) as conn:
+        with _connect_readonly_sqlite(db_path, protected_home=self._paths.root_home) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
             return _read_projects_state(conn, operations, self._paths)
@@ -3892,7 +5498,12 @@ class Collector:
         if readout is None:
             return operations
         db_path = self._paths.profile_path("state.db")
-        update = _state_db_update(readout.state, now=self._clock(), pid_exists=self._pid_exists)
+        update = _state_db_update(
+            readout.state,
+            now=self._clock(),
+            pid_exists=self._pid_exists,
+            process_start_times=self._process_start_times,
+        )
         update["state_db_size_bytes"] = _file_size(db_path)
         update["state_db_wal_size_bytes"] = _file_size(db_path.with_name(f"{db_path.name}-wal"))
         update["delegation_live_log_count"] = _count_delegation_live_logs(
@@ -3926,7 +5537,8 @@ class Collector:
         An absent state.db goes through the absence guard; one made unsafe after
         a good read raises; a table-group error owned by this source re-raises.
         """
-        present = _exists_strict(self._paths.profile_path("state.db"))
+        db_path = self._paths.profile_path("state.db")
+        present = db_path.is_symlink() or _exists_strict(db_path)
         if not self._present_or_confirmed_absent(label, present, had_last_good=had_last_good):
             return None
         readout = self._read_state_db()
@@ -3942,13 +5554,13 @@ class Collector:
 
         Runs on the connection HermesDB already holds for the very same
         state.db, so the WAL is snapshotted once per change instead of twice
-        per tick; the readout is redone only when state.db (or its -wal)
-        changes and is shared by every source in a pass.
+        per tick. Every source shares that pass's readout. Unchanged
+        databases can reuse it when the projection can advance all deadlines.
         """
         db_path = self._paths.profile_path("state.db")
         if (
-            not _exists_strict(db_path)
-            or db_path.is_symlink()
+            db_path.is_symlink()
+            or not _exists_strict(db_path)
             # Confined to profile_home, not root_home: a sibling profile's
             # state.db is still under the root, and this source is
             # profile-scoped. In root mode profile_home is root_home.
@@ -3965,24 +5577,41 @@ class Collector:
                 raise this_pass[1]
             return this_pass[1]
         try:
-            readout = self._db.run_readout(_state_db_readout)
+            now = self._clock()
+            readout = self._db.run_readout(lambda conn: _state_db_readout(conn, now=now))
         except sqlite3.Error as exc:
             self._state_db_pass_readout = (self._collect_pass, exc)
             raise
-        if readout.errors or signature is None:
+        hosted = readout.hosted_rooms
+        has_timed_counts = hosted is not None and hosted.peer_counts_at_read is not None
+        if readout.errors or signature is None or has_timed_counts:
             self._state_db_pass_readout = (self._collect_pass, readout)
         else:
             self._state_db_cache = (signature, readout)
         return readout
 
     def _with_blocked_scripts(self, operations: OperationsState) -> OperationsState:
+        last = self._last_good_by_source.get("blocked_scripts")
+        had_last_good = bool(last is not None and last.blocked_script_count)
         return operations.model_copy(
             update=_read_blocked_scripts(
                 self._paths.shared_path("cache", "blocked-scripts"),
                 self._paths.root_home,
                 now=self._clock(),
+                had_last_good=had_last_good,
             )
         )
+
+    def _cached_pending_created_at(self, path: Path, home: Path) -> float | None:
+        """Signature-cached pending created_at that never caches transient OSError."""
+        try:
+            return self._signature_cached(
+                "pending-created-at",
+                path,
+                lambda: _pending_record_created_at(path, home),
+            )
+        except OSError:
+            return None
 
     def _with_pending_actions(self, operations: OperationsState) -> OperationsState:
         """Staged writes under PROFILE ``pending/`` (``tools/write_approval.py:64-65``).
@@ -3996,16 +5625,24 @@ class Collector:
                 self._paths.profile_path("pending"),
                 self._paths.profile_home,
                 now=self._clock(),
-                created_at=lambda path, home: self._signature_cached(
-                    "pending-created-at",
-                    path,
-                    lambda: _pending_record_created_at(path, home),
-                ),
+                created_at=self._cached_pending_created_at,
             )
         )
 
+    def _cached_journal_mode(self, path: Path) -> tuple[str, str]:
+        """Signature-cached SQLite header probe that never caches transient OSError."""
+        try:
+            return self._signature_cached(
+                "journal-mode",
+                path,
+                lambda: _read_journal_mode(path, raise_io_error=True),
+            )
+        except OSError as exc:
+            return "", exc.strerror or str(exc) or type(exc).__name__
+
     def _collect_disk_usage(self) -> DiskUsageState:
         """Disk & retention readout (``hermes doctor``'s size checks, read-only)."""
+        inventory = self._gguf_inventory()
         return _read_disk_usage(
             root_logs=self._paths.shared_path("logs"),
             root_home=self._paths.root_home,
@@ -4015,10 +5652,22 @@ class Collector:
             now=self._clock(),
             tree_cache=self._tree_size_cache,
             log_samples=self._log_growth_samples,
-            journal_mode=lambda path: self._signature_cached(
-                "journal-mode", path, lambda: _read_journal_mode(path)
-            ),
+            inventory_budget=self._inventory_budget,
+            gguf_models_bytes=inventory.size_bytes,
+            gguf_models_truncated=inventory.truncated,
+            journal_mode=self._cached_journal_mode,
         )
+
+    def _cached_snapshot_manifest(self, snap: Path, home: Path) -> dict[str, Any]:
+        """Signature-cached snapshot manifest that never caches transient OSError."""
+        try:
+            return self._signature_cached(
+                "snapshot-manifest",
+                snap / "manifest.json",
+                lambda: _snapshot_manifest_update(snap, home, strict=True),
+            )
+        except OSError:
+            return {}
 
     def _with_state_snapshots(self, operations: OperationsState) -> OperationsState:
         return operations.model_copy(
@@ -4027,6 +5676,7 @@ class Collector:
                 self._paths.root_home,
                 now=self._clock(),
                 size_cache=self._tree_size_cache,
+                manifest_reader=self._cached_snapshot_manifest,
             )
         )
 
@@ -4055,47 +5705,190 @@ class Collector:
             }
         )
 
-    def _with_hosted_rooms(self, operations: OperationsState) -> OperationsState:
-        """Hosted-room coordination from the ROOT ``shared-state.db``.
+    def _with_hosted_rooms(
+        self, operations: OperationsState, health: _CollectionHealth
+    ) -> OperationsState:
+        """Read selected-profile, shared standalone, and default-imported rooms."""
+        now = self._clock()
+        profile_db = self._paths.profile_path("state.db")
+        root_db = self._paths.shared_path("state.db")
+        errors: list[str] = []
+        primary_fresh = True
+        readout: _StateDbReadout | None = None
+        try:
+            readout = self._state_db_for(
+                "hosted_rooms_state_db",
+                "profile hosted rooms state.db",
+                had_last_good=(
+                    self._hosted_rooms_primary is not None
+                    or (profile_db == root_db and bool(self._hosted_rooms_resolved_pending))
+                ),
+            )
+            self._hosted_rooms_primary = readout.hosted_rooms if readout is not None else None
+        except (OSError, sqlite3.Error, RuntimeError) as exc:
+            primary_fresh = False
+            errors.append(f"profile state.db: {_safe_exception_text(exc)}")
+        primary = (
+            _hosted_rooms_from_raw(self._hosted_rooms_primary, now=now)
+            if self._hosted_rooms_primary is not None
+            else None
+        )
 
-        ROOT-scoped *and* deliberately not the master ``state.db``:
-        ``gateway/hosted_rooms.py:398-414`` resolves the hosted-room database to
-        ``<root>/shared-state.db`` even for a profile gateway, because pointing
-        profile gateways at the session store makes every profile process a
-        long-lived writer on it. Upstream pins that with its own test
-        (``tests/gateway/test_hosted_rooms.py:1344-1364``). The live ``state.db``
-        still carries empty legacy ``hosted_room*`` tables, so reading *that*
-        file would report a dead table as the coordination state. See
-        ``.codex/rules/source-ownership.md``.
+        shared_fresh = True
+        try:
+            self._hosted_rooms_shared = self._read_standalone_hosted_rooms(
+                self._paths.shared_path("shared-state.db"),
+                now=now,
+                include_standalone_ids=profile_db == root_db,
+            )
+        except (OSError, sqlite3.Error, RuntimeError) as exc:
+            shared_fresh = False
+            errors.append(f"shared-state.db: {_safe_exception_text(exc)}")
+        shared = self._hosted_rooms_shared
+        standalone = shared.rooms if shared is not None else None
+        pending = shared.pending if shared is not None else _PendingRoomHandoffs()
+        known_pending_ids = self._hosted_rooms_resolved_pending & pending.room_ids
 
-        Content-free: grants, link catalogs and target URLs, event payloads and
-        actors, revoked-grant scope keys and the ``hosted_room_policy_*``
-        transcript tables are never selected. An absent database is not a
-        failure; one lost or made unsafe after a good read raises so this source
-        keeps its last-good value.
-        """
-        db_path = self._paths.shared_path("shared-state.db")
-        last = self._last_good_by_source.get("hosted_rooms")
+        imported = None
+        if profile_db == root_db:
+            # When the shared store is stale, its standalone rooms still own
+            # their totals. An unbounded set cannot be reconciled safely.
+            standalone_ids = (
+                shared.standalone if not shared_fresh and shared is not None else frozenset()
+            )
+            if standalone_ids is None:
+                primary = self._hosted_rooms_default_projection
+            elif primary_fresh and readout is None:
+                known_pending_ids = frozenset()
+            elif standalone_ids or pending.room_ids:
+                if primary_fresh:
+                    try:
+                        # Use the same target snapshot for totals and evidence
+                        # that a pending room has been copied or retired.
+                        primary, known_pending_ids = self._db.run_readout(
+                            lambda conn: (
+                                _read_hosted_rooms(
+                                    conn, now=now, db_size_bytes=0, exclude_room_ids=standalone_ids
+                                ),
+                                _known_room_handoff_ids(conn, pending.room_ids),
+                            )
+                        )
+                    except (OSError, sqlite3.Error, RuntimeError) as exc:
+                        errors.append(f"handoff projection: {_safe_exception_text(exc)}")
+                        primary = self._hosted_rooms_default_projection
+                else:
+                    primary = self._hosted_rooms_default_projection
+            self._hosted_rooms_default_projection = primary
+        elif shared is not None and shared.handed_off:
+            handed_off = shared.handed_off
+            try:
+                imported, known_pending_ids = self._read_imported_hosted_rooms(
+                    root_db, handed_off, pending_ids=pending.room_ids, now=now
+                )
+                self._hosted_rooms_imported = (handed_off, imported)
+            except (OSError, sqlite3.Error, RuntimeError) as exc:
+                errors.append(f"default state.db: {_safe_exception_text(exc)}")
+                prior = self._hosted_rooms_imported
+                if prior is not None and prior[0] <= handed_off:
+                    imported = prior[1]
+        else:
+            self._hosted_rooms_imported = None
+
+        self._hosted_rooms_resolved_pending = known_pending_ids
+        remaining_pending_ids = pending.room_ids - known_pending_ids
+        if shared is not None and remaining_pending_ids:
+            pending_leases = sum(
+                room_id in remaining_pending_ids and expiry > shared.observed_at
+                for room_id, expiry in pending.lease_expiries
+            )
+            standalone = shared.rooms.model_copy(
+                update={
+                    "driver_active_lease_count": max(
+                        0, shared.rooms.driver_active_lease_count - pending_leases
+                    )
+                }
+            )
+        if errors:
+            health.mark_failed("hosted_rooms", "; ".join(errors))
+        rooms = _merge_hosted_rooms(primary, standalone)
+        all_rooms = _merge_hosted_rooms(rooms, imported).model_copy(
+            update={
+                "pending_handoff_count": len(remaining_pending_ids),
+                "pending_handoff_rooms": [
+                    room
+                    for room_id, room in pending.room_labels
+                    if room_id in remaining_pending_ids
+                ][:MAX_HOSTED_ROOM_LIST],
+            }
+        )
+        return operations.model_copy(update={"hosted_rooms": all_rooms})
+
+    def _read_standalone_hosted_rooms(
+        self, db_path: Path, *, now: float, include_standalone_ids: bool
+    ) -> _StandaloneRoomsReadout | None:
+        had_last_good = self._hosted_rooms_shared is not None
         if not self._present_or_confirmed_absent(
             db_path.name,
-            _exists_strict(db_path),
-            had_last_good=last is not None and last.hosted_rooms.db_present,
+            db_path.is_symlink() or _exists_strict(db_path),
+            had_last_good=had_last_good,
         ):
-            return operations
-        # The symlink test is the load-bearing half: shared_path() can only
-        # resolve outside root_home through a link, and this source is ROOT-scoped
-        # so root_home is the confinement boundary (as in _with_response_store).
+            self._hosted_rooms_shared_cache = None
+            return None
         if db_path.is_symlink() or not _path_resolves_under(db_path, self._paths.root_home):
-            if last is not None and last.hosted_rooms.db_present:
+            if had_last_good:
                 raise RuntimeError("shared-state.db replaced by unsafe path")
-            return operations
-        with _connect_readonly_sqlite(db_path) as conn:
+            return None
+        signature = _read_db_source_signature(db_path)
+        cached = self._hosted_rooms_shared_cache
+        if (
+            cached is not None
+            and cached.signature == signature
+            and cached.include_standalone_ids == include_standalone_ids
+        ):
+            return cached.at(now)
+
+        with _connect_readonly_sqlite(db_path, protected_home=self._paths.root_home) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
-            hosted_rooms = _read_hosted_rooms(
-                conn, now=self._clock(), db_size_bytes=_file_size(db_path)
+            raw = _read_hosted_rooms_readout(
+                conn, now=now, exclude_handoffs=True, retain_peer_expiries=True
             )
-        return operations.model_copy(update={"hosted_rooms": hosted_rooms})
+            readout = _StandaloneRoomsCache(
+                signature=signature,
+                include_standalone_ids=include_standalone_ids,
+                raw=raw,
+                db_size_bytes=_file_size(db_path),
+                handed_off=frozenset() if include_standalone_ids else _read_handoff_room_ids(conn),
+                standalone=_read_standalone_room_ids(conn)
+                if include_standalone_ids
+                else frozenset(),
+                pending=_read_pending_room_handoffs(conn),
+            )
+        if raw.peer_counts_at_read is None and _read_db_source_signature(db_path) == signature:
+            self._hosted_rooms_shared_cache = readout
+        return readout.at(now)
+
+    def _read_imported_hosted_rooms(
+        self, root_db: Path, room_ids: frozenset[str], *, pending_ids: frozenset[str], now: float
+    ) -> tuple[HostedRoomState | None, frozenset[str]]:
+        prior = self._hosted_rooms_imported
+        had_last_good = prior is not None and prior[1] is not None
+        if not self._present_or_confirmed_absent(
+            "default hosted rooms state.db",
+            root_db.is_symlink() or _exists_strict(root_db),
+            had_last_good=had_last_good,
+        ):
+            return None, frozenset()
+        if root_db.is_symlink() or not _path_resolves_under(root_db, self._paths.root_home):
+            if had_last_good:
+                raise RuntimeError("default hosted rooms state.db replaced by unsafe path")
+            return None, frozenset()
+        with _connect_readonly_sqlite(root_db, protected_home=self._paths.root_home) as conn:
+            conn.row_factory = sqlite3.Row
+            return (
+                _read_hosted_rooms(conn, now=now, db_size_bytes=0, imported_room_ids=room_ids),
+                _known_room_handoff_ids(conn, pending_ids),
+            )
 
     def _with_api_runs(self, operations: OperationsState) -> OperationsState:
         """Retained API run reservations from ``runs_idempotency.db``.
@@ -4117,9 +5910,10 @@ class Collector:
         last = self._last_good_by_source.get("api_runs")
         if not self._present_or_confirmed_absent(
             db_path.name,
-            _exists_strict(db_path),
+            db_path.is_symlink() or _exists_strict(db_path),
             had_last_good=last is not None and last.api_runs.db_present,
         ):
+            self._api_run_cache = None
             return operations
         # Confined to profile_home, not root_home: a sibling profile's store is
         # still under the root, and this source is profile-scoped.
@@ -4127,16 +5921,46 @@ class Collector:
             if last is not None and last.api_runs.db_present:
                 raise RuntimeError("runs_idempotency.db replaced by unsafe path")
             return operations
-        with _connect_readonly_sqlite(db_path) as conn:
-            conn.row_factory = sqlite3.Row
-            conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
-            api_runs = _read_api_runs(
-                conn,
-                now=self._clock(),
-                db_size_bytes=_file_size(db_path),
-                pid_exists=self._pid_exists,
+        signature = _read_db_source_signature(db_path)
+        now = self._clock()
+        cached = self._api_run_cache
+        if cached is not None and cached[0] == signature:
+            readout = cached[1]
+        else:
+            with _connect_readonly_sqlite(db_path, protected_home=self._paths.root_home) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+                readout = _read_api_run_readout(conn, now=now, db_size_bytes=_file_size(db_path))
+            # Even when a fresh read is required next time, preserve this bounded
+            # readout so ages and process liveness can advance during a read error.
+            reusable = (
+                readout.retention_epochs is not None
+                and _read_db_source_signature(db_path) == signature
             )
-        return operations.model_copy(update={"api_runs": api_runs})
+            self._api_run_cache = (signature if reusable else None, readout)
+        return self._project_api_runs(operations, readout, now)
+
+    def _last_api_runs(self, operations: OperationsState) -> OperationsState:
+        cached = self._api_run_cache
+        if cached is None:
+            return operations
+        return self._project_api_runs(operations, cached[1], self._clock(), source_failed=True)
+
+    def _project_api_runs(
+        self,
+        operations: OperationsState,
+        readout: _ApiRunReadout,
+        now: float,
+        *,
+        source_failed: bool = False,
+    ) -> OperationsState:
+        return operations.model_copy(
+            update={
+                "api_runs": readout.at(
+                    now, self._pid_exists, self._process_start_times, source_failed=source_failed
+                )
+            }
+        )
 
     def _with_delegation_live(self, operations: OperationsState) -> OperationsState:
         """Live delegation manifests from ``cache/delegation/live/``.
@@ -4185,15 +6009,173 @@ class Collector:
                     receipts_dir,
                     self._paths.profile_home,
                     now=self._clock(),
+                    cache=self._process_receipt_cache,
                 )
             }
         )
 
+    def _with_process_markers(self, operations: OperationsState) -> OperationsState:
+        """Read PROFILE ``telemetry/shared_metrics/process_markers/`` exit markers."""
+        markers_dir = self._paths.profile_path("telemetry", "shared_metrics", "process_markers")
+        return operations.model_copy(
+            update=_read_process_markers(
+                markers_dir,
+                self._paths.profile_home,
+                pid_exists=self._pid_exists,
+                process_start_times=self._process_start_times,
+                read_json=lambda path: self._read_json_reporting_stale(
+                    path, max_bytes=_MAX_TEXT_READ_BYTES
+                ),
+            )
+        )
+
+    def _with_fleet_relay(self, operations: OperationsState) -> OperationsState:
+        """Read ROOT ``bot_relay/``."""
+        return operations.model_copy(
+            update={
+                "fleet_relay": _read_fleet_relay(
+                    root_home=self._paths.shared_path(),
+                    now=self._clock(),
+                )
+            }
+        )
+
+    def _with_fleet_connections(
+        self, operations: OperationsState, home_entries: _DirectoryEntries
+    ) -> OperationsState:
+        fields = _read_fleet_connections(self._paths.shared_path(), home_entries=home_entries)
+        return operations.model_copy(
+            update={"fleet_relay": operations.fleet_relay.model_copy(update=fields)}
+        )
+
+    def _with_bot_live_delivery(self, operations: OperationsState) -> OperationsState:
+        profile_home = self._paths.profile_path()
+        fields = _read_bot_live_delivery(
+            profile_home / "runtime" / "bot_live_delivery", profile_home, now=self._clock()
+        )
+        return operations.model_copy(
+            update={"fleet_relay": operations.fleet_relay.model_copy(update=fields)}
+        )
+
+    def _last_fleet_fields(
+        self, source_name: str, operations: OperationsState, fields: tuple[str, ...]
+    ) -> OperationsState:
+        previous: OperationsState | None = self._last_good_by_source.get(source_name)
+        if previous is None:
+            return operations
+        updates = {name: getattr(previous.fleet_relay, name) for name in fields}
+        return operations.model_copy(
+            update={"fleet_relay": operations.fleet_relay.model_copy(update=updates)}
+        )
+
+    def _gguf_inventory(self) -> GGUFInventory:
+        if self._gguf_inventory_pass[0] != self._collect_pass:
+            inventory = self._gguf_inventory_cache.read(
+                self._paths.shared_path(), self._clock(), self._inventory_budget
+            )
+            self._gguf_inventory_pass = (self._collect_pass, inventory)
+        return self._gguf_inventory_pass[1]
+
+    def _with_local_runtime(self, operations: OperationsState) -> OperationsState:
+        """Read machine-root runtime and models plus ``local_runtime.*`` config."""
+        return operations.model_copy(
+            update={
+                "local_runtime": _read_local_runtime(
+                    self._paths.shared_path(),
+                    cfg=self._read_yaml_cached(),
+                    inventory=self._gguf_inventory(),
+                )
+            }
+        )
+
+    def _with_local_runtime_server(
+        self, operations: OperationsState, *, use_last_good: bool = False
+    ) -> OperationsState:
+        if not use_last_good:
+            root = self._paths.shared_path()
+            path = root / "runtimes" / "llamacpp" / "server.json"
+            if not _safe_child_path(path, root):
+                raise OSError("Local runtime server record path is unsafe")
+            self._last_local_runtime_server = self._signature_cached(
+                "local_runtime_server", path, lambda: _read_local_runtime_server(path, root)
+            )
+        record = self._last_local_runtime_server
+        if record is None:
+            return operations
+        fields = record.live_fields(self._pid_exists, self._process_start_times)
+        return self._overlay_runtime_package_fields(operations, "local_runtime", fields)
+
+    def _with_package_manager(
+        self, operations: OperationsState, install_entries: _DirectoryEntries
+    ) -> OperationsState:
+        """Read root package and backup inventory, and profile sandbox, paste and scratch state."""
+        return operations.model_copy(
+            update={
+                "package_manager": _read_package_manager(
+                    root_home=self._paths.shared_path(),
+                    profile_home=self._paths.profile_path(),
+                    now=self._clock(),
+                    tree_cache=self._tree_size_cache,
+                    budget=self._inventory_budget,
+                    install_entries=install_entries,
+                )
+            }
+        )
+
+    def _with_package_facts(self, operations: OperationsState) -> OperationsState:
+        fields = _read_package_facts(self._paths.shared_path())
+        return self._overlay_runtime_package_fields(operations, "package_manager", fields)
+
+    def _with_pending_pastes(
+        self, operations: OperationsState, *, use_last_good: bool = False
+    ) -> OperationsState:
+        if not use_last_good:
+            home = self._paths.profile_path()
+            path = home / "pastes" / "pending.json"
+            if not _safe_child_path(path, home):
+                raise OSError("Pending paste journal path is unsafe")
+            self._last_pending_pastes = self._signature_cached(
+                "pending_pastes", path, lambda: _read_pending_pastes(path, home)
+            )
+        journal = self._last_pending_pastes
+        if journal is None:
+            return operations
+        return self._overlay_runtime_package_fields(
+            operations, "package_manager", journal.fields_at(self._clock())
+        )
+
+    @staticmethod
+    def _overlay_runtime_package_fields(
+        operations: OperationsState,
+        component: Literal["local_runtime", "package_manager"],
+        fields: Mapping[str, Any],
+    ) -> OperationsState:
+        if not fields:
+            return operations
+        current = getattr(operations, component)
+        updates = {**fields, "present": current.present or any(fields.values())}
+        return operations.model_copy(update={component: current.model_copy(update=updates)})
+
+    def _last_runtime_package_fields(
+        self,
+        source_name: str,
+        operations: OperationsState,
+        component: Literal["local_runtime", "package_manager"],
+        field_names: tuple[str, ...],
+    ) -> OperationsState:
+        previous: OperationsState | None = self._last_good_by_source.get(source_name)
+        if previous is None:
+            return operations
+        last = getattr(previous, component)
+        fields = {name: getattr(last, name) for name in field_names}
+        return self._overlay_runtime_package_fields(operations, component, fields)
+
     def _collect_curator(self) -> CuratorRun:
         # Read the scheduler state and curator config once for the whole pass;
         # both the no-run fallback and the populated run apply the same overlay.
-        scheduler_state = self._read_json_cached(
-            self._paths.profile_path("skills", ".curator_state")
+        scheduler_state = self._read_json_confined(
+            self._paths.profile_path("skills", ".curator_state"),
+            root=self._paths.profile_home,
         )
         curator_cfg = _as_dict(self._read_yaml_reporting_stale().get("curator"))
         stale_days, archive_days, thresholds_customized = _curator_thresholds(curator_cfg)
@@ -4202,7 +6184,10 @@ class Collector:
         # selected profile's library, while the thresholds themselves are the
         # ROOT config's curator overrides — the existing mixed `curator` row.
         hygiene = _skill_curation_hygiene(
-            self._read_json_cached(self._paths.profile_path("skills", ".usage.json")),
+            self._read_json_confined(
+                self._paths.profile_path("skills", ".usage.json"),
+                root=self._paths.profile_home,
+            ),
             now=self._clock(),
             stale_after_days=stale_days,
             archive_after_days=archive_days,
@@ -4233,7 +6218,7 @@ class Collector:
         # escapes the Hermes home, matching the cron/checkpoint readers.
         newest_named = heapq.nlargest(
             _CURATOR_RUN_STAT_LIMIT,
-            islice(curator_dir.iterdir(), _CURATOR_RUN_LIST_LIMIT),
+            _bounded_directory_paths(curator_dir, _CURATOR_RUN_LIST_LIMIT),
             key=lambda p: p.name,
         )
         run_dirs = sorted(
@@ -4284,8 +6269,8 @@ class Collector:
                 tool_calls_total=_coerce_int(counts.get("tool_calls_total")),
                 tool_call_counts=tool_call_counts,
                 state_transitions=state_transitions,
-                llm_summary=str(data.get("llm_summary") or ""),
-                llm_error=str(data.get("llm_error") or ""),
+                llm_summary=_redact_secret_text(str(data.get("llm_summary") or "")[:4096])[:1000],
+                llm_error=_excerpt(data.get("llm_error") or "", 400),
             ),
             scheduler_state,
             curator_cfg,
@@ -4301,18 +6286,23 @@ class Collector:
         ``O_EXCL`` claim taken over after an hour) — so they are PROFILE-scoped.
         """
         skills = self._paths.profile_path("skills")
-        root = self._paths.root_home
+        root = self._paths.profile_home
         suppressed = skills / ".curator_suppressed"
         ledger = skills / ".curator_ledger.jsonl"
         claim = skills / ".locks" / "curator-run"
         for path in (suppressed, ledger, claim):
             if not _safe_or_absent_child_path(path, root):
                 raise RuntimeError(f"unsafe curator file: {path.name}")
+        strict_reader = (
+            _read_text_capped_strict
+            if self._text_reader is _read_text_capped
+            else self._text_reader
+        )
         suppressed_count = (
             self._signature_cached(
                 "curator_suppressed",
                 suppressed,
-                lambda: _suppressed_count(self._text_reader(suppressed, root)),
+                lambda: _suppressed_count(strict_reader(suppressed, root)),
             )
             if _exists_strict(suppressed)
             else 0
@@ -4329,10 +6319,16 @@ class Collector:
         )
         claim_pid: int | None = None
         claim_age: float | None = None
+        claim_held = False
         claim_present = _exists_strict(claim)
         if claim_present:
-            claim_pid = _claim_pid(self._text_reader(claim, root)[:32])
             claim_age = _age_seconds(_mtime(claim), self._clock())
+            claim_pid, claim_held = _read_run_claim(
+                strict_reader(claim, root)[:4096],
+                age=claim_age,
+                pid_exists=self._pid_exists,
+                process_start_times=self._process_start_times,
+            )
         return current.model_copy(
             update={
                 "suppressed_count": suppressed_count,
@@ -4341,28 +6337,38 @@ class Collector:
                 "run_claim_present": claim_present,
                 "run_claim_pid": claim_pid,
                 "run_claim_age_seconds": claim_age,
-                "run_claim_live": (
-                    claim_pid is not None
-                    and claim_age is not None
-                    and claim_age <= _CURATOR_CLAIM_STALE_SECONDS
-                    and self._process_alive(claim_pid)
-                ),
+                "run_claim_live": claim_held,
             }
         )
 
     def _collect_model_caches(self) -> list[ModelCacheSummary]:
-        cache_names = [
+        root_cache_names = [
             "models_dev_cache.json",
             "provider_models_cache.json",
             "ollama_cloud_models_cache.json",
         ]
+        profile_cache_names = [
+            "model_catalog.json",
+            "endpoint_model_metadata.json",
+            "image_token_costs.json",
+            "nous_recommended_cache.json",
+        ]
         summaries = []
-        for cache_name in cache_names:
-            path = self._paths.shared_path(cache_name)
+        candidates: list[tuple[str, Path, Path]] = [
+            (name, self._paths.shared_path(name), self._paths.root_home)
+            for name in root_cache_names
+        ]
+        candidates.extend(
+            (name, self._paths.profile_path("cache", name), self._paths.profile_home)
+            for name in profile_cache_names
+        )
+        for cache_name, path, home in candidates:
+            if not _safe_child_path(path, home):
+                continue
             data = self._read_json_cached(path)
             if not data and not path.exists():
                 continue
-            provider_count, model_count = _model_cache_counts(data)
+            provider_count, model_count = _model_cache_counts(data, cache_name=cache_name)
             summaries.append(
                 ModelCacheSummary(
                     name=cache_name,
@@ -4374,31 +6380,40 @@ class Collector:
             )
         return summaries
 
-    def _collect_pr_monitors(self) -> list[PRMonitorSummary]:
+    def _collect_pr_monitors(self) -> tuple[list[PRMonitorSummary], bool]:
         base = self._paths.shared_path()
-        # The agent writes PR-monitor state under several naming families: flat
-        # hyphen/underscore files and per-repo files inside pr-monitor/pr_monitor
-        # subdirs. Read them all; sorted+dict-keyed paths keep the scan stable.
-        paths = sorted(
-            {
-                path
-                for pattern in (
-                    "pr-monitor-*.json",
-                    "pr_monitor_*.json",
-                    "pr-monitor/*.json",
-                    "pr_monitor/*.json",
-                    # hermes-agent >= 0.21 keeps PR-monitor state here, next to
-                    # a .bak and a .lock sibling that the *.json glob excludes.
-                    "cron/state/pr_monitor*.json",
-                )
-                for path in base.glob(pattern)
-                if path.is_file() and not path.is_symlink() and _path_resolves_under(path, base)
-            }
+        # Scan each Agent storage directory once, including the two flat
+        # naming families. Apply the visit limit before checking filenames.
+        locations = (
+            (base, ("pr-monitor-", "pr_monitor_")),
+            (base / "pr-monitor", ("",)),
+            (base / "pr_monitor", ("",)),
+            (base / "cron" / "state", ("pr_monitor",)),
         )
+        paths: list[Path] = []
+        incomplete = False
+        for directory, prefixes in locations:
+            if not _path_resolves_under(directory, base):
+                continue
+            try:
+                entries = _bounded_directory_paths(directory, _BOUNDED_SCAN_LIMIT)
+                incomplete |= len(entries) == _BOUNDED_SCAN_LIMIT
+                paths.extend(
+                    path
+                    for path in entries
+                    if path.name.startswith(prefixes)
+                    and path.name.endswith(".json")
+                    and _is_regular_file_strict(path)
+                    and _path_resolves_under(path, base)
+                )
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except PermissionError:
+                incomplete = True
         # Collapse the same repo (seen across families) to its newest state;
         # files without a repo stay distinct, keyed by filename.
         deduped: dict[str, PRMonitorSummary] = {}
-        for path in paths:
+        for path in sorted(paths):
             data = self._read_json_cached(path)
             if not data:
                 continue
@@ -4407,15 +6422,61 @@ class Collector:
             existing = deduped.get(key)
             if existing is None or summary.checked_at > existing.checked_at:
                 deduped[key] = summary
-        return sorted(deduped.values(), key=lambda s: (s.repo, s.filename))
+        return sorted(deduped.values(), key=lambda s: (s.repo, s.filename)), incomplete
+
+    def _profile_memory_listing(
+        self, memories_dir: Path, root: Path
+    ) -> tuple[list[str], list[str]]:
+        key = (self._collect_pass, memories_dir)
+        if self._memory_listing_pass != key:
+            self._memory_listing = _scan_memory_dir(memories_dir, root=root)
+            self._memory_listing_pass = key
+        return self._memory_listing
+
+    def _count_plugin_idle_tasks(self, plugin_data: Path, profile_home: Path) -> int:
+        previous = self._plugin_idle_task_cache
+        counts: dict[Path, tuple[tuple[int, int, int], int]] = {}
+        if _safe_child_path(plugin_data, profile_home) and plugin_data.is_dir():
+            with os.scandir(plugin_data) as plugins:
+                for plugin in islice(plugins, _PLUGIN_DIR_ENTRY_LIMIT):
+                    if not plugin.is_dir(follow_symlinks=False):
+                        continue
+                    idle_dir = Path(plugin.path) / "idle-tasks"
+                    if not _safe_child_path(idle_dir, plugin_data):
+                        continue
+                    try:
+                        info = idle_dir.lstat()
+                    except FileNotFoundError:
+                        continue
+                    if not S_ISDIR(info.st_mode):
+                        continue
+                    signature = (info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+                    cached = previous.get(idle_dir)
+                    if cached is not None and cached[0] == signature:
+                        counts[idle_dir] = cached
+                        continue
+                    try:
+                        with os.scandir(idle_dir) as items:
+                            count = sum(
+                                not item.name.startswith(".")
+                                and item.name.endswith(".json")
+                                and item.is_file(follow_symlinks=False)
+                                for item in islice(items, _PLUGIN_DIR_ENTRY_LIMIT)
+                            )
+                    except FileNotFoundError:
+                        continue
+                    counts[idle_dir] = (signature, count)
+        self._plugin_idle_task_cache = counts
+        return sum(count for _signature, count in counts.values())
 
     def _collect_skills_memory(self) -> SkillsMemory:
         categories: set[str] = set()
         skills: list[SkillInfo] = []
         skills_dir = self._paths.profile_path("skills")
+        profile_home = self._paths.profile_home
 
         # Build skill list from actual directory structure (authoritative)
-        for entry in _skill_entries(skills_dir):
+        for entry in _skill_entries(skills_dir, root=profile_home):
             if entry.category:
                 categories.add(entry.category)
             # The description lookup joins its first argument as a relative
@@ -4424,25 +6485,33 @@ class Collector:
             skills.append(SkillInfo(name=entry.name, category=entry.category, description=desc))
 
         mem_dir = self._paths.profile_path("memories")
-        mem_count = len(_memory_file_names(mem_dir))
+        memory_files, _ = self._profile_memory_listing(mem_dir, profile_home)
 
-        auth_data = self._read_json_cached(self._paths.shared_path("auth.json"))
+        auth_data = self._read_json_confined(self._paths.shared_path("auth.json"))
         cfg = self._read_yaml_reporting_stale()
         boot_md = self._paths.shared_path("BOOT.md")
+        boot_safe = _safe_child_path(boot_md, self._paths.root_home)
         providers = self._collect_providers(auth_data)
         plugins, plugin_scan_truncated = self._collect_plugins(cfg)
+        plugins_cfg = _as_dict(cfg.get("plugins"))
+        check_hours = _coerce_finite_float_or_none(plugins_cfg.get("auto_update_check_hours"))
+        plugin_data_dir = self._paths.profile_path("plugin-data")
         return SkillsMemory(
             skill_count=len(skills),
             skill_categories=len(categories),
-            memory_file_count=mem_count,
+            memory_file_count=len(memory_files),
             providers=providers,
             credential_pools=self._collect_credential_pools(auth_data),
             hooks=self._collect_hooks(),
             plugins=plugins,
             plugin_scan_truncated=plugin_scan_truncated,
+            plugin_auto_apply=plugins_cfg.get("auto_apply") is True,
+            plugin_auto_update_check_hours=check_hours,
+            plugin_isolation=_printable_capped(plugins_cfg.get("isolation"), 32),
+            plugin_idle_task_count=self._count_plugin_idle_tasks(plugin_data_dir, profile_home),
             mcp_servers=self._collect_mcp_servers(cfg),
-            boot_md_present=boot_md.exists(),
-            boot_md_mtime=_mtime(boot_md),
+            boot_md_present=boot_safe and boot_md.exists(),
+            boot_md_mtime=_mtime(boot_md) if boot_safe else None,
             skills=skills,
         )
 
@@ -4488,25 +6557,53 @@ class Collector:
         memory_cfg = _as_dict(cfg.get("memory"))
         memories_dir = self._paths.profile_path("memories")
         soul_path = self._paths.profile_path("SOUL.md")
-        root = self._paths.root_home
+        root = self._paths.profile_home
 
-        memory_files = _memory_file_names(memories_dir)
+        memory_files, drift_backups = self._profile_memory_listing(memories_dir, root)
         memory_md = memories_dir / "MEMORY.md"
         user_md = memories_dir / "USER.md"
         learning_summary = _learning_summary(
             self._paths.profile_path("skills"),
-            self._read_json_cached(self._paths.profile_path("skills", ".usage.json")),
+            self._read_json_confined(self._paths.profile_path("skills", ".usage.json"), root=root),
             frontmatter=self._cached_frontmatter,
+            root=root,
         )
+        raw_mem_limit = _coerce_int(memory_cfg.get("memory_char_limit"))
+        raw_user_limit = _coerce_int(memory_cfg.get("user_char_limit"))
+        provider = str(memory_cfg.get("provider") or "").strip()
+        disabled_plugins = plugin_name_set(_as_dict(cfg.get("plugins")).get("disabled"))
+        provider_disabled = bool(
+            provider and (provider in disabled_plugins or f"memory/{provider}" in disabled_plugins)
+        )
+        provider_migration_failures = 0
+        if (
+            provider
+            and "\x00" not in provider
+            and PurePath(provider).name == provider
+            and provider not in {".", ".."}
+        ):
+            failed_marker = self._paths.profile_path("cache", f"left-core-{provider}.failed")
+            if _safe_capped_file(failed_marker, root):
+                with contextlib.suppress(OSError):
+                    stamp = _read_text_capped_strict(failed_marker, root).lstrip("\ufeff").strip()
+                    provider_migration_failures = _coerce_int(stamp) if stamp.isdecimal() else 1
 
         return MemoryOverview(
-            provider=str(memory_cfg.get("provider") or ""),
+            provider=provider,
             memory_file_count=len(memory_files),
             memory_word_count=self._cached_word_count(memory_md, root),
             user_word_count=self._cached_word_count(user_md, root),
-            soul_size_bytes=_file_size(soul_path),
+            memory_char_count=self._cached_char_count(memory_md, root),
+            user_char_count=self._cached_char_count(user_md, root),
+            memory_char_limit=raw_mem_limit if raw_mem_limit > 0 else 2200,
+            user_char_limit=raw_user_limit if raw_user_limit > 0 else 1375,
+            soul_size_bytes=_file_size(soul_path) if _safe_child_path(soul_path, root) else 0,
             soul_excerpt=self._cached_soul_excerpt(soul_path, root),
             memory_files=memory_files,
+            drift_backup_count=len(drift_backups),
+            drift_backup_files=drift_backups[:10],
+            provider_disabled=provider_disabled,
+            provider_migration_failures=provider_migration_failures,
             skill_usage_count=learning_summary["used"],
             learned_skill_count=learning_summary["learned"],
             pinned_skill_count=learning_summary["pinned"],
@@ -4523,7 +6620,7 @@ class Collector:
             return []
 
         hooks: list[HookInfo] = []
-        for hook_dir in sorted(hooks_dir.iterdir()):
+        for hook_dir in sorted(_bounded_directory_paths(hooks_dir, _BOUNDED_SCAN_LIMIT)):
             if not hook_dir.is_dir():
                 continue
             manifest_path = hook_dir / "HOOK.yaml"
@@ -4559,14 +6656,14 @@ class Collector:
         accepts a symlinked ``plugin.json`` — a symlinked manifest is refused.
         """
         plugins_dir = self._paths.shared_path("plugins")
-        if not plugins_dir.is_dir():
+        if not _safe_child_path(plugins_dir, self._paths.root_home) or not plugins_dir.is_dir():
             return [], False
 
         plugins_cfg = _as_dict(cfg.get("plugins"))
         enabled = plugin_name_set(plugins_cfg.get("enabled"))
         disabled = plugin_name_set(plugins_cfg.get("disabled"))
-        # One file keyed by manifest name: read once per pass however many plugins
-        # were found, because a per-plugin read would be N opens of the same bytes.
+        disabled_by_update = plugin_name_set(plugins_cfg.get("disabled_by_update"))
+        # One file keyed by dir name (or legacy manifest name): read once per pass.
         install_metadata = self._read_install_metadata(plugins_dir)
 
         found, truncated = self._scan_plugin_dirs(plugins_dir)
@@ -4578,20 +6675,81 @@ class Collector:
                 plugins_dir,
                 enabled=enabled,
                 disabled=disabled,
+                disabled_by_update=disabled_by_update,
                 install_metadata=install_metadata,
             )
             for plugin_dir, prefix, choice in found
         ]
         return plugins, truncated
 
-    def _with_desktop_plugins(self, current: SkillsMemory) -> SkillsMemory:
+    def _with_desktop_plugins(
+        self, current: SkillsMemory, health: _CollectionHealth
+    ) -> SkillsMemory:
         """Add the root app-extension inventory without coupling its health to skills."""
-        plugins, truncated = self._collect_desktop_plugins()
+        try:
+            self._desktop_plugin_scan = scan_desktop_plugins(
+                self._paths.shared_path("desktop-plugins"),
+                self._paths.root_home,
+                previous=self._desktop_plugin_scan.plugins,
+            )
+        except (OSError, RuntimeError) as exc:
+            health.mark_failed("desktop_plugins", _safe_exception_text(exc))
+        else:
+            if self._desktop_plugin_scan.metadata_error:
+                health.mark_failed("desktop_plugins", self._desktop_plugin_scan.metadata_error)
+
+        path = self._paths.shared_path("desktop-installed-apps.json")
+        try:
+            if not _safe_or_absent_child_path(path, self._paths.root_home):
+                raise RuntimeError("desktop installed-app registry is unsafe")
+            self._desktop_installed_app_count = self._signature_cached(
+                "desktop_installed_app_count",
+                path,
+                lambda: read_desktop_installed_app_count(path, self._paths.root_home),
+            )
+        except (OSError, RuntimeError) as exc:
+            health.mark_failed("desktop_plugins", _safe_exception_text(exc))
+
         return current.model_copy(
             update={
-                "desktop_plugins": plugins,
-                "desktop_plugin_scan_truncated": truncated,
+                "desktop_plugins": list(self._desktop_plugin_scan.plugins.values()),
+                "desktop_plugin_scan_truncated": self._desktop_plugin_scan.truncated,
+                "desktop_installed_app_count": self._desktop_installed_app_count,
             }
+        )
+
+    def _with_plugin_updates(
+        self, current: SkillsMemory, health: _CollectionHealth
+    ) -> SkillsMemory:
+        """Read PROFILE update checks against the installs in the same home."""
+
+        def read_results(path: Path) -> JsonObjectList:
+            rows = self._read_json_list_cached(path)
+            if self._file_cache.last_read_failed(path):
+                # Cached results can still be checked against freshly read installs.
+                health.mark_failed("plugin_updates", "Plugin check results are unreadable")
+            return rows
+
+        return current.model_copy(
+            update=_read_plugin_update_checks(
+                self._paths.profile_path(),
+                now=self._clock(),
+                read_json_list=read_results,
+                read_install_metadata=lambda: self._read_install_metadata(
+                    self._paths.profile_path("plugins"), root=self._paths.profile_home
+                ),
+                pid_exists=self._pid_exists,
+            )
+        )
+
+    def _with_default_plugins(self, current: SkillsMemory) -> SkillsMemory:
+        """Read ROOT ``cache/default-plugins.*`` preflight status."""
+        return current.model_copy(
+            update=_read_default_plugins_preflight(
+                self._paths.shared_path(),
+                lambda path: self._read_json_reporting_stale(path, max_bytes=_MAX_TEXT_READ_BYTES),
+                pid_exists=self._pid_exists,
+            )
         )
 
     def _with_skills_hub(self, current: SkillsMemory) -> SkillsMemory:
@@ -4603,7 +6761,7 @@ class Collector:
         quarantined directories. Names inside the lock are not surfaced.
         """
         hub = self._paths.profile_path("skills", ".hub")
-        root = self._paths.root_home
+        root = self._paths.profile_home
         lock = hub / "lock.json"
         quarantine = hub / "quarantine"
         for path in (lock, quarantine):
@@ -4619,7 +6777,7 @@ class Collector:
         if _exists_strict(quarantine) and quarantine.is_dir():
             quarantined = sum(
                 1
-                for entry in islice(quarantine.iterdir(), _HUB_QUARANTINE_LIST_LIMIT)
+                for entry in _bounded_directory_paths(quarantine, _HUB_QUARANTINE_LIST_LIMIT)
                 if entry.is_dir() and not entry.is_symlink()
             )
         return current.model_copy(
@@ -4639,9 +6797,9 @@ class Collector:
         legacy = self._paths.profile_path("pairing")
         modern = self._paths.profile_path("platforms", "pairing")
         for path in (legacy, modern):
-            if not _safe_or_absent_child_path(path, self._paths.root_home):
+            if not _safe_or_absent_child_path(path, self._paths.profile_home):
                 raise RuntimeError(f"unsafe pairing directory: {path.name}")
-        if _exists_strict(legacy) and legacy.is_dir() and any(islice(legacy.iterdir(), 1)):
+        if _exists_strict(legacy) and legacy.is_dir() and _bounded_directory_paths(legacy, 1):
             return legacy
         return modern
 
@@ -4652,7 +6810,7 @@ class Collector:
             return current.model_copy(update={"pairing_platforms": []})
         files = {
             entry.name
-            for entry in islice(directory.iterdir(), _PAIRING_DIR_ENTRY_LIMIT)
+            for entry in _bounded_directory_paths(directory, _PAIRING_DIR_ENTRY_LIMIT)
             if entry.is_file() and not entry.is_symlink()
         }
         now = self._clock()
@@ -4670,7 +6828,7 @@ class Collector:
     def _with_webhook_subscriptions(self, current: IntegrationsState) -> IntegrationsState:
         """Route names and enabled counts (``hermes_cli/webhook.py:18-35``, PROFILE)."""
         path = self._paths.profile_path("webhook_subscriptions.json")
-        if not _safe_or_absent_child_path(path, self._paths.root_home):
+        if not _safe_or_absent_child_path(path, self._paths.profile_home):
             raise RuntimeError("unsafe webhook_subscriptions.json")
         present = _exists_strict(path)
         subscriptions = self._read_json_reporting_stale(path) if present else {}
@@ -4686,7 +6844,19 @@ class Collector:
         The readout is reused until the db or its WAL changes.
         """
         path = self._paths.profile_path("telemetry", "shared_metrics", "metrics.sqlite3")
-        if not _safe_or_absent_child_path(path, self._paths.root_home):
+        last_metrics = self._last_good_by_source.get("shared_metrics")
+        had_metrics = bool(last_metrics is not None and last_metrics.shared_metrics_present)
+        if not self._present_or_confirmed_absent(
+            path.name,
+            path.is_symlink() or _exists_strict(path),
+            had_last_good=had_metrics,
+        ):
+            self._shared_metrics_cache = None
+            empty = IntegrationsState()
+            return current.model_copy(
+                update={name: getattr(empty, name) for name in _SHARED_METRICS_FIELDS}
+            )
+        if not _safe_or_absent_child_path(path, self._paths.profile_home):
             raise RuntimeError("unsafe shared metrics database")
         if not _exists_strict(path):
             self._shared_metrics_cache = None
@@ -4699,7 +6869,7 @@ class Collector:
         if cached is not None and signature is not None and cached[0] == signature:
             readout = cached[1]
         else:
-            with _connect_readonly_sqlite(path) as conn:
+            with _connect_readonly_sqlite(path, protected_home=self._paths.root_home) as conn:
                 readout = shared_metrics_readout(conn)
             self._shared_metrics_cache = (signature, readout) if signature is not None else None
         return current.model_copy(update={"shared_metrics_present": True, **readout})
@@ -4710,7 +6880,7 @@ class Collector:
         holds = []
         for name in RATE_LIMIT_NAMES:
             path = self._paths.profile_path("rate_limits", f"{name}.json")
-            if not _safe_or_absent_child_path(path, self._paths.root_home):
+            if not _safe_or_absent_child_path(path, self._paths.profile_home):
                 raise RuntimeError(f"unsafe rate limit file: {path.name}")
             if not _exists_strict(path):
                 continue
@@ -4719,11 +6889,65 @@ class Collector:
                 holds.append(hold)
         return current.model_copy(update={"rate_limit_holds": holds})
 
+    def _with_shell_hook_allowlist(self, current: IntegrationsState) -> IntegrationsState:
+        profile_alias = self._configured_home
+        if self._paths.profile_name is not None:
+            profile_alias = profile_alias / "profiles" / self._paths.profile_name
+        allow_present, allow_count, allow_drift = _read_shell_hooks_allowlist(
+            self._paths.profile_path("shell-hooks-allowlist.json"),
+            self._paths.profile_home,
+            profile_alias=profile_alias,
+        )
+        return current.model_copy(
+            update={
+                "shell_hook_allowlist_present": allow_present,
+                "shell_hook_allowlist_count": allow_count,
+                "shell_hook_mtime_drift_count": allow_drift,
+            }
+        )
+
+    def _with_vault_status(self, current: IntegrationsState) -> IntegrationsState:
+        vault_present, vault_storage, vault_safe = _read_vault_status(
+            self._paths.profile_path("vault"), self._paths.profile_home
+        )
+        return current.model_copy(
+            update={
+                "vault_present": vault_present,
+                "vault_key_storage": vault_storage,
+                "vault_key_mode_safe": vault_safe,
+            }
+        )
+
+    def _with_mcp_event_subscriptions(self, current: IntegrationsState) -> IntegrationsState:
+        sub_count, sub_expired, sub_renewal_due = _read_mcp_event_subscriptions(
+            self._paths.profile_path("mcp_event_subscriptions.json"),
+            self._paths.profile_home,
+            now=self._clock(),
+        )
+        return current.model_copy(
+            update={
+                "mcp_event_subscription_count": sub_count,
+                "mcp_event_subscription_expired_count": sub_expired,
+                "mcp_event_subscription_renewal_due_count": sub_renewal_due,
+            }
+        )
+
+    def _with_telegram_flood_cooldowns(self, current: IntegrationsState) -> IntegrationsState:
+        tg_active, tg_max_rem = _read_telegram_flood_cooldowns(
+            self._paths.profile_path(), now=self._clock()
+        )
+        return current.model_copy(
+            update={
+                "telegram_flood_active_count": tg_active,
+                "telegram_flood_max_remaining_seconds": tg_max_rem,
+            }
+        )
+
     def _with_plugin_catalog(self, current: SkillsMemory) -> SkillsMemory:
         """Flag catalog drift, catalog removals and unmanaged installs.
 
-        Upstream compares an installed plugin's ``.hermes-catalog.json`` sha
-        with the live catalog's pin (``plugins_cmd_catalog.py:277-291``) and
+        Upstream compares the install receipt's peeled sha and certified pin
+        with the live catalog's pin (``plugins_cmd_catalog.py:181-186``) and
         blocks installs whose name/catalog name/repo is on the kill list
         (``plugin_catalog.py:198-211``, ``plugins_cmd_catalog.py:96-103``). The
         live catalog reaches disk through ``cache/plugin-catalog.json``
@@ -4745,6 +6969,7 @@ class Collector:
                 update={
                     "plugin_catalog_cache_present": False,
                     "plugin_catalog_cache_usable": False,
+                    "plugin_catalog_cache_stale": False,
                     "plugin_catalog_cache_age_seconds": None,
                     "plugin_catalog_update_count": 0,
                     "plugin_catalog_removed_count": 0,
@@ -4752,29 +6977,58 @@ class Collector:
             )
         if cache_path.is_symlink() or not _path_resolves_under(cache_path, self._paths.root_home):
             raise RuntimeError(f"unsafe plugin catalog cache: {cache_path.name}")
-        parsed = parse_catalog_cache(self._read_json_cached(cache_path))
-        if parsed is None:
+        sig = _file_signature(cache_path)
+        raw_catalog = self._read_json_reporting_stale(
+            cache_path, max_bytes=PLUGIN_CATALOG_MAX_BYTES
+        )
+        cached_catalog = self._plugin_catalog_cache
+        if cached_catalog is not None and sig is not None and cached_catalog[0] == sig:
+            indexed = cached_catalog[1]
+        else:
+            parsed = parse_catalog_cache(raw_catalog)
+            indexed = (
+                None if parsed is None else (parsed[0], RemovedCatalogIndex.from_rows(parsed[1]))
+            )
+            if sig is not None:
+                self._plugin_catalog_cache = (sig, indexed)
+        cache_age = self._file_age_seconds(cache_path)
+        if indexed is None:
             # Present but unusable: keep the discovered plugins unevaluated and
             # make the panel say so instead of claiming a match.
             return current.model_copy(
                 update={
                     "plugin_catalog_cache_present": True,
                     "plugin_catalog_cache_usable": False,
-                    "plugin_catalog_cache_age_seconds": self._file_age_seconds(cache_path),
+                    "plugin_catalog_cache_stale": False,
+                    "plugin_catalog_cache_age_seconds": cache_age,
                     "plugin_catalog_update_count": 0,
                     "plugin_catalog_removed_count": 0,
                 }
             )
-        entries, removed = parsed
+        entries, removed_index = indexed
+        # Upstream drops offline entries past 24h while keeping cached removals
+        # as a permanent kill list (hermes_cli/plugin_catalog.py:42-43,390-392).
+        fetched_epoch = _iso_to_epoch(raw_catalog.get("fetched_at")) if raw_catalog else None
+        if fetched_epoch is None and raw_catalog:
+            fetched_num = _coerce_float(raw_catalog.get("fetched_at"))
+            if fetched_num > 0:
+                fetched_epoch = fetched_num
+        effective_age = (
+            _age_seconds(fetched_epoch, self._clock()) if fetched_epoch is not None else cache_age
+        )
+        cache_stale = effective_age is not None and effective_age > LIVE_CATALOG_MAX_STALE_SECONDS
+        effective_entries = {} if cache_stale else entries
         plugins = [
-            self._flag_plugin_with_catalog(plugin, entries, removed) for plugin in current.plugins
+            self._flag_plugin_with_catalog(plugin, effective_entries, removed_index)
+            for plugin in current.plugins
         ]
         return current.model_copy(
             update={
                 "plugins": plugins,
                 "plugin_catalog_cache_present": True,
                 "plugin_catalog_cache_usable": True,
-                "plugin_catalog_cache_age_seconds": self._file_age_seconds(cache_path),
+                "plugin_catalog_cache_stale": cache_stale,
+                "plugin_catalog_cache_age_seconds": cache_age,
                 "plugin_catalog_update_count": sum(
                     1 for plugin in plugins if plugin.catalog_update_available
                 ),
@@ -4788,13 +7042,11 @@ class Collector:
         self,
         plugin: PluginInfo,
         entries: dict[str, CatalogCacheEntry],
-        removed: list[RemovedCatalogEntry],
+        removed_index: RemovedCatalogIndex,
     ) -> PluginInfo:
         entry = entries.get(plugin.catalog_name) if plugin.catalog_name else None
-        update = catalog_update_available(plugin.catalog_sha, entry)
-        match = removed_catalog_match(
-            plugin.name, plugin.catalog_name, plugin.catalog_repo, removed=removed
-        )
+        update = catalog_update_available(plugin.catalog_sha, plugin.catalog_pin, entry)
+        match = removed_index.match(plugin.name, plugin.catalog_name, plugin.catalog_repo)
         if not update and match is None:
             return plugin
         return plugin.model_copy(
@@ -4803,13 +7055,6 @@ class Collector:
                 "catalog_removed": match is not None,
                 "catalog_removed_reason": match.reason if match else "",
             }
-        )
-
-    def _collect_desktop_plugins(self) -> tuple[list[DesktopPluginInfo], bool]:
-        """Read the app-level root defined by desktop-plugins-root.ts:1-38."""
-        return read_desktop_plugins(
-            self._paths.shared_path("desktop-plugins"),
-            self._paths.root_home,
         )
 
     def _scan_plugin_dirs(self, base: Path) -> tuple[list[tuple[Path, str, ManifestChoice]], bool]:
@@ -4826,11 +7071,15 @@ class Collector:
 
         def walk(scan: Path, prefix: str, depth: int) -> None:
             nonlocal truncated
-            entries = sorted(islice(scan.iterdir(), _PLUGIN_DIR_ENTRY_LIMIT + 1))
+            entries = sorted(_bounded_directory_paths(scan, _PLUGIN_DIR_ENTRY_LIMIT + 1))
             if len(entries) > _PLUGIN_DIR_ENTRY_LIMIT:
                 truncated = True
             for child in entries[:_PLUGIN_DIR_ENTRY_LIMIT]:
-                if not child.is_dir():
+                if (
+                    not child.is_dir()
+                    or child.name.startswith("__")
+                    or child.name in FOREIGN_HARNESS_DIRS
+                ):
                     continue
                 choice = choose_manifest(self._plugin_manifest_names(child, base))
                 if choice is not None:
@@ -4872,6 +7121,7 @@ class Collector:
         *,
         enabled: frozenset[str],
         disabled: frozenset[str],
+        disabled_by_update: frozenset[str] = frozenset(),
         install_metadata: JsonMapping,
     ) -> PluginInfo:
         """Build one plugin's record from its winning manifest and its sidecars."""
@@ -4906,8 +7156,8 @@ class Collector:
             requires = ""
         else:
             name = str(raw.get("name") or plugin_dir.name)
-            version = str(raw.get("version") or "")
-            description = str(raw.get("description") or "")
+            version = _excerpt(raw.get("version") or "", 64)
+            description = _excerpt(raw.get("description") or "", 200)
             kind = resolve_plugin_kind(
                 raw.get("kind"),
                 self._plugin_init_source(plugin_dir),
@@ -4920,8 +7170,21 @@ class Collector:
             hooks = raw.get("provides_hooks") or raw.get("hooks") or []
 
         gate = gate_plugin(key=key, name=name, kind=kind, enabled=enabled, disabled=disabled)
-        install = install_provenance(install_metadata.get(name))
-        catalog = self._read_catalog_sidecar(plugin_dir, base)
+        # The installer publishes only directly beneath plugins/. Catalog
+        # review belongs to that exact directory's receipt, never a name the
+        # plugin manifest chose or a file copied from its tree.
+        directory_receipt = None
+        install_entry = None
+        if plugin_dir.parent == base and not plugin_dir.is_symlink():
+            directory_receipt = install_metadata.get(plugin_dir.name)
+            # Older receipts keyed by manifest name can still supply the install
+            # source and revision without borrowing a reviewed catalog identity.
+            install_entry = (
+                directory_receipt if directory_receipt is not None else install_metadata.get(name)
+            )
+        install = install_provenance(install_entry)
+        catalog = catalog_provenance_from_install(directory_receipt)
+        names_set = {candidate for candidate in (key, name, plugin_dir.name) if candidate}
         dashboard_path = plugin_dir / "dashboard" / "manifest.json"
         dashboard_manifest = (
             self._read_json_confined(dashboard_path)
@@ -4935,6 +7198,8 @@ class Collector:
             source="user",
             activation=gate.activation,
             activation_reason=gate.reason,
+            in_both_lists=gate.in_both_lists,
+            disabled_by_update=bool(names_set & disabled_by_update),
             kind=kind,
             manifest_key=key,
             manifest_file=choice.filename,
@@ -4951,6 +7216,7 @@ class Collector:
             catalog_name=catalog.name if catalog else "",
             catalog_repo=catalog.repo if catalog else "",
             catalog_sha=catalog.sha if catalog else "",
+            catalog_pin=catalog.pin if catalog else None,
             catalog_tier=catalog.tier if catalog else "",
             catalog_installed_at=catalog.installed_at if catalog else "",
         )
@@ -4969,7 +7235,7 @@ class Collector:
             manifest_shadowed=list(choice.shadowed),
         )
 
-    def _read_install_metadata(self, plugins_dir: Path) -> JsonMapping:
+    def _read_install_metadata(self, plugins_dir: Path, *, root: Path | None = None) -> JsonMapping:
         """``plugins/.install-metadata.json`` — one read per pass, keyed by name.
 
         Upstream raises ``PluginOperationError`` on a copy it cannot parse
@@ -4978,17 +7244,13 @@ class Collector:
         only to annotate that panel, and "no provenance recorded" is the truthful
         reading of a file hermesd cannot parse.
         """
+        confinement = root if root is not None else self._paths.root_home
+        if not _safe_child_path(plugins_dir, confinement):
+            return {}
         path = plugins_dir / INSTALL_METADATA_NAME
         if not _exists_strict(path) or not _safe_capped_file(path, plugins_dir):
             return {}
-        return self._read_json_confined(path)
-
-    def _read_catalog_sidecar(self, plugin_dir: Path, base: Path) -> CatalogProvenance | None:
-        """``<plugin_dir>/.hermes-catalog.json``, or None for a non-catalog install."""
-        path = plugin_dir / CATALOG_SIDECAR_NAME
-        if not _exists_strict(path) or not _safe_capped_file(path, base):
-            return None
-        return catalog_provenance(self._read_json_confined(path))
+        return self._read_json_confined(path, root=confinement)
 
     def _plugin_init_source(self, plugin_dir: Path) -> str:
         """Text of a plugin's ``__init__.py``, for import-free kind detection.
@@ -5041,18 +7303,173 @@ class Collector:
             not _safe_child_path(checkpoints_dir, self._paths.profile_home)
             or not checkpoints_dir.is_dir()
         ):
+            self._checkpoint_v2_counts.clear()
+            self._checkpoint_v2_refs_cache = None
             return []
 
+        prior_by_id = {
+            cp.repo_id: cp for cp in (self._last_good_by_source.get("checkpoints") or ())
+        }
         checkpoints: list[CheckpointInfo] = []
-        for repo_dir in sorted(checkpoints_dir.iterdir()):
+        seen_ids: set[str] = set()
+
+        # v2 shared store: checkpoints/store/ with refs/hermes/<hash16> and projects/<hash16>.json
+        store_dir = checkpoints_dir / "store"
+        if (
+            not store_dir.is_symlink()
+            and store_dir.is_dir()
+            and _path_resolves_under(store_dir, self._paths.profile_home)
+        ):
+            checkpoints.extend(self._collect_checkpoints_v2(store_dir, prior_by_id))
+            seen_ids.update(cp.repo_id for cp in checkpoints)
+        else:
+            self._checkpoint_v2_counts.clear()
+            self._checkpoint_v2_refs_cache = None
+
+        # Legacy v1 per-workdir bare repos directly under checkpoints/<hash16>/
+        for repo_dir in sorted(_bounded_directory_paths(checkpoints_dir, _BOUNDED_SCAN_LIMIT)):
             if repo_dir.is_symlink() or not repo_dir.is_dir():
                 continue
-            checkpoints.append(self._summarize_checkpoint(repo_dir))
+            if repo_dir.name == "store" or repo_dir.name.startswith(("legacy-", ".")):
+                continue
+            if repo_dir.name in seen_ids:
+                continue
+            try:
+                checkpoints.append(self._summarize_checkpoint(repo_dir))
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                self._checkpoint_errors.append(f"{repo_dir.name}: {_safe_exception_text(exc)}")
+                cached = prior_by_id.get(repo_dir.name)
+                if cached is not None:
+                    checkpoints.append(cached)
         return checkpoints
+
+    def _collect_checkpoints_v2(
+        self, store_dir: Path, prior_by_id: Mapping[str, CheckpointInfo]
+    ) -> list[CheckpointInfo]:
+        """Enumerate per-project checkpoint refs inside a v2 shared git store."""
+        gc_marker = store_dir / ".gc-pending"
+        gc_pending = (
+            _safe_child_path(gc_marker, store_dir)
+            and _exists_strict(gc_marker)
+            and gc_marker.is_file()
+        )
+        project_meta: dict[str, dict[str, Any]] = {}
+        projects_dir = store_dir / "projects"
+        if (
+            not projects_dir.is_symlink()
+            and projects_dir.is_dir()
+            and _path_resolves_under(projects_dir, store_dir)
+        ):
+            with contextlib.suppress(OSError):
+                for entry in sorted(_bounded_directory_paths(projects_dir, _BOUNDED_SCAN_LIMIT)):
+                    if (
+                        entry.suffix != ".json"
+                        or entry.is_symlink()
+                        or not entry.is_file()
+                        or not _is_safe_checkpoint_hash(entry.stem)
+                        or not _path_resolves_under(entry, projects_dir)
+                    ):
+                        continue
+                    data = self._read_json_confined(entry, root=self._paths.profile_home)
+                    if data:
+                        project_meta[entry.stem] = data
+        signature = _confined_git_signature(store_dir)
+        cached_refs = self._checkpoint_v2_refs_cache
+        if not any(entry[0] == "HEAD" for entry in signature):
+            if cached_refs is not None:
+                raise OSError("Checkpoint store HEAD is missing")
+            refs = {}
+        elif cached_refs is not None and cached_refs[0] == signature:
+            refs = cached_refs[1]
+        else:
+            refs = _git_v2_project_refs(store_dir)
+            self._checkpoint_v2_refs_cache = (signature, refs)
+        store_stat = store_dir.stat()
+        history = (
+            store_stat.st_dev,
+            store_stat.st_ino,
+            _file_signature(store_dir / "shallow"),
+            _file_signature(store_dir / "info" / "grafts"),
+        )
+        if history != self._checkpoint_v2_history:
+            self._checkpoint_v2_counts.clear()
+            self._checkpoint_v2_history = history
+        hash_ids = sorted(refs.keys() | project_meta.keys())[:_BOUNDED_SCAN_LIMIT]
+        active_oids = {tip.oid for tip in refs.values()}
+        self._checkpoint_v2_counts = {
+            oid: count for oid, count in self._checkpoint_v2_counts.items() if oid in active_oids
+        }
+        if (
+            cached_refs is not None
+            and cached_refs[0] == signature
+            and any(
+                (tip := refs.get(hash_id)) is not None and tip.oid not in self._checkpoint_v2_counts
+                for hash_id in hash_ids
+            )
+        ):
+            # A retried history read can spawn Git even with cached refs.
+            _validate_confined_git_contents(store_dir)
+        results: list[CheckpointInfo] = []
+        for hash_id in hash_ids:
+            try:
+                results.append(
+                    self._summarize_checkpoint_v2(
+                        store_dir,
+                        hash_id,
+                        project_meta.get(hash_id) or {},
+                        refs.get(hash_id),
+                        gc_pending=gc_pending,
+                    )
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                self._checkpoint_errors.append(f"{hash_id}: {_safe_exception_text(exc)}")
+                cached = prior_by_id.get(hash_id)
+                if cached is not None:
+                    results.append(cached)
+        return results
+
+    def _summarize_checkpoint_v2(
+        self,
+        store_dir: Path,
+        hash_id: str,
+        meta: Mapping[str, Any],
+        tip: GitCheckpointRef | None,
+        *,
+        gc_pending: bool,
+    ) -> CheckpointInfo:
+        raw_workdir = str(meta.get("workdir") or "").strip()
+        workdir = _printable_capped(_redact_secret_text(raw_workdir[:4096]), 256)
+        commit_count = 0
+        last_checkpoint_at = None
+        last_reason = ""
+        if tip is not None:
+            cached_count = self._checkpoint_v2_counts.get(tip.oid)
+            if cached_count is None:
+                cached_count = _git_checkpoint_count(store_dir, tip.oid)
+                self._checkpoint_v2_counts[tip.oid] = cached_count
+            commit_count = cached_count
+            last_checkpoint_at = tip.timestamp
+            last_reason = tip.reason
+        if last_checkpoint_at is None:
+            last_touch = _coerce_float(meta.get("last_touch"))
+            if last_touch > 0:
+                last_checkpoint_at = last_touch
+        workdir_name = Path(workdir).name if workdir else ""
+        return CheckpointInfo(
+            repo_id=hash_id,
+            workdir=workdir,
+            workdir_name=workdir_name,
+            commit_count=commit_count,
+            last_reason=_excerpt(last_reason, 200),
+            last_checkpoint_at=last_checkpoint_at,
+            storage_version=2,
+            gc_pending=gc_pending,
+        )
 
     def _summarize_checkpoint(self, repo_dir: Path) -> CheckpointInfo:
         workdir_file = repo_dir / "HERMES_WORKDIR"
-        workdir = _read_text_capped(workdir_file, repo_dir).strip()
+        raw_workdir = _read_text_capped(workdir_file, repo_dir).strip()
+        workdir = _printable_capped(_redact_secret_text(raw_workdir[:4096]), 256)
         commit_count, last_checkpoint_at, last_reason = self._checkpoint_summary(repo_dir)
         workdir_name = Path(workdir).name if workdir else ""
         return CheckpointInfo(
@@ -5060,15 +7477,23 @@ class Collector:
             workdir=workdir,
             workdir_name=workdir_name,
             commit_count=commit_count,
-            last_reason=last_reason,
+            last_reason=_excerpt(last_reason, 200),
             last_checkpoint_at=last_checkpoint_at,
         )
 
     def _checkpoint_summary(self, repo_dir: Path) -> tuple[int, float | None, str]:
-        # Two git subprocesses per repo per tick dominate a collect pass; the
-        # answer only changes when the repo's refs change.
+        # A shallow fetch or graft can change the ancestry of an unchanged ref.
         key = str(repo_dir)
-        signature = _git_ref_signature(repo_dir)
+        head_path = repo_dir / "HEAD"
+        if head_path.is_symlink():
+            raise OSError(f"Refusing to inspect symlinked checkpoint HEAD: {head_path}")
+        if not _exists_strict(head_path):
+            return 0, None, ""
+        signature = (
+            _git_ref_signature(repo_dir),
+            _file_signature(repo_dir / "shallow"),
+            _file_signature(repo_dir / "info" / "grafts"),
+        )
         cached = self._checkpoint_summary_cache.get(key)
         if cached is not None and cached[0] == signature:
             return cached[1]
@@ -5079,13 +7504,16 @@ class Collector:
     def _read_skill_description(self, category: str, name: str) -> str:
         """Read the description from a skill's SKILL.md frontmatter."""
         skills_dir = self._paths.profile_path("skills")
+        profile_home = self._paths.profile_home
+        if not _safe_child_path(skills_dir, profile_home):
+            return ""
         # ``category`` may be empty (flat skill) or a nested relative path;
         # see _skill_entries for the enumeration rules.
         skill_md = skills_dir / category / name / "SKILL.md"
         return self._signature_cached(
             "skill_desc",
             skill_md,
-            lambda: _skill_description(skill_md, skills_dir),
+            lambda: _skill_description(skill_md, profile_home),
         )
 
     def _collect_providers(self, data: dict[str, Any]) -> list[ProviderInfo]:
@@ -5212,6 +7640,42 @@ class Collector:
                 profile,
             ),
             (
+                "managed.worker",
+                self._paths.profile_path("logs", "managed-worker.log"),
+                _LOG_TAIL_LINES,
+                profile,
+            ),
+            (
+                "backend.migration",
+                self._paths.profile_path("logs", "backend-migration.log"),
+                _LOG_TAIL_LINES,
+                profile,
+            ),
+            (
+                "default.plugins",
+                self._paths.shared_path("logs", "default-plugins.log"),
+                _LOG_TAIL_LINES,
+                root,
+            ),
+            (
+                "llama.server",
+                self._paths.shared_path("logs", "llama-server.log"),
+                _LOG_TAIL_LINES,
+                root,
+            ),
+            (
+                "desktop.update",
+                self._paths.shared_path("logs", "desktop-update-handoff.log"),
+                _LOG_TAIL_LINES,
+                root,
+            ),
+            (
+                "gateway.stdout",
+                self._paths.shared_path("logs", "gateway.stdout.log"),
+                _LOG_TAIL_LINES,
+                root,
+            ),
+            (
                 "mcp.stderr",
                 self._paths.shared_path("logs", "mcp-stderr.log"),
                 _LOG_TAIL_LINES,
@@ -5225,6 +7689,10 @@ class Collector:
                 root,
             ),
         ]
+        launch_home, _ = self._gateway_launch_home()
+        tool_calls_log = launch_home / "logs" / "tool_calls.log"
+        if _safe_child_path(tool_calls_log, launch_home):
+            stream_specs.append(("tool.calls", tool_calls_log, _LOG_TAIL_LINES, root))
         streams = [
             self._tail_log_stream(name, path, max_lines, scope)
             for name, path, max_lines, scope in stream_specs
@@ -5275,21 +7743,70 @@ class Collector:
         return logs.model_copy(update={"health": health})
 
     def _collect_profiles(self) -> ProfilesState:
-        profiles_dir = self._paths.shared_path("profiles")
-        if (
-            profiles_dir.is_symlink()
-            or not _path_resolves_under(profiles_dir, self._paths.root_home)
-            or not profiles_dir.is_dir()
-        ):
+        listing = self._read_named_profiles()
+        if listing is None:
             return ProfilesState()
-        profiles = [
-            self._summarize_profile(profile_dir.name, profile_dir)
-            for profile_dir in sorted(profiles_dir.iterdir())
-            if profile_dir.is_dir()
-            and not profile_dir.is_symlink()
-            and _path_resolves_under(profile_dir, profiles_dir)
-        ]
-        return ProfilesState(profile_count=len(profiles), profiles=profiles)
+        profiles = [self._summarize_profile(path.name, path) for path in listing.live]
+        return ProfilesState(
+            profile_count=len(profiles),
+            profiles=profiles,
+            deleted_tombstone_count=listing.deleted_count,
+            incomplete_delete_profiles=list(listing.incomplete),
+        )
+
+    def _read_named_profiles(self) -> _ProfileDirectoryReadout | None:
+        previous = self._profile_directory_readout
+        if previous is not None and previous[0] == self._collect_pass:
+            return previous[1]
+        listing = self._scan_named_profiles()
+        self._profile_directory_readout = (self._collect_pass, listing)
+        return listing
+
+    def _scan_named_profiles(self) -> _ProfileDirectoryReadout | None:
+        profiles_dir = self._paths.shared_path("profiles")
+        if not _safe_child_path(profiles_dir, self._paths.root_home) or not profiles_dir.is_dir():
+            return None
+        entries = sorted(_bounded_directory_paths(profiles_dir, _BOUNDED_SCAN_LIMIT + 1))
+        directories = {
+            entry.name: entry
+            for entry in entries[:_BOUNDED_SCAN_LIMIT]
+            if _named_profile_id(entry.name)
+            and _safe_child_path(entry, profiles_dir)
+            and entry.is_dir()
+        }
+        identified = {name for name, path in directories.items() if _has_profile_identity(path)}
+        tombstones: set[str] = set()
+        incomplete: list[str] = []
+        deleted_dir = profiles_dir / ".deleted"
+        if deleted_dir.is_symlink():
+            raise RuntimeError("profile tombstone directory became unsafe")
+        if _safe_child_path(deleted_dir, profiles_dir) and deleted_dir.is_dir():
+            names = {
+                entry.name for entry in _bounded_directory_paths(deleted_dir, _BOUNDED_SCAN_LIMIT)
+            }
+            # Check every discovered dir's own tombstone even when the deleted
+            # roster exceeded its scan limit.
+            for name in sorted(names | directories.keys()):
+                if not _named_profile_id(name):
+                    continue
+                marker = deleted_dir / name
+                if not _safe_child_path(marker, deleted_dir) or not marker.is_file():
+                    continue
+                tombstones.add(name)
+                with _open_regular_file(marker) as handle:
+                    content = handle.read(64).strip().lower()
+                if (
+                    content == b"incomplete"
+                    or name in identified
+                    or (name in directories and content != b"deleted")
+                ):
+                    incomplete.append(name)
+        return _ProfileDirectoryReadout(
+            tuple(directories[name] for name in sorted(identified - tombstones)),
+            len(tombstones),
+            tuple(incomplete),
+            len(entries) > _BOUNDED_SCAN_LIMIT,
+        )
 
     def _collect_runtime_status(
         self, gateway: GatewayState, sessions: list[SessionInfo]
@@ -5316,6 +7833,8 @@ class Collector:
         logs_path = profile_home / "logs"
         skills_path = profile_home / "skills"
         soul_path = profile_home / "SOUL.md"
+        config_path = profile_home / "config.yaml"
+        env_path = profile_home / ".env"
         db_safe = _safe_child_path(db_path, profile_home)
         logs_safe = _safe_child_path(logs_path, profile_home)
         skills_safe = _safe_child_path(skills_path, profile_home)
@@ -5330,15 +7849,21 @@ class Collector:
         ):
             raise RuntimeError(f"profile {name} contains an unsafe replacement path")
         session_count = self._profile_session_count(name, db_path) if db_safe else 0
+        profile_yaml = profile_home / "profile.yaml"
+        meta: JsonMapping = {}
+        if _safe_capped_file(profile_yaml, profile_home):
+            meta = self._file_cache.read_yaml_mapping(profile_yaml)
         return ProfileSummary(
             name=name,
+            display_name=_excerpt(meta.get("display_name") or "", 120),
+            description=_excerpt(meta.get("description") or "", 200),
             session_count=session_count,
             latest_log_mtime=_latest_log_mtime(logs_path) if logs_safe else None,
             skill_count=_count_skills(skills_path) if skills_safe else 0,
             db_size_bytes=_file_size(db_path) if db_safe else 0,
             soul_excerpt=(self._cached_soul_excerpt(soul_path, profile_home) if soul_safe else ""),
-            config_present=(profile_home / "config.yaml").exists(),
-            env_present=(profile_home / ".env").exists(),
+            config_present=config_path.is_symlink() or config_path.is_file(),
+            env_present=env_path.is_symlink() or env_path.is_file(),
         )
 
     def _with_profile_credentials(self, current: ProfilesState) -> ProfilesState:
@@ -5392,7 +7917,13 @@ class Collector:
             return cached[1]
         if cached is not None and signature is None:
             return cached[1]
-        db = self._db_factory(db_path)
+        db = (
+            self._custom_db_factory(db_path)
+            if self._custom_db_factory is not None
+            else HermesDB(
+                db_path, allowed_root=db_path.parent, protected_home=self._paths.root_home
+            )
+        )
         try:
             session_count = db.read_session_count()
             if getattr(db, "last_read_session_count_stale", False):
@@ -5407,42 +7938,64 @@ class Collector:
     ) -> LogStream:
         key = str(path)
         # Each stream is confined to the home that owns it: a profile log that
-        # resolves elsewhere under the root is outside the profile's scope.
+        # resolves elsewhere under the root is outside the profile's scope, and
+        # an in-home symlink (e.g. logs/agent.log -> ../.env) must be refused.
         home = self._paths.profile_home if scope is SourceScope.PROFILE else self._paths.root_home
-        if not _path_resolves_under(path, home) or not path.exists():
+        if not _safe_child_path(path, home):
             return LogStream(
                 name=name, path=path.name, scope=scope, lines=self._log_cache.get(key, [])
             )
-        size_bytes = _file_size(path)
-        mtime = _mtime(path)
+        try:
+            st = path.stat()
+        except OSError:
+            self._log_stream_cache.pop(key, None)
+            return LogStream(
+                name=name, path=path.name, scope=scope, lines=self._log_cache.get(key, [])
+            )
+        size_bytes = st.st_size
+        mtime = st.st_mtime
+        sig = (st.st_mtime_ns, size_bytes, st.st_ino)
         cached_stream = self._log_stream_cache.get(key)
-        if (
-            cached_stream is not None
-            and mtime is not None
-            and cached_stream[0] == mtime
-            and cached_stream[1] == size_bytes
-        ):
-            return cached_stream[2]
+        if cached_stream is not None and cached_stream[0] == sig:
+            return cached_stream[1]
+        if size_bytes == 0:
+            stream = LogStream(
+                name=name,
+                path=path.name,
+                scope=scope,
+                size_bytes=0,
+                mtime=mtime,
+                lines=self._log_cache.get(key, []),
+            )
+            self._log_stream_cache[key] = (sig, stream)
+            return stream
         try:
             text = _read_tail_text(path, self._log_tail_bytes)
-            lines = [line[:_MAX_LOG_LINE_CHARS] for line in text.strip().splitlines()[-max_lines:]]
+            lines = text.strip().splitlines()[-max_lines:]
             result = []
-            for line in lines:
-                match = _LOG_LINE_PATTERN.match(line)
+            for raw_line in lines:
+                match = _LOG_LINE_PATTERN.match(raw_line)
                 if match:
                     ts = match.group(1).split()[-1]
-                    message = _redact_secret_text(match.group(4).strip())
+                    # Redact before capping so a credential crossing the line cap
+                    # cannot survive as a truncated prefix.
+                    message = _redact_secret_text(match.group(4).strip()[:4096])[
+                        :_MAX_LOG_LINE_CHARS
+                    ]
                     result.append(
                         LogLine(
                             timestamp=ts,
-                            component=match.group(2).strip(),
+                            component=match.group(2).strip()[:120],
                             level=match.group(3),
                             session_id=_extract_session_id(message),
                             message=message,
                         )
                     )
-                elif line.strip():
-                    result.append(LogLine(message=_redact_secret_text(line.strip())))
+                elif raw_line.strip():
+                    redacted_line = _redact_secret_text(raw_line.strip()[:4096])[
+                        :_MAX_LOG_LINE_CHARS
+                    ]
+                    result.append(LogLine(message=redacted_line))
             if result:
                 self._log_cache[key] = result
             stream = LogStream(
@@ -5453,7 +8006,7 @@ class Collector:
                 mtime=mtime,
                 lines=result if result else self._log_cache.get(key, []),
             )
-            self._log_stream_cache[key] = (mtime, size_bytes, stream)
+            self._log_stream_cache[key] = (sig, stream)
             return stream
         except OSError:
             return LogStream(
@@ -5486,7 +8039,7 @@ class Collector:
             if cached is not None:
                 return cached[1]
             return "", False, "", None
-        output_signature: tuple[str, int, int] | tuple[str, float | None]
+        output_signature: _FileSignature | tuple[str, float | None]
         output_signature = _file_signature(latest) or (latest.name, _mtime(latest))
         if cached is not None and cached[0] == output_signature:
             return cached[1]
@@ -5514,15 +8067,12 @@ class Collector:
         self._cron_excerpt_cache[cache_key] = (actual_signature, redacted)
         return redacted
 
-    def _collect_version_behind(self) -> int:
-        """Commits behind upstream from ``.update_check``.
-
-        The single reader for both ``GatewayState.updates_behind`` and
-        ``DashboardState.version_behind``: the gateway copy exists only when
-        gateway_state.json does, so the panels fall back to this one.
-        """
-        data = self._read_json_cached(self._paths.shared_path(".update_check"))
-        return _coerce_int(data.get("behind"))
+    def _with_version_check(self, gateway: GatewayState) -> GatewayState:
+        """Refresh version evidence independently when the runtime read fails."""
+        version, status = self._collect_hermes_version_and_source_check(
+            launch_home=self._gateway_launch_home()[0]
+        )
+        return gateway.model_copy(update={"hermes_version": version, **status})
 
     def _collect_skin(self) -> str:
         cfg = self._read_yaml_reporting_stale()
@@ -5541,7 +8091,9 @@ class Collector:
             self._closed = True
             for _source, snapshot in self._kanban_snapshots.items():
                 if snapshot[2] is not None:
-                    snapshot[2].cleanup()
+                    with contextlib.suppress(OSError):
+                        snapshot[2].cleanup()
             self._kanban_snapshots.clear()
-            clear_snapshot_cache()
+            with contextlib.suppress(OSError):
+                clear_snapshot_cache()
             self._db.close()

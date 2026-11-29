@@ -262,6 +262,12 @@ def test_collect_response_store_count_error_preserves_last_good(
     def _locked(conn: sqlite3.Connection, table_name: str) -> int:
         raise sqlite3.OperationalError("database is locked")
 
+    writer = sqlite3.connect(db_path)
+    try:
+        writer.execute("INSERT INTO responses VALUES ('r4')")
+        writer.commit()
+    finally:
+        writer.close()
     monkeypatch.setattr(sqlite_util_module, "_table_count", _locked)
     second = c.collect()
 

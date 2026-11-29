@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -14,6 +15,9 @@ CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
 CI_WORKFLOW_NAME = "CI"
 CI_GATE_NAME = "CI gate"
 _SHA_PATTERN = re.compile(r"[0-9a-f]{40}", re.IGNORECASE)
+_TRANSIENT_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
+_API_MAX_ATTEMPTS = 3
+_API_RETRY_DELAY_SECONDS = 1.0
 
 ApiGet = Callable[[str, dict[str, str] | None], object]
 
@@ -168,6 +172,7 @@ def _validate_gate_job(
     value: object,
     *,
     run_id: int,
+    run_attempt: int,
     repository_sha: str,
 ) -> None:
     response = _object(value, "workflow jobs response")
@@ -188,6 +193,7 @@ def _validate_gate_job(
     gate = gates[0]
     if (
         gate.get("run_id") != run_id
+        or gate.get("run_attempt") != run_attempt
         or gate.get("head_sha") != repository_sha
         or gate.get("workflow_name") != CI_WORKFLOW_NAME
     ):
@@ -239,19 +245,30 @@ def verify_release_eligibility(
         f"{repo_path}/actions/runs/{run_id}/attempts/{attempt}/jobs",
         {"per_page": "100"},
     )
-    _validate_gate_job(jobs, run_id=run_id, repository_sha=release_sha)
+    _validate_gate_job(jobs, run_id=run_id, run_attempt=attempt, repository_sha=release_sha)
     return EligibilityEvidence(main_sha, run_id, attempt)
 
 
 class GitHubApi:
     """Small authenticated reader for the GitHub REST API."""
 
-    def __init__(self, base_url: str, token: str) -> None:
-        self._base_url = base_url.rstrip("/")
+    def __init__(
+        self,
+        base_url: str,
+        token: str,
+        *,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        normalized = base_url.rstrip("/")
+        parsed = urllib.parse.urlsplit(normalized)
+        if parsed.scheme != "https" or not parsed.netloc:
+            raise EligibilityError(f"GitHub API URL must use https: {base_url!r}")
+        self._base_url = normalized
         self._token = token
+        self._sleep = sleep
 
     def get(self, path: str, params: dict[str, str] | None = None) -> object:
-        """Return one decoded GitHub REST response."""
+        """Return one decoded GitHub REST response, retrying transient failures."""
         query = f"?{urllib.parse.urlencode(params)}" if params else ""
         request = urllib.request.Request(
             f"{self._base_url}{path}{query}",
@@ -262,16 +279,27 @@ class GitHubApi:
                 "X-GitHub-Api-Version": "2022-11-28",
             },
         )
-        try:
-            with urllib.request.urlopen(request, timeout=30) as response:
-                return json.load(response)
-        except urllib.error.HTTPError as exc:
-            exc.close()
-            raise EligibilityError(f"GitHub API returned HTTP {exc.code} for {path}") from exc
-        except urllib.error.URLError as exc:
-            raise EligibilityError(f"GitHub API request failed for {path}: {exc.reason}") from exc
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-            raise EligibilityError(f"GitHub API returned invalid JSON for {path}") from exc
+        for attempt in range(1, _API_MAX_ATTEMPTS + 1):
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    return json.load(response)
+            except urllib.error.HTTPError as exc:
+                code = exc.code
+                exc.close()
+                if code in _TRANSIENT_HTTP_CODES and attempt < _API_MAX_ATTEMPTS:
+                    self._sleep(_API_RETRY_DELAY_SECONDS * attempt)
+                    continue
+                raise EligibilityError(f"GitHub API returned HTTP {code} for {path}") from exc
+            except urllib.error.URLError as exc:
+                if attempt < _API_MAX_ATTEMPTS:
+                    self._sleep(_API_RETRY_DELAY_SECONDS * attempt)
+                    continue
+                raise EligibilityError(
+                    f"GitHub API request failed for {path}: {exc.reason}"
+                ) from exc
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise EligibilityError(f"GitHub API returned invalid JSON for {path}") from exc
+        raise EligibilityError(f"GitHub API request failed for {path}")  # pragma: no cover
 
 
 def main() -> int:
