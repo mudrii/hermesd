@@ -629,7 +629,7 @@ def test_bdd_operations_helpers_cover_error_eviction_and_boundary_paths(
     boards = home / "kanban" / "boards"
     boards.mkdir(parents=True)
     (boards / "linked-board").symlink_to(outside)
-    dbs = ops_collect._read_databases(home, home)
+    dbs = ops_collect._read_databases(home, ops_collect._read_journal_mode)
     assert all("linked-board" not in d.name for d in dbs)
 
 

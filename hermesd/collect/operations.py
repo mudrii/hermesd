@@ -1477,22 +1477,23 @@ _WAL_WARN_BYTES = 50 * _MIB
 _DISK_WALK_MIN_INTERVAL_SECONDS = 300.0
 _DISK_WALKS_PER_PASS = 3
 _SQLITE_HEADER_MAGIC = b"SQLite format 3\x00"
-# The per-home databases doctor lists (``_QUICK_STATE_FILES`` ending in .db,
-# ``hermes_cli/backup.py:1121-1132``, via ``doctor_platform.py:39-45``).
-_KNOWN_DATABASES = (
-    "state.db",
+_CRON_DATABASES = (
     "cron/executions.db",
     "cron/deliveries.db",
     "cron/notepad.db",
+)
+# Hermes shares Kanban and standalone rooms across the install. Hermesd
+# observes default Cron separately from any selected profile's own Cron DBs.
+_ROOT_DATABASES = ("shared-state.db", "kanban.db", *_CRON_DATABASES)
+_PROFILE_DATABASES = (
+    "state.db",
     "gateway/discord_message_recovery.db",
     "projects.db",
     "response_store.db",
     "runs_idempotency.db",
-    "shared-state.db",
     "telemetry/shared_metrics/metrics.sqlite3",
     "memory_store.db",
     "verification_evidence.db",
-    "kanban.db",
 )
 
 # name -> [(observed-at, size)], oldest first.
@@ -1605,18 +1606,38 @@ def _wal_verdict(size: int) -> str:
 
 
 def _read_databases(
-    home: Path, journal_mode: Callable[[Path], tuple[str, str]]
+    root_home: Path,
+    journal_mode: Callable[[Path], tuple[str, str]],
+    *,
+    profile_home: Path | None = None,
 ) -> list[DatabaseJournal]:
-    candidates = [(name, home / name) for name in _KNOWN_DATABASES]
-    boards = home / "kanban" / "boards"
-    if _safe_child_path(boards, home) and boards.is_dir():
+    selected_home = profile_home or root_home
+    candidates = [(name, selected_home / name, selected_home) for name in _PROFILE_DATABASES]
+    candidates.extend((name, root_home / name, root_home) for name in _ROOT_DATABASES)
+    if selected_home != root_home:
+        profile_label = selected_home.relative_to(root_home).as_posix()
+        candidates.extend(
+            (f"{profile_label}/{name}", selected_home / name, selected_home)
+            for name in _CRON_DATABASES
+        )
+    boards = root_home / "kanban" / "boards"
+    if _safe_child_path(boards, root_home) and boards.is_dir():
         for board in sorted(islice(boards.iterdir(), _BOUNDED_SCAN_LIMIT)):
             if board.is_symlink() or not board.is_dir():
                 continue
-            candidates.append((f"kanban/boards/{board.name}/kanban.db", board / "kanban.db"))
+            candidates.append(
+                (f"kanban/boards/{board.name}/kanban.db", board / "kanban.db", root_home)
+            )
     databases: list[DatabaseJournal] = []
-    for name, path in candidates:
-        if path.is_symlink() or not _path_resolves_under(path, home) or not path.is_file():
+    for name, path, home in candidates:
+        # A linked parent under the same Hermes root can alias another
+        # profile's database even when the leaf itself is a regular file.
+        parents = path.relative_to(home).parents
+        if (
+            not _safe_child_path(path, home)
+            or any((home / parent).is_symlink() for parent in parents if parent.parts)
+            or not path.is_file()
+        ):
             continue
         mode, error = journal_mode(path)
         databases.append(
@@ -1675,8 +1696,8 @@ def _read_disk_usage(
     """Disk footprint and retention checks, mirroring ``hermes doctor``.
 
     ROOT ``logs/`` (every unrotated stream hermesd tails lives there); PROFILE
-    ``sessions/``, ``checkpoints/``, ``cache/``, ``state.db-wal`` and the known
-    databases (upstream resolves all of them through ``get_hermes_home()``).
+    ``sessions/``, ``checkpoints/``, ``cache/`` and ``state.db-wal``. Database
+    entries include the shared stores, default Cron and the selected profile.
     Directory walks are bounded, cached, re-walked at most every five minutes,
     and at most ``_DISK_WALKS_PER_PASS`` of them run in one refresh.
     """
@@ -1786,6 +1807,6 @@ def _read_disk_usage(
         cache_hogs=hogs,
         state_db_wal_bytes=wal_bytes,
         state_db_wal_verdict=_wal_verdict(wal_bytes),
-        databases=_read_databases(profile_home, journal_mode),
+        databases=_read_databases(root_home, journal_mode, profile_home=profile_home),
         pending_walks=pending,
     )

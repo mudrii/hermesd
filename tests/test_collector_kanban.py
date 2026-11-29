@@ -1134,9 +1134,11 @@ def test_collect_kanban_notify_backlog_zero_for_task_without_events(hermes_home:
 
 
 def test_collect_kanban_notify_orphan_profiles(hermes_home: Path):
-    """A sub whose notifier_profile has no profiles/ directory is orphaned;
+    """A sub whose notifier_profile has no live profile is orphaned;
     "default" names the root home upstream and "" names legacy unowned rows."""
-    (hermes_home / "profiles" / "ops").mkdir(parents=True)
+    profile = hermes_home / "profiles" / "ops"
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").write_text("{}\n", encoding="utf-8")
     conn = sqlite3.connect(str(hermes_home / "kanban.db"))
     create_kanban_db_tables(conn)
     _insert_notify_sub(conn, "t1", "discord", notifier_profile="ghost")

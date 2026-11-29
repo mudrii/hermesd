@@ -485,7 +485,7 @@ def test_bdd_profiles_filters_deleted_tombstones_and_reads_profile_yaml(
     assert state.profiles.profiles[0].display_name == "Work Bot"
     assert state.profiles.profiles[0].description == "Primary engineering bot"
     assert state.profiles.deleted_tombstone_count == 2
-    assert state.profiles.incomplete_delete_profiles == ["stuck-bot"]
+    assert state.profiles.incomplete_delete_profiles == ["old-bot", "stuck-bot"]
 
     rendered = render_to_str(
         profiles.render_profiles(state, Theme(), detail=True), width=140, no_color=True

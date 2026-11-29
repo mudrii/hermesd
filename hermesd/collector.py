@@ -1076,6 +1076,38 @@ class _CollectionHealth:
                 return default_factory()
 
 
+class _ProfileDirectoryReadout(NamedTuple):
+    live: tuple[Path, ...]
+    deleted_count: int
+    incomplete: tuple[str, ...]
+    truncated: bool
+
+
+# hermes_constants.py declares the named-profile grammar and identity files.
+_PROFILE_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+_PROFILE_IDENTITY_MARKERS = (
+    "config.yaml",
+    ".env",
+    "SOUL.md",
+    "profile.yaml",
+    "auth.json",
+    "state.db",
+)
+
+
+def _has_profile_identity(home: Path) -> bool:
+    # A dangling legacy marker still identifies the directory. Inspect only
+    # the link itself, and leave every content read to its confined reader.
+    return any(
+        (path := home / marker).is_symlink() or path.is_file()
+        for marker in _PROFILE_IDENTITY_MARKERS
+    )
+
+
+def _named_profile_id(name: str) -> bool:
+    return name != "default" and _PROFILE_ID_RE.fullmatch(name) is not None
+
+
 class Collector:
     def __init__(
         self,
@@ -1184,6 +1216,7 @@ class Collector:
             ],
         ] = {}
         self._profile_count_cache: dict[str, tuple[_DbSourceSignature | None, int]] = {}
+        self._profile_directory_readout: tuple[int, _ProfileDirectoryReadout | None] | None = None
         self._kanban_board_cache: dict[str, KanbanBoardSummary] = {}
         # One state.db readout per changed mtime, shared by the goal/delegation
         # state and the gateway ledgers so a pass snapshots the (large, WAL)
@@ -4910,21 +4943,10 @@ class Collector:
         """Profile names under the root ``profiles/`` store, or None when the
         store cannot be read safely (orphan detection stays silent rather than
         reporting every stamped subscription orphaned)."""
-        profiles_dir = self._paths.shared_path("profiles")
-        if (
-            profiles_dir.is_symlink()
-            or not _path_resolves_under(profiles_dir, self._paths.root_home)
-            or not profiles_dir.is_dir()
-        ):
+        listing = self._read_named_profiles()
+        if listing is None or listing.truncated:
             return None
-        return frozenset(
-            entry.name
-            for entry in islice(profiles_dir.iterdir(), _BOUNDED_SCAN_LIMIT)
-            if entry.is_dir()
-            and not entry.is_symlink()
-            and not entry.name.startswith(".")
-            and _path_resolves_under(entry, profiles_dir)
-        )
+        return frozenset(path.name for path in listing.live)
 
     def _collect_operations(
         self,
@@ -7038,45 +7060,67 @@ class Collector:
         return logs.model_copy(update={"health": health})
 
     def _collect_profiles(self) -> ProfilesState:
-        profiles_dir = self._paths.shared_path("profiles")
-        if (
-            profiles_dir.is_symlink()
-            or not _path_resolves_under(profiles_dir, self._paths.root_home)
-            or not profiles_dir.is_dir()
-        ):
+        listing = self._read_named_profiles()
+        if listing is None:
             return ProfilesState()
-        deleted_names: set[str] = set()
-        incomplete_deletes: list[str] = []
-        deleted_dir = profiles_dir / ".deleted"
-        if (
-            not deleted_dir.is_symlink()
-            and deleted_dir.is_dir()
-            and _path_resolves_under(deleted_dir, profiles_dir)
-        ):
-            with contextlib.suppress(OSError):
-                for entry in sorted(islice(deleted_dir.iterdir(), _BOUNDED_SCAN_LIMIT)):
-                    if entry.is_symlink() or not entry.is_file() or entry.name.startswith("."):
-                        continue
-                    deleted_names.add(entry.name)
-                    marker = _read_text_capped(entry, deleted_dir).strip().lower()
-                    if "incomplete" in marker:
-                        clean = _printable_capped(entry.name, 120)
-                        if clean:
-                            incomplete_deletes.append(clean)
-        profiles = [
-            self._summarize_profile(profile_dir.name, profile_dir)
-            for profile_dir in sorted(islice(profiles_dir.iterdir(), _BOUNDED_SCAN_LIMIT))
-            if profile_dir.is_dir()
-            and not profile_dir.is_symlink()
-            and not profile_dir.name.startswith(".")
-            and profile_dir.name not in deleted_names
-            and _path_resolves_under(profile_dir, profiles_dir)
-        ]
+        profiles = [self._summarize_profile(path.name, path) for path in listing.live]
         return ProfilesState(
             profile_count=len(profiles),
             profiles=profiles,
-            deleted_tombstone_count=len(deleted_names),
-            incomplete_delete_profiles=sorted(incomplete_deletes),
+            deleted_tombstone_count=listing.deleted_count,
+            incomplete_delete_profiles=list(listing.incomplete),
+        )
+
+    def _read_named_profiles(self) -> _ProfileDirectoryReadout | None:
+        previous = self._profile_directory_readout
+        if previous is not None and previous[0] == self._collect_pass:
+            return previous[1]
+        listing = self._scan_named_profiles()
+        self._profile_directory_readout = (self._collect_pass, listing)
+        return listing
+
+    def _scan_named_profiles(self) -> _ProfileDirectoryReadout | None:
+        profiles_dir = self._paths.shared_path("profiles")
+        if not _safe_child_path(profiles_dir, self._paths.root_home) or not profiles_dir.is_dir():
+            return None
+        entries = sorted(islice(profiles_dir.iterdir(), _BOUNDED_SCAN_LIMIT + 1))
+        directories = {
+            entry.name: entry
+            for entry in entries[:_BOUNDED_SCAN_LIMIT]
+            if _named_profile_id(entry.name)
+            and _safe_child_path(entry, profiles_dir)
+            and entry.is_dir()
+        }
+        identified = {name for name, path in directories.items() if _has_profile_identity(path)}
+        tombstones: set[str] = set()
+        incomplete: list[str] = []
+        deleted_dir = profiles_dir / ".deleted"
+        if deleted_dir.is_symlink():
+            raise RuntimeError("profile tombstone directory became unsafe")
+        if _safe_child_path(deleted_dir, profiles_dir) and deleted_dir.is_dir():
+            names = {entry.name for entry in islice(deleted_dir.iterdir(), _BOUNDED_SCAN_LIMIT)}
+            # Check every discovered dir's own tombstone even when the deleted
+            # roster exceeded its scan limit.
+            for name in sorted(names | directories.keys()):
+                if not _named_profile_id(name):
+                    continue
+                marker = deleted_dir / name
+                if not _safe_child_path(marker, deleted_dir) or not marker.is_file():
+                    continue
+                tombstones.add(name)
+                with _open_regular_file(marker) as handle:
+                    content = handle.read(64).strip().lower()
+                if (
+                    content == b"incomplete"
+                    or name in identified
+                    or (name in directories and content != b"deleted")
+                ):
+                    incomplete.append(name)
+        return _ProfileDirectoryReadout(
+            tuple(directories[name] for name in sorted(identified - tombstones)),
+            len(tombstones),
+            tuple(incomplete),
+            len(entries) > _BOUNDED_SCAN_LIMIT,
         )
 
     def _collect_runtime_status(
@@ -7104,6 +7148,8 @@ class Collector:
         logs_path = profile_home / "logs"
         skills_path = profile_home / "skills"
         soul_path = profile_home / "SOUL.md"
+        config_path = profile_home / "config.yaml"
+        env_path = profile_home / ".env"
         db_safe = _safe_child_path(db_path, profile_home)
         logs_safe = _safe_child_path(logs_path, profile_home)
         skills_safe = _safe_child_path(skills_path, profile_home)
@@ -7131,8 +7177,8 @@ class Collector:
             skill_count=_count_skills(skills_path) if skills_safe else 0,
             db_size_bytes=_file_size(db_path) if db_safe else 0,
             soul_excerpt=(self._cached_soul_excerpt(soul_path, profile_home) if soul_safe else ""),
-            config_present=(profile_home / "config.yaml").exists(),
-            env_present=(profile_home / ".env").exists(),
+            config_present=config_path.is_symlink() or config_path.is_file(),
+            env_present=env_path.is_symlink() or env_path.is_file(),
         )
 
     def _with_profile_credentials(self, current: ProfilesState) -> ProfilesState:

@@ -208,11 +208,13 @@ def test_collect_profiles_preserves_last_good_when_real_profile_db_becomes_unrea
 def test_collect_profiles_preserves_cached_count_when_profile_db_disappears(
     profiled_hermes_home: Path,
 ):
+    profile_home = profiled_hermes_home / "profiles" / "coding"
+    (profile_home / "config.yaml").write_text("{}\n", encoding="utf-8")
     c = Collector(profiled_hermes_home)
     state1 = c.collect()
     assert state1.profiles.profiles[0].session_count == 1
 
-    profile_db = profiled_hermes_home / "profiles" / "coding" / "state.db"
+    profile_db = profile_home / "state.db"
     profile_db.unlink()
     state2 = c.collect()
 
