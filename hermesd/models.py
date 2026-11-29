@@ -3022,6 +3022,7 @@ class HostedRoomState(BaseModel):
     attachment_blob_bytes: int = 0
     replica_count: int = 0
     replica_lag_events: int = 0
+    work_record_counts: dict[str, int] = Field(default_factory=dict)
 
     @computed_field  # type: ignore[prop-decorator]
     @property

@@ -523,6 +523,8 @@ def test_handoff_counts_room_copies_once_and_retains_shared_only_data(hermes_hom
                 "INSERT INTO hosted_room_replicas VALUES ('fenced', 1, 4);"
                 "CREATE TABLE hosted_room_owed_revokes (room_id TEXT, held INT);"
                 "INSERT INTO hosted_room_owed_revokes VALUES ('fenced', 1);"
+                "CREATE TABLE hosted_room_work_records_source (room_id TEXT, record_json TEXT);"
+                "INSERT INTO hosted_room_work_records_source VALUES ('fenced', 'sample-content');"
             )
             if name == "shared-state.db":
                 conn.executescript(
@@ -531,6 +533,8 @@ def test_handoff_counts_room_copies_once_and_retains_shared_only_data(hermes_hom
                     "INSERT INTO hosted_room_owed_revokes VALUES (NULL, 0);"
                     "CREATE TABLE hosted_room_attachment_blobs (blob_id TEXT, size INT);"
                     "INSERT INTO hosted_room_attachment_blobs VALUES ('blob', 4096);"
+                    "CREATE TABLE hosted_room_work_records_invalid (room_id TEXT, record_json TEXT);"
+                    "INSERT INTO hosted_room_work_records_invalid VALUES ('purged', 'sample-content');"
                 )
                 conn.execute(
                     "CREATE TABLE hosted_room_driver_leases (room_id TEXT, expires_at REAL, released_at REAL)"
@@ -551,6 +555,8 @@ def test_handoff_counts_room_copies_once_and_retains_shared_only_data(hermes_hom
     assert (hosted.owed_revoke_count, hosted.owed_revoke_held_count) == (3, 1)
     assert (hosted.attachment_blob_bytes, hosted.revoked_grant_count) == (4096, 1)
     assert hosted.driver_active_lease_count == 1
+    assert hosted.work_record_counts == {"source": 1, "invalid": 1}
+    assert "sample-content" not in hosted.model_dump_json()
 
 
 def test_handoff_projection_preserves_last_good_when_default_store_fails(

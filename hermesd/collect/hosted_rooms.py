@@ -80,6 +80,7 @@ _ROOM_COLUMNS = (
 
 
 _PEER_EXPIRY_ROW_LIMIT = 10_000
+_WORK_RECORD_TYPES = ("source", "target", "pending", "invalid")
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,6 +138,7 @@ class _HostedRoomsRaw:
     attachment_blob_bytes: int = 0
     replica_count: int = 0
     replica_lag_events: int = 0
+    work_record_counts: Mapping[str, int] = field(default_factory=dict)
 
 
 def _has_hosted_room_data(conn: sqlite3.Connection) -> bool:
@@ -147,6 +149,7 @@ def _has_hosted_room_data(conn: sqlite3.Connection) -> bool:
             "hosted_room_events",
             "hosted_room_replicas",
             "hosted_room_owed_revokes",
+            *(f"hosted_room_work_records_{kind}" for kind in _WORK_RECORD_TYPES),
         )
     )
 
@@ -292,6 +295,7 @@ def _hosted_rooms_from_raw(raw: _HostedRoomsRaw, *, now: float) -> HostedRoomSta
         attachment_blob_bytes=raw.attachment_blob_bytes,
         replica_count=raw.replica_count,
         replica_lag_events=raw.replica_lag_events,
+        work_record_counts=dict(raw.work_record_counts),
     )
 
 
@@ -404,6 +408,11 @@ def _deep_hosted_room_raw_fields(
                 "SELECT COALESCE(SUM(CASE WHEN latest_seq > last_seq "
                 f"THEN latest_seq - last_seq ELSE 0 END), 0) FROM hosted_room_replicas{where}",
             )
+    work_records = {
+        kind: count
+        for kind in _WORK_RECORD_TYPES
+        if (count := _room_table_count(conn, f"hosted_room_work_records_{kind}", room_filter))
+    }
     return {
         "driver_task_status_counts": driver_tasks,
         "driver_lease_expiries": tuple(lease_expiries),
@@ -413,6 +422,7 @@ def _deep_hosted_room_raw_fields(
         "attachment_blob_bytes": attachment_blob_bytes,
         "replica_count": replica_count,
         "replica_lag_events": replica_lag_events,
+        "work_record_counts": work_records,
     }
 
 
@@ -648,6 +658,11 @@ def _merge_hosted_rooms(
         attachment_blob_bytes=primary.attachment_blob_bytes + standalone.attachment_blob_bytes,
         replica_count=primary.replica_count + standalone.replica_count,
         replica_lag_events=primary.replica_lag_events + standalone.replica_lag_events,
+        work_record_counts={
+            kind: primary.work_record_counts.get(kind, 0)
+            + standalone.work_record_counts.get(kind, 0)
+            for kind in primary.work_record_counts.keys() | standalone.work_record_counts.keys()
+        },
     )
 
 
