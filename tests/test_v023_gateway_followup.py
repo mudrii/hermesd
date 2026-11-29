@@ -150,16 +150,20 @@ def test_cold_git_read_rejects_redirected_config_and_objects(
     assert calls == []
 
 
-@pytest.mark.parametrize("stopped_record", [True, False], ids=["stopped", "missing"])
+@pytest.mark.parametrize(
+    "pid_namespace", ["17", None, "18"], ids=["stopped", "missing", "previous"]
+)
 def test_stopped_gateway_marks_a_previous_boot_drain_stale(
     hermes_home: Path,
     monkeypatch: pytest.MonkeyPatch,
-    stopped_record: bool,
+    pid_namespace: str | None,
 ) -> None:
     monkeypatch.setattr(collector_module, "_local_pid_namespace", lambda: "17")
     monkeypatch.setattr(collector_module, "_current_instantiation_epoch", lambda: "boot:new")
-    if stopped_record:
-        _write_json(hermes_home / "gateway_state.json", gateway_state="stopped", pidns="17")
+    if pid_namespace is not None:
+        _write_json(
+            hermes_home / "gateway_state.json", gateway_state="stopped", pidns=pid_namespace
+        )
     _write_json(
         hermes_home / ".drain_request.json",
         requested_at=datetime.fromtimestamp(_NOW - 5, tz=UTC).isoformat(),

@@ -2839,9 +2839,11 @@ class Collector:
         same_namespace = not recorded_namespace or recorded_namespace == _local_pid_namespace()
         recorded_home = data.get("hermes_home")
         same_home = not recorded_home or recorded_home == str(_resolve_path_or_oserror(launch_home))
-        if not (same_namespace and same_home):
+        local_record = same_namespace and same_home
+        if not local_record:
             pid = 0
-        running = _claims_serving(recorded_state) and same_namespace and same_home
+        claims_serving = _claims_serving(recorded_state)
+        running = claims_serving and local_record
         writer_verified = False
         recorded_writer_live = False
         # The PID in gateway_state.json can be stale if launchd restarted
@@ -2888,11 +2890,16 @@ class Collector:
         gateway_cfg = _as_dict(cfg.get("gateway"))
         scale_cfg = _as_dict(cfg.get("scale_to_zero")) or _as_dict(gateway_cfg.get("scale_to_zero"))
         active_agents = _coerce_int(data.get("active_agents"))
+        legacy_epoch = (
+            str(data.get("boot_epoch") or data.get("epoch") or "") if local_record else ""
+        )
         drain_fields = self._gateway_drain_fields(
             launch_home,
             now,
-            local_record=same_namespace and same_home,
-            legacy_epoch=str(data.get("boot_epoch") or data.get("epoch") or ""),
+            # A stopped record can outlive a namespace restart. The local boot
+            # can judge the marker unless a foreign writer still claims to serve.
+            compare_epoch=local_record or not claims_serving,
+            legacy_epoch=legacy_epoch,
         )
         config_generation = _config_generation(data)
         raw_parked = _as_dict(data.get("parked_profiles"))
@@ -2969,7 +2976,7 @@ class Collector:
         return state
 
     def _gateway_drain_fields(
-        self, launch_home: Path, now: float, *, local_record: bool = True, legacy_epoch: str = ""
+        self, launch_home: Path, now: float, *, compare_epoch: bool = True, legacy_epoch: str = ""
     ) -> dict[str, Any]:
         root = self._paths.root_home
         path = launch_home / ".drain_request.json"
@@ -2979,7 +2986,7 @@ class Collector:
             present = _safe_child_path(path, root) and _exists_strict(path)
         request = self._read_json_confined(path) if present else {}
         current_epoch = ""
-        if local_record and request.get("epoch"):
+        if compare_epoch and request.get("epoch"):
             current_epoch = _current_instantiation_epoch() or legacy_epoch
         active, stale = _drain_request_status(
             request, present=present, now=now, current_epoch=current_epoch
