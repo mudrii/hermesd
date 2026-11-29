@@ -5,7 +5,6 @@ LABEL description="TUI monitoring dashboard for Hermes AI agent"
 
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends git \
-    && git config --system safe.directory '*' \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd --gid 1000 hermesd \

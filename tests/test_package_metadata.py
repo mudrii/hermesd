@@ -17,6 +17,7 @@ UV_VERSION = "0.13.10"
 def test_docker_includes_and_smokes_git_checkpoint_support():
     dockerfile = Path("Dockerfile").read_text()
     assert re.search(r"apt-get install[^\n]*\bgit\b", dockerfile)
+    assert not re.search(r"""safe\.directory\s+["']?\*["']?(?:\s|$)""", dockerfile)
     commands = "\n".join(_job_run_commands(_workflow(".github/workflows/ci.yml"), "docker"))
     # The checkpoint smoke goes through the public CLI boundary with a
     # synthetic checkpoint repo - not a private collector helper (audit CI-22).
