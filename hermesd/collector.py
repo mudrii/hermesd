@@ -6727,10 +6727,13 @@ class Collector:
         only to annotate that panel, and "no provenance recorded" is the truthful
         reading of a file hermesd cannot parse.
         """
+        confinement = root if root is not None else self._paths.root_home
+        if not _safe_child_path(plugins_dir, confinement):
+            return {}
         path = plugins_dir / INSTALL_METADATA_NAME
         if not _exists_strict(path) or not _safe_capped_file(path, plugins_dir):
             return {}
-        return self._read_json_confined(path)
+        return self._read_json_confined(path, root=confinement)
 
     def _plugin_init_source(self, plugin_dir: Path) -> str:
         """Text of a plugin's ``__init__.py``, for import-free kind detection.

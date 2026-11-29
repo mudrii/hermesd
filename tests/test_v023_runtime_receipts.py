@@ -103,6 +103,26 @@ def test_plugin_update_checks_match_current_profile_install(tmp_path: Path) -> N
         collector.close()
 
 
+def test_profile_cadence_cannot_use_root_install_through_symlink(tmp_path: Path) -> None:
+    plugins = tmp_path / "plugins"
+    plugins.mkdir()
+    install = {"source": "https://example.test/plugin", "revision": "a" * 40, "pinned": False}
+    (plugins / ".install-metadata.json").write_text(json.dumps({"demo": install}), encoding="utf-8")
+    profile = tmp_path / "profiles" / "coding"
+    checks = profile / "plugin-update-checks"
+    checks.mkdir(parents=True)
+    (profile / "config.yaml").write_text("{}", encoding="utf-8")
+    (profile / "plugins").symlink_to(plugins, target_is_directory=True)
+    result = {"name": "demo", "class": "git", "update_available": True, "checked_install": install}
+    (checks / "results.json").write_text(json.dumps([result]), encoding="utf-8")
+
+    collector = Collector(tmp_path, profile_name="coding")
+    try:
+        assert collector.collect().skills_memory.plugin_update_available_names == []
+    finally:
+        collector.close()
+
+
 def test_process_markers_compare_owner_birth_and_include_claimed_exits(tmp_path: Path) -> None:
     markers = tmp_path / "telemetry" / "shared_metrics" / "process_markers"
     markers.mkdir(parents=True)
