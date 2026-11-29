@@ -25,7 +25,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path, PurePath
-from stat import S_ISDIR
+from stat import S_ISDIR, S_ISREG
 from typing import Any, Literal, NamedTuple, Never, TypeVar
 
 from pydantic import BaseModel
@@ -461,6 +461,7 @@ from hermesd.paths import HermesPaths, default_hermes_home
 from hermesd.theme import normalize_skin_name
 
 T = TypeVar("T")
+_SqliteSummarySignature = tuple[tuple[int, int, int, int, int] | None, ...]
 M = TypeVar("M", bound=BaseModel)
 
 
@@ -1021,6 +1022,29 @@ def _read_blocked_scripts(
     }
 
 
+def _sqlite_summary_signature(db_path: Path) -> _SqliteSummarySignature:
+    """Fingerprint local SQLite input without treating an I/O failure as absence."""
+    signature: list[tuple[int, int, int, int, int] | None] = []
+    for path in (
+        db_path,
+        db_path.with_name(f"{db_path.name}-wal"),
+        db_path.with_name(f"{db_path.name}-journal"),
+    ):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if path == db_path:
+                raise
+            signature.append(None)
+            continue
+        if not S_ISREG(info.st_mode):
+            raise OSError(f"Unsafe SQLite summary input: {path.name}")
+        signature.append(
+            (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        )
+    return tuple(signature)
+
+
 def _path_confirmed_gone(path: Path) -> bool:
     """True only when the path is verifiably absent; stat errors keep the entry."""
     try:
@@ -1311,6 +1335,7 @@ class Collector:
         # telemetry/shared_metrics/metrics.sqlite3 readout keyed on the db+WAL
         # signature, so an idle store is not re-queried every refresh.
         self._shared_metrics_cache: tuple[_DbSourceSignature, dict[str, Any]] | None = None
+        self._sqlite_summary_cache: dict[Path, tuple[_SqliteSummarySignature, dict[str, Any]]] = {}
         self._process_receipt_cache: ProcessReceiptCache = {}
         self._plugin_catalog_cache: (
             tuple[
@@ -4651,8 +4676,10 @@ class Collector:
             _exists_strict(db_path),
             had_last_good=last is not None and last.notepad_present,
         ):
+            self._sqlite_summary_cache.pop(db_path, None)
             return cron
-        return cron.model_copy(update=_read_cron_notepad(db_path, root))
+        update = self._cached_sqlite_summary(db_path, lambda: _read_cron_notepad(db_path, root))
+        return cron.model_copy(update=update)
 
     def _collect_cron_executions(self, cron: CronState) -> CronExecutionsState:
         """Execution history and incidents, named from the already-collected jobs."""
@@ -5199,11 +5226,16 @@ class Collector:
             _exists_strict(db_path),
             had_last_good=last is not None and last.response_store_present,
         ):
+            self._sqlite_summary_cache.pop(db_path, None)
             return operations
         if db_path.is_symlink() or not _path_resolves_under(db_path, self._paths.profile_home):
             if last is not None and last.response_store_present:
                 raise RuntimeError("response_store.db replaced by unsafe path")
             return operations
+        update = self._cached_sqlite_summary(db_path, lambda: self._response_store_fields(db_path))
+        return operations.model_copy(update=update)
+
+    def _response_store_fields(self, db_path: Path) -> dict[str, Any]:
         with _connect_readonly_sqlite(db_path, protected_home=self._paths.root_home) as conn:
             conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
             response_id_column = next(
@@ -5229,16 +5261,27 @@ class Collector:
                 )
             else:
                 unsettled_key_count = _table_count_or_zero(conn, "response_keys")
-            return operations.model_copy(
-                update={
-                    "response_store_present": True,
-                    "conversation_count": _table_count_or_zero(conn, "conversations"),
-                    "response_count": response_count,
-                    "response_idem_count": response_idem_count,
-                    "response_unsettled_key_count": unsettled_key_count,
-                    "response_store_size_bytes": _file_size(db_path),
-                }
-            )
+            return {
+                "response_store_present": True,
+                "conversation_count": _table_count_or_zero(conn, "conversations"),
+                "response_count": response_count,
+                "response_idem_count": response_idem_count,
+                "response_unsettled_key_count": unsettled_key_count,
+                "response_store_size_bytes": _file_size(db_path),
+            }
+
+    def _cached_sqlite_summary(
+        self, db_path: Path, read: Callable[[], dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Reuse only content-derived aggregates from an unchanged local DB and its sidecars."""
+        signature = _sqlite_summary_signature(db_path)
+        cached = self._sqlite_summary_cache.get(db_path)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+        fields = read()
+        if _sqlite_summary_signature(db_path) == signature:
+            self._sqlite_summary_cache[db_path] = (signature, fields)
+        return fields
 
     def _with_verification_evidence(self, operations: OperationsState) -> OperationsState:
         db_path = self._paths.profile_path("verification_evidence.db")

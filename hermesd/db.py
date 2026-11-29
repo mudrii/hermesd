@@ -316,10 +316,15 @@ class HermesDB:
         has_cache_clock = "prompt_cache_clock" in session_cols
         # Extract just the fields consumers need without reading the private JSON document.
         if "model_config" in session_cols:
+            # Ordinary text without the key or escapes cannot contain the JSON
+            # path. Escaped keys and BLOB inputs still go through SQLite JSON.
             select_cols.append(
-                "CASE WHEN json_valid(model_config) "
-                "AND json_extract(model_config, '$.yolo_mode') = 1 "
-                "THEN 1 ELSE 0 END AS yolo_mode"
+                "CASE WHEN model_config IS NULL THEN 0 "
+                "WHEN typeof(model_config) = 'text' AND instr(model_config, 'yolo_mode') = 0 "
+                "AND instr(model_config, char(92)) = 0 THEN 0 "
+                "WHEN json_valid(model_config) "
+                "THEN COALESCE(json_extract(model_config, '$.yolo_mode') = 1, 0) "
+                "ELSE 0 END AS yolo_mode"
             )
             if has_cache_clock:
                 select_cols.extend(
