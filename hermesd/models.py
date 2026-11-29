@@ -2963,18 +2963,9 @@ class HostedRoomSummary(BaseModel):
 
 
 class HostedRoomState(BaseModel):
-    """Hosted-room coordination, read from the ROOT ``shared-state.db``.
+    """Profile, standalone, and default-imported hosted-room metadata.
 
-    Two facts shape this model.
-
-    *Which file.* ``gateway/hosted_rooms.py:398-414`` resolves even a profile
-    gateway to the shared ROOT ``shared-state.db`` and explicitly not to the
-    master ``state.db``, because pointing profile gateways at the session store
-    makes every profile process a long-lived writer on it. The live ``state.db``
-    nonetheless still carries empty legacy ``hosted_room*`` tables, so reading
-    them would be reading a dead table.
-
-    *What may leave the file.* Grants, link catalogs and target URLs (which may
+    Grants, link catalogs and target URLs (which may
     embed credentials), event payloads and actors, revoked-grant scope keys and
     everything in the ``hosted_room_policy_transcript*`` conversation tables are
     never selected. Only counts, ids, names, timestamps, epochs, revisions,

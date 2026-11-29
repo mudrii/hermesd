@@ -1,12 +1,4 @@
-"""Hosted-room coordination monitoring from the ROOT-scoped ``shared-state.db``.
-
-Upstream keeps hosted-room coordination in its own database and deliberately
-*not* in the master ``state.db``: ``gateway/hosted_rooms.py:398-414`` resolves
-even a profile gateway to the shared ROOT ``shared-state.db``, because pointing
-profile gateways at the session store makes every profile process a long-lived
-writer on it. The live ``state.db`` nonetheless still carries empty legacy
-``hosted_room*`` tables, so "which file did the reader open?" is a real question
-here, and several tests below exist only to pin that answer.
+"""Hosted-room monitoring across the WA-19 profile and shared stores.
 
 The other half of the file is the content-free contract: grants, link catalogs
 and target URLs, event payloads and actors, revoked-grant scope keys and the
@@ -20,6 +12,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -27,6 +20,9 @@ import pytest
 import hermesd.collect.hosted_rooms as hosted_rooms_module
 from hermesd.collector import Collector
 from hermesd.models import HostedRoomEventKind, HostedRoomState, HostedRoomSummary
+from hermesd.panels.operations import render_operations
+from hermesd.theme import Theme
+from tests.conftest import render_to_str
 
 _NOW = 1_800_000_000.0
 _DAY = 86_400.0
@@ -474,6 +470,123 @@ def test_hosted_rooms_is_root_scoped_under_a_profile(profiled_hermes_home: Path)
     assert [room.room_id for room in hosted.rooms] == ["root-room"]
     assert "profile-room" not in _dump(state)
     assert "hosted_rooms" not in state.health.failed_sources
+
+
+def test_named_profile_keeps_shared_room_visible_after_wa19_handoff(
+    profiled_hermes_home: Path,
+) -> None:
+    root = profiled_hermes_home
+    for db, ids in (
+        (root / "state.db", ("imported", "default-only")),
+        (root / "profiles" / "coding" / "state.db", ("coding-only",)),
+        (root / "shared-state.db", ("imported", "standalone")),
+    ):
+        with closing(sqlite3.connect(db)) as conn, conn:
+            create_shared_state_db(conn)
+            for room_id in ids:
+                insert_hosted_room(conn, room_id, name=room_id, event_bytes=100)
+                insert_hosted_room_event(conn, room_id, 1, "room.created")
+                insert_room_link(conn, room_id, "peer")
+            if db.name == "shared-state.db":
+                conn.execute(
+                    "CREATE TABLE hosted_room_gateway_handoffs (room_id TEXT PRIMARY KEY, handed_at REAL)"
+                )
+                conn.executemany(
+                    "INSERT INTO hosted_room_gateway_handoffs VALUES (?, ?)",
+                    (("imported", _NOW), (None, _NOW)),
+                )
+
+    named_state = _collect(root, profile_name="coding")
+    named = named_state.operations.hosted_rooms
+    assert {room.room_id for room in named.rooms} == {"imported", "coding-only", "standalone"}
+    assert named.active_room_count == named.event_count == named.link_count == 3
+    assert named.accounted_event_bytes == 300
+    rendered = render_to_str(render_operations(named_state, Theme(), detail=True), width=160)
+    assert "imported" in rendered
+    assert "default-only" not in rendered
+
+    default = _collect(root).operations.hosted_rooms
+    assert {room.room_id for room in default.rooms} == {"imported", "default-only", "standalone"}
+    assert default.active_room_count == default.event_count == default.link_count == 3
+
+
+def test_handoff_counts_room_copies_once_and_retains_shared_only_data(hermes_home: Path) -> None:
+    for name in ("shared-state.db", "state.db"):
+        with closing(sqlite3.connect(hermes_home / name)) as conn, conn:
+            create_shared_state_db(conn)
+            insert_hosted_room(conn, "fenced")
+            insert_peer_reservation(conn, "fenced", "peer", expires_at=_NOW + 10)
+            conn.executescript(
+                "CREATE TABLE hosted_room_driver_tasks (room_id TEXT, status TEXT);"
+                "INSERT INTO hosted_room_driver_tasks VALUES ('fenced', 'queued');"
+                "CREATE TABLE hosted_room_replicas (room_id TEXT, last_seq INT, latest_seq INT);"
+                "INSERT INTO hosted_room_replicas VALUES ('fenced', 1, 4);"
+                "CREATE TABLE hosted_room_owed_revokes (room_id TEXT, held INT);"
+                "INSERT INTO hosted_room_owed_revokes VALUES ('fenced', 1);"
+            )
+            if name == "shared-state.db":
+                conn.executescript(
+                    "UPDATE hosted_rooms SET authority_gateway_id='install:gateway-store';"
+                    "INSERT INTO hosted_room_owed_revokes VALUES ('purged', 0);"
+                    "INSERT INTO hosted_room_owed_revokes VALUES (NULL, 0);"
+                    "CREATE TABLE hosted_room_attachment_blobs (blob_id TEXT, size INT);"
+                    "INSERT INTO hosted_room_attachment_blobs VALUES ('blob', 4096);"
+                )
+                conn.execute(
+                    "CREATE TABLE hosted_room_driver_leases (room_id TEXT, expires_at REAL, released_at REAL)"
+                )
+                conn.execute(
+                    "INSERT INTO hosted_room_driver_leases VALUES ('fenced', ?, NULL)", (_NOW + 10,)
+                )
+                conn.execute(
+                    "INSERT INTO hosted_room_revoked_grants VALUES ('local-revocation', ?, ?)",
+                    (_NOW + 10, _NOW - 10),
+                )
+
+    hosted = _collect(hermes_home).operations.hosted_rooms
+    assert hosted.active_room_count == hosted.live_peer_reservation_count == 1
+    assert hosted.driver_task_status_counts == {"queued": 1}
+    assert (hosted.replica_count, hosted.replica_lag_events) == (1, 3)
+    assert (hosted.owed_revoke_count, hosted.owed_revoke_held_count) == (3, 1)
+    assert (hosted.attachment_blob_bytes, hosted.revoked_grant_count) == (4096, 1)
+    assert hosted.driver_active_lease_count == 1
+
+
+def test_handoff_projection_preserves_last_good_when_default_store_fails(
+    profiled_hermes_home: Path,
+) -> None:
+    root = profiled_hermes_home
+    default_db = root / "state.db"
+    with closing(sqlite3.connect(default_db)) as conn, conn:
+        create_shared_state_db(conn)
+        insert_hosted_room(conn, "imported")
+    with closing(sqlite3.connect(root / "shared-state.db")) as conn, conn:
+        create_shared_state_db(conn)
+        insert_hosted_room(conn, "imported")
+        conn.execute("UPDATE hosted_rooms SET authority_gateway_id='install:gateway-store'")
+
+    with closing(Collector(root, profile_name="coding", clock=lambda: _NOW)) as collector:
+        first = collector.collect()
+        assert [room.room_id for room in first.operations.hosted_rooms.rooms] == ["imported"]
+
+        default_db.write_bytes(b"not a SQLite database")
+        second = collector.collect()
+
+    assert second.operations.hosted_rooms == first.operations.hosted_rooms
+    assert "hosted_rooms" in second.health.failed_sources
+
+
+def test_profile_room_obligations_survive_room_purge(hermes_home: Path) -> None:
+    with closing(sqlite3.connect(hermes_home / "state.db")) as conn, conn:
+        create_shared_state_db(conn)
+        conn.executescript(
+            "CREATE TABLE hosted_room_owed_revokes (room_id TEXT, held INT);"
+            "INSERT INTO hosted_room_owed_revokes VALUES ('purged', 1);"
+        )
+
+    hosted = _collect(hermes_home).operations.hosted_rooms
+    assert hosted.db_present
+    assert (hosted.room_count, hosted.owed_revoke_count, hosted.owed_revoke_held_count) == (0, 1, 1)
 
 
 # --- counts and bounded summaries -------------------------------------------

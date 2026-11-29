@@ -1,19 +1,9 @@
-"""Hosted-room coordination, read from the ROOT-scoped ``shared-state.db``.
+"""Hosted rooms across the WA-19 gateway and standalone stores.
 
-``gateway/hosted_rooms.py:398-414`` (``default_db_path``) resolves the
-hosted-room database to ``<root>/shared-state.db`` **even for a profile
-gateway**, and its docstring is explicit about why: hosted-room coordination is
-the only thing that module owns, and pointing profile gateways at the master
-``state.db`` makes every profile process a long-lived writer on the session
-store — the multi-writer corruption vector upstream pinned with its own test
-(``tests/gateway/test_hosted_rooms.py:1344-1364``). So this reader is
-``shared_path("shared-state.db")`` and never ``profile_path``, and never
-``state.db``.
-
-That last point is not hypothetical: the live ``~/.hermes/state.db`` still
-carries ``hosted_rooms``, ``hosted_room_events`` and every sibling table with
-zero rows and no DDL in ``hermes_state_common.py``. They are legacy leftovers,
-and reading them would be reading a dead table.
+Each gateway owns rooms in its profile's ``state.db``. The default gateway
+also imports rooms from ``shared-state.db``. Those rooms remain visible in
+named profiles alongside their gateway rooms and rooms still hosted by the
+standalone backend.
 
 **Content-free by construction.** The columns this module must never select are
 ``hosted_room_links.grant``/``catalog_json``/``target_url`` (a target URL may
@@ -93,6 +83,32 @@ _PEER_EXPIRY_ROW_LIMIT = 10_000
 
 
 @dataclass(frozen=True, slots=True)
+class _RoomFilter:
+    predicate: str = ""
+    imported_only: bool = False
+
+    def for_table(self, conn: sqlite3.Connection, table: str, *, copied: bool = True) -> str:
+        if self.predicate and (self.imported_only or copied):
+            if "room_id" in _table_columns(conn, table):
+                return self.predicate
+            if self.imported_only:
+                return "0"
+        return ""
+
+
+def _room_where(*conditions: str) -> str:
+    predicates = " AND ".join(condition for condition in conditions if condition)
+    return f" WHERE {predicates}" if predicates else ""
+
+
+def _room_table_count(conn: sqlite3.Connection, table: str, room_filter: _RoomFilter) -> int:
+    if not _table_exists(conn, table):
+        return 0
+    where = _room_where(room_filter.for_table(conn, table))
+    return _count_rows(conn, f"SELECT COUNT(*) FROM {table}{where}")
+
+
+@dataclass(frozen=True, slots=True)
 class _HostedRoomsRaw:
     """Raw WA-19 hosted-room rows and aggregates read from ``state.db`` once per change."""
 
@@ -124,11 +140,14 @@ class _HostedRoomsRaw:
 
 
 def _has_hosted_room_data(conn: sqlite3.Connection) -> bool:
-    """True when the database has any rows in ``hosted_rooms`` or ``hosted_room_events``."""
-    if _table_exists(conn, "hosted_rooms") and _table_count(conn, "hosted_rooms") > 0:
-        return True
-    return (
-        _table_exists(conn, "hosted_room_events") and _table_count(conn, "hosted_room_events") > 0
+    return any(
+        _table_count_or_zero(conn, table) > 0
+        for table in (
+            "hosted_rooms",
+            "hosted_room_events",
+            "hosted_room_replicas",
+            "hosted_room_owed_revokes",
+        )
     )
 
 
@@ -145,7 +164,7 @@ def _read_hosted_rooms_raw(conn: sqlite3.Connection) -> _HostedRoomsRaw | None:
         columns = _table_columns(conn, "hosted_rooms")
         selected = _select_columns(columns, _ROOM_COLUMNS)
         if "room_id" not in selected:
-            raise RuntimeError("hosted_rooms has no room_id column")
+            raise sqlite3.OperationalError("hosted_rooms has no room_id column")
         rows = _query_rows(
             conn,
             f"SELECT {', '.join(selected)} FROM hosted_rooms "
@@ -290,19 +309,27 @@ def _read_hosted_rooms(
     now: float,
     db_size_bytes: int,
     exclude_handoffs: bool = False,
+    imported_room_ids: frozenset[str] | None = None,
 ) -> HostedRoomState:
     """Every hosted-room number hermesd is allowed to know, from one open."""
-    room_excluded_where, event_excluded_where = (
-        _handoff_exclusion(conn) if exclude_handoffs else ("", "")
-    )
+    room_filter = _RoomFilter()
+    if imported_room_ids is not None:
+        # The two stores use separate read-only snapshots. Membership stays
+        # local to this connection and does not depend on SQLite's bind limit.
+        conn.create_function(
+            "is_imported_room", 1, imported_room_ids.__contains__, deterministic=True
+        )
+        room_filter = _RoomFilter("is_imported_room(room_id)", imported_only=True)
+    elif exclude_handoffs and (handoffs := _handoff_room_selection(conn)):
+        room_filter = _RoomFilter(f"(room_id IS NULL OR room_id NOT IN ({handoffs}))")
     return HostedRoomState(
         db_present=True,
         db_size_bytes=db_size_bytes,
-        **_room_fields(conn, now=now, excluded_where=room_excluded_where),
-        **_event_fields(conn, now=now, excluded_where=event_excluded_where),
-        **_side_table_fields(conn, now=now),
-        **_peer_reservation_fields(conn, now=now),
-        **_deep_hosted_room_fields(conn, now=now),
+        **_room_fields(conn, now=now, excluded_where=room_filter.predicate),
+        **_event_fields(conn, now=now, excluded_where=room_filter.predicate),
+        **_side_table_fields(conn, now=now, room_filter=room_filter),
+        **_peer_reservation_fields(conn, now=now, room_filter=room_filter),
+        **_deep_hosted_room_fields(conn, now=now, room_filter=room_filter),
     )
 
 
@@ -318,7 +345,9 @@ _DRIVER_TASK_STATUSES = (
 )
 
 
-def _deep_hosted_room_raw_fields(conn: sqlite3.Connection) -> dict[str, Any]:
+def _deep_hosted_room_raw_fields(
+    conn: sqlite3.Connection, room_filter: _RoomFilter = _RoomFilter()
+) -> dict[str, Any]:
     """Content-free aggregates over v0.23 deep Hosted Rooms tables.
 
     Strictly never selects ``payload_json``, ``result_json``, ``grant``,
@@ -329,46 +358,59 @@ def _deep_hosted_room_raw_fields(conn: sqlite3.Connection) -> dict[str, Any]:
         conn, "hosted_room_driver_tasks"
     ):
         ph = ", ".join("?" * len(_DRIVER_TASK_STATUSES))
+        where = _room_where(
+            f"status IN ({ph})", room_filter.for_table(conn, "hosted_room_driver_tasks")
+        )
         driver_tasks = _count_by(
             conn,
-            f"SELECT status, COUNT(*) FROM hosted_room_driver_tasks WHERE status IN ({ph}) GROUP BY status",
+            f"SELECT status, COUNT(*) FROM hosted_room_driver_tasks{where} GROUP BY status",
             _DRIVER_TASK_STATUSES,
         )
     lease_expiries: list[float] = []
     if _table_exists(conn, "hosted_room_driver_leases"):
         lease_cols = _table_columns(conn, "hosted_room_driver_leases")
         if {"expires_at", "released_at"}.issubset(lease_cols):
+            # WA-19 leaves liveness rows in their original stores.
+            where = _room_where(
+                "released_at IS NULL AND typeof(expires_at) IN ('integer', 'real')",
+                room_filter.for_table(conn, "hosted_room_driver_leases", copied=False),
+            )
             for row in _query_rows(
                 conn,
-                "SELECT expires_at FROM hosted_room_driver_leases "
-                "WHERE released_at IS NULL AND typeof(expires_at) IN ('integer', 'real') LIMIT 1000",
+                f"SELECT expires_at FROM hosted_room_driver_leases{where} LIMIT 1000",
             ):
                 exp = _optional_epoch(row.get("expires_at"))
                 if exp is not None:
                     lease_expiries.append(exp)
-    owed_revoke_count = _table_count_or_zero(conn, "hosted_room_owed_revokes")
+    owed_revoke_count = _room_table_count(conn, "hosted_room_owed_revokes", room_filter)
     owed_revoke_held_count = 0
     if owed_revoke_count > 0 and "held" in _table_columns(conn, "hosted_room_owed_revokes"):
-        owed_revoke_held_count = _count_rows(
-            conn, "SELECT COUNT(*) FROM hosted_room_owed_revokes WHERE COALESCE(held, 0) != 0"
+        where = _room_where(
+            "COALESCE(held, 0) != 0", room_filter.for_table(conn, "hosted_room_owed_revokes")
         )
-    attachment_count = _table_count_or_zero(conn, "hosted_room_attachments")
+        owed_revoke_held_count = _count_rows(
+            conn, f"SELECT COUNT(*) FROM hosted_room_owed_revokes{where}"
+        )
+    attachment_count = _room_table_count(conn, "hosted_room_attachments", room_filter)
     attachment_blob_bytes = 0
-    if _table_exists(conn, "hosted_room_attachment_blobs") and "size" in _table_columns(
-        conn, "hosted_room_attachment_blobs"
+    if (
+        not room_filter.imported_only
+        and _table_exists(conn, "hosted_room_attachment_blobs")
+        and "size" in _table_columns(conn, "hosted_room_attachment_blobs")
     ):
         attachment_blob_bytes = _count_rows(
             conn, "SELECT COALESCE(SUM(size), 0) FROM hosted_room_attachment_blobs"
         )
-    replica_count = _table_count_or_zero(conn, "hosted_room_replicas")
+    replica_count = _room_table_count(conn, "hosted_room_replicas", room_filter)
     replica_lag_events = 0
     if replica_count > 0:
         cols = _table_columns(conn, "hosted_room_replicas")
         if {"last_seq", "latest_seq"}.issubset(cols):
+            where = _room_where(room_filter.for_table(conn, "hosted_room_replicas"))
             replica_lag_events = _count_rows(
                 conn,
                 "SELECT COALESCE(SUM(CASE WHEN latest_seq > last_seq "
-                "THEN latest_seq - last_seq ELSE 0 END), 0) FROM hosted_room_replicas",
+                f"THEN latest_seq - last_seq ELSE 0 END), 0) FROM hosted_room_replicas{where}",
             )
     return {
         "driver_task_status_counts": driver_tasks,
@@ -382,35 +424,35 @@ def _deep_hosted_room_raw_fields(conn: sqlite3.Connection) -> dict[str, Any]:
     }
 
 
-def _deep_hosted_room_fields(conn: sqlite3.Connection, *, now: float) -> dict[str, Any]:
-    raw = _deep_hosted_room_raw_fields(conn)
+def _deep_hosted_room_fields(
+    conn: sqlite3.Connection, *, now: float, room_filter: _RoomFilter
+) -> dict[str, Any]:
+    raw = _deep_hosted_room_raw_fields(conn, room_filter)
     expiries = raw.pop("driver_lease_expiries")
     raw["driver_active_lease_count"] = sum(1 for exp in expiries if exp > now)
     return raw
 
 
-def _handoff_exclusion(conn: sqlite3.Connection) -> tuple[str, str]:
-    """Build SQL WHERE clauses for WA-19 handed-off / fenced standalone rooms.
-
-    Uses pure SQL subqueries (0 bound variables) so large handoff sets can never
-    trip ``SQLITE_MAX_VARIABLE_NUMBER``.
-    """
-    if not _table_exists(conn, "hosted_rooms"):
-        return "", ""
-    columns = _table_columns(conn, "hosted_rooms")
-    room_clauses: list[str] = []
-    event_clauses: list[str] = []
+def _handoff_room_selection(conn: sqlite3.Connection) -> str:
+    """SQL selecting both completed and fenced WA-19 room IDs from the shared store."""
+    queries: list[str] = []
     if _table_exists(conn, "hosted_room_gateway_handoffs"):
-        handoff_clause = "room_id NOT IN (SELECT room_id FROM hosted_room_gateway_handoffs)"
-        room_clauses.append(handoff_clause)
-        event_clauses.append(handoff_clause)
-    if "authority_gateway_id" in columns:
-        room_clauses.append("COALESCE(authority_gateway_id, '') NOT LIKE '%:gateway-store'")
-        event_clauses.append(
-            "room_id NOT IN (SELECT room_id FROM hosted_rooms "
-            "WHERE COALESCE(authority_gateway_id, '') LIKE '%:gateway-store')"
+        queries.append("SELECT room_id FROM hosted_room_gateway_handoffs WHERE room_id IS NOT NULL")
+    if _table_exists(conn, "hosted_rooms") and {"room_id", "authority_gateway_id"}.issubset(
+        _table_columns(conn, "hosted_rooms")
+    ):
+        queries.append(
+            "SELECT room_id FROM hosted_rooms "
+            "WHERE room_id IS NOT NULL AND authority_gateway_id LIKE '%:gateway-store'"
         )
-    return " AND ".join(room_clauses), " AND ".join(event_clauses)
+    return " UNION ".join(queries)
+
+
+def _read_handoff_room_ids(conn: sqlite3.Connection) -> frozenset[str]:
+    sql = _handoff_room_selection(conn)
+    if not sql:
+        return frozenset()
+    return frozenset(room_id for (room_id,) in conn.execute(sql) if isinstance(room_id, str))
 
 
 def _room_fields(
@@ -608,7 +650,9 @@ def _merge_hosted_rooms(
     )
 
 
-def _side_table_fields(conn: sqlite3.Connection, *, now: float) -> dict[str, Any]:
+def _side_table_fields(
+    conn: sqlite3.Connection, *, now: float, room_filter: _RoomFilter
+) -> dict[str, Any]:
     """Counts for the four tables whose every non-key column is off-limits.
 
     ``hosted_room_links`` is the sharpest case: target_url may embed a
@@ -617,23 +661,31 @@ def _side_table_fields(conn: sqlite3.Connection, *, now: float) -> dict[str, Any
     same reason — its primary key *is* the scope key.
     """
     fields: dict[str, Any] = {
-        "retired_id_count": _table_count_or_zero(conn, "hosted_room_retired_ids"),
-        "link_count": _table_count_or_zero(conn, "hosted_room_links"),
-        "remote_run_count": _table_count_or_zero(conn, "hosted_room_remote_runs"),
-        "revoked_grant_count": _table_count_or_zero(conn, "hosted_room_revoked_grants"),
+        "retired_id_count": _room_table_count(conn, "hosted_room_retired_ids", room_filter),
+        "link_count": _room_table_count(conn, "hosted_room_links", room_filter),
+        "remote_run_count": _room_table_count(conn, "hosted_room_remote_runs", room_filter),
+        "revoked_grant_count": (
+            0
+            if room_filter.imported_only
+            else _table_count_or_zero(conn, "hosted_room_revoked_grants")
+        ),
     }
     if _table_exists(conn, "hosted_room_retired_ids"):
+        where = _room_where(room_filter.for_table(conn, "hosted_room_retired_ids"))
         fields["newest_retired_id_age_seconds"] = _age_seconds(
-            _scalar_epoch(conn, "SELECT MAX(retired_at) FROM hosted_room_retired_ids"), now
+            _scalar_epoch(conn, f"SELECT MAX(retired_at) FROM hosted_room_retired_ids{where}"), now
         )
     if _table_exists(conn, "hosted_room_remote_runs"):
+        where = _room_where(room_filter.for_table(conn, "hosted_room_remote_runs"))
         fields["newest_remote_run_age_seconds"] = _age_seconds(
-            _scalar_epoch(conn, "SELECT MAX(updated_at) FROM hosted_room_remote_runs"), now
+            _scalar_epoch(conn, f"SELECT MAX(updated_at) FROM hosted_room_remote_runs{where}"), now
         )
     return fields
 
 
-def _peer_reservation_fields(conn: sqlite3.Connection, *, now: float) -> dict[str, Any]:
+def _peer_reservation_fields(
+    conn: sqlite3.Connection, *, now: float, room_filter: _RoomFilter
+) -> dict[str, Any]:
     """Live vs expired vs revoked peer reservations.
 
     ``expires_at``/``revoked_at`` are base-DDL columns with no upstream
@@ -644,23 +696,21 @@ def _peer_reservation_fields(conn: sqlite3.Connection, *, now: float) -> dict[st
     """
     if not _table_exists(conn, "hosted_room_peer_reservations"):
         return {}
-    live = (
-        "SELECT COUNT(*) FROM hosted_room_peer_reservations "
-        "WHERE NOT (typeof(revoked_at) IN ('integer', 'real') AND revoked_at > 0) "
-        "AND typeof(expires_at) IN ('integer', 'real') AND expires_at > ?"
-    )
-    expired = (
-        "SELECT COUNT(*) FROM hosted_room_peer_reservations "
-        "WHERE NOT (typeof(revoked_at) IN ('integer', 'real') AND revoked_at > 0) "
-        "AND NOT (typeof(expires_at) IN ('integer', 'real') AND expires_at > ?)"
-    )
+    scoped = room_filter.for_table(conn, "hosted_room_peer_reservations")
+    base = "SELECT COUNT(*) FROM hosted_room_peer_reservations"
+    revoked = "typeof(revoked_at) IN ('integer', 'real') AND revoked_at > 0"
+    unrevoked = f"NOT ({revoked})"
+    live = "typeof(expires_at) IN ('integer', 'real') AND expires_at > ?"
     return {
-        "live_peer_reservation_count": _count_rows(conn, live, (now,)),
-        "expired_peer_reservation_count": _count_rows(conn, expired, (now,)),
+        "live_peer_reservation_count": _count_rows(
+            conn, base + _room_where(scoped, unrevoked, live), (now,)
+        ),
+        "expired_peer_reservation_count": _count_rows(
+            conn, base + _room_where(scoped, unrevoked, f"NOT ({live})"), (now,)
+        ),
         "revoked_peer_reservation_count": _count_rows(
             conn,
-            "SELECT COUNT(*) FROM hosted_room_peer_reservations "
-            "WHERE typeof(revoked_at) IN ('integer', 'real') AND revoked_at > 0",
+            base + _room_where(scoped, revoked),
         ),
     }
 

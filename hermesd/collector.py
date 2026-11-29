@@ -191,6 +191,7 @@ from hermesd.collect.hosted_rooms import (
     _hosted_rooms_from_raw,
     _HostedRoomsRaw,
     _merge_hosted_rooms,
+    _read_handoff_room_ids,
     _read_hosted_rooms,
     _read_hosted_rooms_raw,
 )
@@ -393,6 +394,7 @@ from hermesd.models import (
     GatewayState,
     HealthSummary,
     HookInfo,
+    HostedRoomState,
     IntegrationsState,
     KanbanBoardSummary,
     KanbanState,
@@ -1080,6 +1082,7 @@ class Collector:
         self._config_yaml_had_content = False
         self._hosted_rooms_saw_shared = False
         self._hosted_rooms_saw_primary = False
+        self._hosted_rooms_saw_imported = False
         self._file_cache = file_cache if file_cache is not None else LastGoodFileCache()
         self._log_cache: dict[str, list[LogLine]] = {}
         self._pid_exists = pid_exists or _pid_exists
@@ -5001,50 +5004,27 @@ class Collector:
         )
 
     def _with_hosted_rooms(self, operations: OperationsState) -> OperationsState:
-        """Hosted-room coordination across WA-19 dual stores.
-
-        MIXED scope (v0.23 WA-19):
-        - Live gateway-hosted rooms live in ``<profile>/state.db``
-          (``gateway/hosted_rooms_gateway_import.py:1-35``).
-        - Standalone/RoomLink rooms live in ``<root>/shared-state.db``
-          (``gateway/hosted_rooms.py:295-307``), minus rooms already handed off
-          (``hosted_room_gateway_handoffs``) or fenced (``authority_gateway_id``
-          ending with ``:gateway-store``).
-
-        Content-free: grants, link catalogs and target URLs, event payloads and
-        actors, revoked-grant scope keys and the ``hosted_room_policy_*``
-        transcript tables are never selected.
-        """
+        """Read selected-profile, shared standalone, and default-imported rooms."""
         now = self._clock()
-        primary = None
         profile_db = self._paths.profile_path("state.db")
-        if self._present_or_confirmed_absent(
+        root_db = self._paths.shared_path("state.db")
+        readout = self._state_db_for(
+            "hosted_rooms_state_db",
             profile_db.name,
-            _exists_strict(profile_db),
             had_last_good=self._hosted_rooms_saw_primary,
-        ):
-            try:
-                readout = self._read_state_db()
-                if readout is not None:
-                    readout.raise_for("hosted_rooms_state_db")
-                    if readout.hosted_rooms is not None:
-                        primary = _hosted_rooms_from_raw(
-                            readout.hosted_rooms,
-                            now=now,
-                            db_size_bytes=_file_size(profile_db),
-                        )
-                        self._hosted_rooms_saw_primary = True
-                    else:
-                        self._hosted_rooms_saw_primary = False
-            except (OSError, sqlite3.Error):
-                if self._hosted_rooms_saw_primary:
-                    raise
-        else:
-            self._hosted_rooms_saw_primary = False
+        )
+        primary = (
+            _hosted_rooms_from_raw(
+                readout.hosted_rooms, now=now, db_size_bytes=_file_size(profile_db)
+            )
+            if readout is not None and readout.hosted_rooms is not None
+            else None
+        )
 
         shared_db = self._paths.shared_path("shared-state.db")
         shared_present = _exists_strict(shared_db)
         standalone = None
+        handed_off = frozenset[str]()
         if self._present_or_confirmed_absent(
             shared_db.name,
             shared_present,
@@ -5065,15 +5045,35 @@ class Collector:
                         db_size_bytes=_file_size(shared_db),
                         exclude_handoffs=True,
                     )
-                self._hosted_rooms_saw_shared = True
-        else:
-            self._hosted_rooms_saw_shared = False
+                    if profile_db != root_db:
+                        handed_off = _read_handoff_room_ids(conn)
 
-        if primary is None and standalone is None:
-            return operations
-        return operations.model_copy(
-            update={"hosted_rooms": _merge_hosted_rooms(primary, standalone)}
+        imported = (
+            self._read_imported_hosted_rooms(root_db, handed_off, now=now) if handed_off else None
         )
+        self._hosted_rooms_saw_primary = primary is not None
+        self._hosted_rooms_saw_shared = standalone is not None
+        self._hosted_rooms_saw_imported = imported is not None
+
+        rooms = _merge_hosted_rooms(primary, standalone)
+        return operations.model_copy(update={"hosted_rooms": _merge_hosted_rooms(rooms, imported)})
+
+    def _read_imported_hosted_rooms(
+        self, root_db: Path, room_ids: frozenset[str], *, now: float
+    ) -> HostedRoomState | None:
+        if not self._present_or_confirmed_absent(
+            "default hosted rooms state.db",
+            _exists_strict(root_db),
+            had_last_good=self._hosted_rooms_saw_imported,
+        ):
+            return None
+        if root_db.is_symlink() or not _path_resolves_under(root_db, self._paths.root_home):
+            if self._hosted_rooms_saw_imported:
+                raise RuntimeError("default hosted rooms state.db replaced by unsafe path")
+            return None
+        with _connect_readonly_sqlite(root_db, protected_home=self._paths.root_home) as conn:
+            conn.row_factory = sqlite3.Row
+            return _read_hosted_rooms(conn, now=now, db_size_bytes=0, imported_room_ids=room_ids)
 
     def _with_api_runs(self, operations: OperationsState) -> OperationsState:
         """Retained API run reservations from ``runs_idempotency.db``.
