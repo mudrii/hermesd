@@ -20,6 +20,7 @@ and this project uses date-based versions in `YYYY.M.D` form.
 
 ### Fixed
 
+- Keep snapshot exports bound to their validated output directory throughout the atomic write.
 - Keep Hosted Rooms retirement counts visible when the target database contains only retirement records.
 - Preserve Cron execution, project, and verification history when a SQLite path becomes a broken symlink.
 - Sanitize Memory drift-backup filenames and Hosted Rooms handoff labels before rendering.
