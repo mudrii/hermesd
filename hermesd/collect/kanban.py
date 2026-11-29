@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 import stat
+from datetime import datetime
 from itertools import islice
 from pathlib import Path, PurePath
 from typing import Any
@@ -47,6 +48,7 @@ _CLAIM_HEARTBEAT_MAX_STALE_SECONDS = 3600
 _BLOCK_KIND_GROUP_LIMIT = 16
 _WORKER_LOG_SCAN_LIMIT = 500
 _WORKER_LOG_BOARD_LIMIT = 200
+_WORKER_LOG_BOARD_SCAN_LIMIT = 4096
 
 # Failure circuit breaker: the trip threshold order is per-task max_retries >
 # the dispatcher's kanban.failure_limit config > DEFAULT_FAILURE_LIMIT = 2
@@ -178,18 +180,36 @@ def _read_kanban_state(
             )
             worker_lost_count = int(event_counts.get("worker_lost") or 0)
             pr_accepted_count = int(event_counts.get("pr_acceptance") or 0)
+        task_count = _table_count(conn, "tasks")
+        run_count = _table_count(conn, "task_runs")
+        claim_counts = _claim_attention_counts(conn, now)
+        block_kind_counts: dict[str, int] = {}
+        with contextlib.suppress(sqlite3.Error, OSError):
+            block_kind_counts = _board_block_kind_counts(conn)
+        root_board = KanbanBoardSummary(
+            slug="root",
+            current=base_state.current_board in {"", "root", "default"},
+            task_count=task_count,
+            run_count=run_count,
+            problem_count=sum(
+                status_counts.get(status, 0) for status in ("blocked", "failed", "error")
+            ),
+            block_kind_counts=block_kind_counts,
+            **claim_counts,
+        )
         return base_state.model_copy(
             update={
                 "db_present": True,
-                "task_count": _table_count(conn, "tasks"),
-                "run_count": _table_count(conn, "task_runs"),
+                "task_count": task_count,
+                "run_count": run_count,
                 "event_count": _table_count(conn, "task_events"),
                 "comment_count": _table_count(conn, "task_comments"),
                 "link_count": _table_count_or_zero(conn, "task_links"),
                 "attachment_count": _table_count_or_zero(conn, "task_attachments"),
                 "worker_lost_event_count": worker_lost_count,
                 "pr_accepted_event_count": pr_accepted_count,
-                **_claim_attention_counts(conn, now),
+                **claim_counts,
+                "boards": [root_board],
                 "status_counts": status_counts,
                 "assignee_counts": assignee_counts,
                 "active_tasks": [
@@ -208,20 +228,6 @@ def _read_kanban_state(
                 "recent_runs": [_kanban_run_from_row(row) for row in run_rows],
             }
         )
-
-
-def _read_kanban_board_block_kinds(
-    db_path: Path,
-    *,
-    resolved: bool = False,
-    protected_home: Path | None = None,
-) -> dict[str, int]:
-    """Per-block_kind counts from a kanban.db (used for the root board summary)."""
-    with _connect_readonly_sqlite(
-        db_path, resolved=resolved, protected_home=protected_home
-    ) as conn:
-        conn.row_factory = sqlite3.Row
-        return _board_block_kind_counts(conn)
 
 
 def _board_block_kind_counts(conn: sqlite3.Connection) -> dict[str, int]:
@@ -268,18 +274,45 @@ def _read_kanban_board_summary(
         )
 
 
+def _claim_epoch(value: object) -> int:
+    """Normalize Unix seconds or a legacy ISO-8601 claim date."""
+    if isinstance(value, str):
+        if len(value) > 64:
+            return 0
+        epoch = _coerce_int(value)
+        if not epoch:
+            # Agent's _to_epoch interprets a timestamp without a zone locally.
+            try:
+                epoch = int(datetime.fromisoformat(value.strip()).timestamp())
+            except (ValueError, OSError, OverflowError):
+                return 0
+    elif isinstance(value, int | float):
+        epoch = _coerce_int(value)
+    else:
+        return 0
+    return epoch if 0 < epoch <= 2**63 - 1 else 0
+
+
+def _claim_epoch_sql(column: str) -> str:
+    return (
+        f"CASE WHEN typeof({column}) = 'text' THEN kanban_claim_epoch({column}) "
+        f"WHEN typeof({column}) IN ('integer', 'real') THEN CAST({column} AS INTEGER) END"
+    )
+
+
 def _claim_attention_counts(conn: sqlite3.Connection, now_epoch: float) -> dict[str, int]:
     columns = _table_columns(conn, "tasks")
     if not {"status"}.issubset(columns) or not {"claim_expires", "last_heartbeat_at"} & columns:
         return {}
+    conn.create_function("kanban_claim_epoch", 1, _claim_epoch, deterministic=True)
     now = int(now_epoch)
     expired = (
-        f"status = 'running' AND CAST(claim_expires AS INTEGER) BETWEEN 1 AND {now - 1}"
+        f"status = 'running' AND ({_claim_epoch_sql('claim_expires')}) BETWEEN 1 AND {now - 1}"
         if "claim_expires" in columns
         else "0"
     )
     old_heartbeat = (
-        "CAST(last_heartbeat_at AS INTEGER) BETWEEN 1 "
+        f"({_claim_epoch_sql('last_heartbeat_at')}) BETWEEN 1 "
         f"AND {now - _CLAIM_HEARTBEAT_MAX_STALE_SECONDS - 1}"
         if "last_heartbeat_at" in columns
         else "0"
@@ -389,8 +422,8 @@ def _kanban_task_from_row(row: dict[str, Any], *, failure_limit: int = 0) -> Kan
         last_failure_error=_redact_secret_text(str(row.get("last_failure_error") or "")[:4096])[
             :400
         ],
-        last_heartbeat_at=_coerce_int(row.get("last_heartbeat_at")),
-        claim_expires=_coerce_int(row.get("claim_expires")),
+        last_heartbeat_at=_claim_epoch(row.get("last_heartbeat_at")),
+        claim_expires=_claim_epoch(row.get("claim_expires")),
         current_run_id=_coerce_int(row.get("current_run_id")),
         model_override=str(row.get("model_override") or ""),
         provider_override=_redact_url_capped(row.get("provider_override"), 96),
@@ -641,8 +674,12 @@ def _read_kanban_dir_depth(kanban_dir: Path, root: Path) -> dict[str, Any]:
         boards_dir = kanban_dir / "boards"
         if remaining and _safe_child_path(boards_dir, kanban_dir):
             with contextlib.suppress(FileNotFoundError), os.scandir(boards_dir) as boards:
-                for board in islice(boards, _WORKER_LOG_BOARD_LIMIT):
-                    if not remaining:
+                checked = 0
+                candidates = sorted(
+                    islice(boards, _WORKER_LOG_BOARD_SCAN_LIMIT), key=lambda entry: entry.name
+                )
+                for board in candidates:
+                    if not remaining or checked >= _WORKER_LOG_BOARD_LIMIT:
                         break
                     if board.name == "default" or not re.fullmatch(
                         r"[a-z0-9][a-z0-9_-]{0,63}", board.name
@@ -654,6 +691,7 @@ def _read_kanban_dir_depth(kanban_dir: Path, root: Path) -> dict[str, Any]:
                     marker = board_dir / "board.json"
                     if _safe_child_path(marker, board_dir) and marker.is_file():
                         scan_logs(board_dir)
+                        checked += 1
     lock_path = kanban_dir / ".dispatcher.lock"
     dispatcher_lock = (
         not lock_path.is_symlink()

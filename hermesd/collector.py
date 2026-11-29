@@ -215,7 +215,6 @@ from hermesd.collect.integrations import (
 )
 from hermesd.collect.kanban import (
     _kanban_claim_ttl_seconds,
-    _read_kanban_board_block_kinds,
     _read_kanban_board_summary,
     _read_kanban_dir_depth,
     _read_kanban_notify,
@@ -732,6 +731,7 @@ _DB_RECOVERY_FIELDS = ("db_recovery",)
 # field, so a corrupt shared-state.db or runs_idempotency.db degrades only itself.
 _HOSTED_ROOM_FIELDS = ("hosted_rooms",)
 _API_RUN_FIELDS = ("api_runs",)
+_KANBAN_ARTIFACT_FIELDS = ("task_log_count", "task_log_bytes", "dispatcher_lock_present")
 # Fields the kanban_notify source owns on KanbanState, used to restore just
 # that source's values from the last good state when it fails.
 _KANBAN_NOTIFY_FIELDS = (
@@ -1838,6 +1838,15 @@ class Collector:
                 ChannelDirectoryState,
             ),
             _SourceSpec("kanban", "kanban", self._collect_kanban, KanbanState),
+            _SourceSpec(
+                "kanban",
+                "kanban_artifacts",
+                lambda: self._with_kanban_artifacts(results["kanban"]),
+                lambda: results["kanban"],
+                fallback=lambda: self._last_source_fields(
+                    "kanban_artifacts", results["kanban"], _KANBAN_ARTIFACT_FIELDS
+                ),
+            ),
             # Notify subscriptions share kanban.db but fail independently, so a
             # torn notifier-cursor read cannot blank the board already shown.
             _SourceSpec(
@@ -4898,7 +4907,6 @@ class Collector:
             claim_ttl_seconds=_kanban_claim_ttl_seconds(kanban_cfg),
             auto_decompose=bool(kanban_cfg.get("auto_decompose")),
             failure_limit=_coerce_int(kanban_cfg.get("failure_limit")),
-            **_read_kanban_dir_depth(self._paths.shared_path("kanban"), self._paths.root_home),
         )
         db_path = self._paths.shared_path("kanban.db")
         last_kanban = self._last_good_by_source.get("kanban")
@@ -4949,39 +4957,9 @@ class Collector:
         return raw.decode("utf-8", errors="replace").strip()
 
     def _with_kanban_boards(self, state: KanbanState) -> KanbanState:
-        boards: list[KanbanBoardSummary] = []
+        boards = list(state.boards)
         archived_slugs: set[str] = set()
         active_slugs: set[str] = set()
-        root_db = self._paths.shared_path("kanban.db")
-        if (
-            root_db.exists()
-            and not root_db.is_symlink()
-            and _path_resolves_under(root_db, self._paths.root_home)
-        ):
-            root_block_kinds: dict[str, int] = {}
-            with contextlib.suppress(sqlite3.Error, OSError):
-                read_path, snapshotted = self._kanban_read_path(root_db)
-                root_block_kinds = _read_kanban_board_block_kinds(
-                    read_path,
-                    resolved=snapshotted,
-                    protected_home=self._paths.root_home,
-                )
-            boards.append(
-                KanbanBoardSummary(
-                    slug="root",
-                    current=state.current_board in {"", "root", "default"},
-                    task_count=state.task_count,
-                    run_count=state.run_count,
-                    problem_count=sum(
-                        state.status_counts.get(status, 0)
-                        for status in ("blocked", "failed", "error")
-                    ),
-                    stale_claim_count=state.stale_claim_count,
-                    expired_claim_count=state.expired_claim_count,
-                    stale_heartbeat_count=state.stale_heartbeat_count,
-                    block_kind_counts=root_block_kinds,
-                )
-            )
 
         boards_dir = self._paths.shared_path("kanban", "boards")
         if (
@@ -5051,6 +5029,10 @@ class Collector:
                 "boards": boards,
             }
         )
+
+    def _with_kanban_artifacts(self, state: KanbanState) -> KanbanState:
+        fields = _read_kanban_dir_depth(self._paths.shared_path("kanban"), self._paths.root_home)
+        return state.model_copy(update=fields)
 
     def _with_kanban_notify(self, state: KanbanState) -> KanbanState:
         """Merge notify-subscription health into the board state.
