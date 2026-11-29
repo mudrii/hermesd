@@ -127,6 +127,7 @@ def test_fenced_room_is_visible_as_pending_until_default_store_knows_it(
         target.unlink()
     _seed_room(shared, "moving", initialize=True)
     with closing(sqlite3.connect(shared)) as conn, conn:
+        conn.execute("UPDATE hosted_rooms SET name = 'Pending fixture room'")
         conn.execute(
             "CREATE TABLE hosted_room_driver_leases "
             "(room_id TEXT PRIMARY KEY, expires_at REAL, released_at REAL)"
@@ -156,7 +157,12 @@ def test_fenced_room_is_visible_as_pending_until_default_store_knows_it(
             render_panel(12, fenced, Theme(), detail=True), width=160, no_color=True
         )
         assert "Pending Handoffs" in text
+        assert "Pending fixture room" in text
         assert fenced.operations.hosted_rooms.pending_handoff_count == 1
+        assert [
+            (room.room_id, room.name)
+            for room in fenced.operations.hosted_rooms.pending_handoff_rooms
+        ] == [("moving", "Pending fixture room")]
         assert fenced.operations.hosted_rooms.active_room_count == 0
         assert fenced.operations.hosted_rooms.driver_active_lease_count == 0
         assert "hosted_rooms" not in fenced.health.failed_sources
@@ -167,6 +173,7 @@ def test_fenced_room_is_visible_as_pending_until_default_store_knows_it(
         _seed_room(target, "moving", initialize=True)
         copied = collector.collect().operations.hosted_rooms
         assert copied.pending_handoff_count == 0
+        assert copied.pending_handoff_rooms == []
         assert copied.active_room_count == 1
         assert [room.room_id for room in copied.rooms] == ["moving"]
         assert copied.event_count == 1
@@ -195,6 +202,37 @@ def test_fenced_room_already_retired_at_target_is_not_pending(profiled_hermes_ho
     assert current.operations.hosted_rooms.pending_handoff_count == 0
     assert current.operations.hosted_rooms.active_room_count == 0
     assert "hosted_rooms" not in current.health.failed_sources
+
+
+def test_writer_shaped_lease_counts_only_current_room_authority(hermes_home: Path) -> None:
+    shared = hermes_home / "shared-state.db"
+    target = hermes_home / "state.db"
+    _seed_room(shared, "moving", initialize=True, handed_off=True)
+    _seed_room(target, "moving", initialize=True)
+    for path, epoch_offset in ((shared, -1), (target, 0)):
+        with closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute(
+                "CREATE TABLE hosted_room_driver_leases (room_id TEXT PRIMARY KEY, "
+                "gateway_id TEXT, authority_epoch INTEGER, expires_at REAL, released_at REAL)"
+            )
+            conn.execute(
+                "INSERT INTO hosted_room_driver_leases "
+                "SELECT room_id, authority_gateway_id, authority_epoch + ?, ?, NULL "
+                "FROM hosted_rooms",
+                (epoch_offset, _NOW + 60),
+            )
+    with closing(Collector(hermes_home, clock=lambda: _NOW)) as collector:
+        copied = collector.collect().operations.hosted_rooms
+        assert copied.pending_handoff_count == 0
+        assert copied.driver_active_lease_count == 1
+        with closing(sqlite3.connect(shared)) as conn, conn:
+            conn.execute(
+                "CREATE TABLE hosted_room_gateway_handoffs "
+                "(room_id TEXT PRIMARY KEY, handed_at REAL NOT NULL)"
+            )
+            conn.execute("INSERT INTO hosted_room_gateway_handoffs VALUES ('moving', ?)", (_NOW,))
+        complete = collector.collect().operations.hosted_rooms
+        assert complete.driver_active_lease_count == 1
 
 
 def test_named_profile_only_reads_handoff_ids(

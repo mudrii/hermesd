@@ -105,6 +105,7 @@ class _RoomFilter:
 class _PendingRoomHandoffs:
     room_ids: frozenset[str] = frozenset()
     lease_expiries: tuple[tuple[str, float], ...] = ()
+    room_labels: tuple[tuple[str, HostedRoomSummary], ...] = ()
 
 
 def _room_where(*conditions: str) -> str:
@@ -386,6 +387,22 @@ _DRIVER_TASK_STATUSES = (
 )
 
 
+def _driver_lease_authority_where(conn: sqlite3.Connection, lease_columns: frozenset[str]) -> str:
+    if not {"room_id", "gateway_id", "authority_epoch"} <= lease_columns:
+        return ""
+    room_columns = _table_columns(conn, "hosted_rooms")
+    if not {"room_id", "authority_gateway_id", "authority_epoch"} <= room_columns:
+        return ""
+    active = "AND room.disbanded_at IS NULL " if "disbanded_at" in room_columns else ""
+    return (
+        "EXISTS (SELECT 1 FROM hosted_rooms AS room "
+        "WHERE room.room_id = hosted_room_driver_leases.room_id "
+        "AND room.authority_gateway_id = hosted_room_driver_leases.gateway_id "
+        "AND room.authority_epoch = hosted_room_driver_leases.authority_epoch "
+        f"{active})"
+    )
+
+
 def _deep_hosted_room_raw_fields(
     conn: sqlite3.Connection, room_filter: _RoomFilter = _RoomFilter()
 ) -> dict[str, Any]:
@@ -415,6 +432,7 @@ def _deep_hosted_room_raw_fields(
             where = _room_where(
                 "released_at IS NULL AND typeof(expires_at) IN ('integer', 'real')",
                 room_filter.for_table(conn, "hosted_room_driver_leases", copied=False),
+                _driver_lease_authority_where(conn, lease_cols),
             )
             for row in _query_rows(
                 conn,
@@ -517,20 +535,49 @@ def _read_pending_room_handoffs(conn: sqlite3.Connection) -> _PendingRoomHandoff
     room_ids = _bounded_handoff_ids(
         conn, "SELECT room_id FROM hosted_rooms" + _room_where(*conditions)
     )
-    lease_columns = _table_columns(conn, "hosted_room_driver_leases") if room_ids else frozenset()
-    if not {"room_id", "expires_at", "released_at"} <= lease_columns:
-        return _PendingRoomHandoffs(room_ids)
+    if not room_ids:
+        return _PendingRoomHandoffs()
+    candidates = json.dumps(sorted(room_ids))
+    name_sql = (
+        f"substr(room.name, 1, {MAX_HOSTED_ROOM_TEXT_CHARS})" if "name" in columns else "NULL"
+    )
+    room_labels = tuple(
+        (
+            room_id,
+            HostedRoomSummary(
+                room_id=_printable_capped(room_id, MAX_HOSTED_ROOM_TEXT_CHARS),
+                name=_excerpt(name or "", MAX_HOSTED_ROOM_TEXT_CHARS),
+            ),
+        )
+        for room_id, name in conn.execute(
+            f"SELECT room.room_id, {name_sql} "
+            "FROM json_each(?) AS pending JOIN hosted_rooms AS room "
+            "ON room.room_id = pending.value ORDER BY room.room_id LIMIT ?",
+            (candidates, _HANDOFF_ROOM_ID_LIMIT),
+        )
+    )
+    lease_columns = _table_columns(conn, "hosted_room_driver_leases")
+    if not {
+        "room_id",
+        "expires_at",
+        "released_at",
+    } <= lease_columns or _driver_lease_authority_where(conn, lease_columns):
+        return _PendingRoomHandoffs(room_ids, room_labels=room_labels)
+    # Legacy lease rows lack an authority stamp. Hide them while their room is fenced
+    # and pending, then keep the original shared-store inventory once resolved.
     rows = conn.execute(
         "SELECT lease.room_id, lease.expires_at "
         "FROM json_each(?) AS pending JOIN hosted_room_driver_leases AS lease "
         "ON lease.room_id = pending.value "
         "WHERE lease.released_at IS NULL AND typeof(lease.expires_at) IN ('integer', 'real') "
         "LIMIT ?",
-        (json.dumps(sorted(room_ids)), _HANDOFF_ROOM_ID_LIMIT + 1),
+        (candidates, _HANDOFF_ROOM_ID_LIMIT + 1),
     ).fetchall()
     if len(rows) > _HANDOFF_ROOM_ID_LIMIT:
         raise RuntimeError("hosted room handoff leases exceed the safe read limit")
-    return _PendingRoomHandoffs(room_ids, tuple((room_id, expiry) for room_id, expiry in rows))
+    return _PendingRoomHandoffs(
+        room_ids, tuple((room_id, expiry) for room_id, expiry in rows), room_labels
+    )
 
 
 def _known_room_handoff_ids(conn: sqlite3.Connection, room_ids: frozenset[str]) -> frozenset[str]:

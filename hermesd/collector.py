@@ -202,6 +202,7 @@ from hermesd.collect.gateway import (
     _watchdog_exit_reason,
 )
 from hermesd.collect.hosted_rooms import (
+    MAX_HOSTED_ROOM_LIST,
     _hosted_rooms_from_raw,
     _HostedRoomsRaw,
     _known_room_handoff_ids,
@@ -5728,7 +5729,14 @@ class Collector:
             health.mark_failed("hosted_rooms", "; ".join(errors))
         rooms = _merge_hosted_rooms(primary, standalone)
         all_rooms = _merge_hosted_rooms(rooms, imported).model_copy(
-            update={"pending_handoff_count": len(remaining_pending_ids)}
+            update={
+                "pending_handoff_count": len(remaining_pending_ids),
+                "pending_handoff_rooms": [
+                    room
+                    for room_id, room in pending.room_labels
+                    if room_id in remaining_pending_ids
+                ][:MAX_HOSTED_ROOM_LIST],
+            }
         )
         return operations.model_copy(update={"hosted_rooms": all_rooms})
 
