@@ -156,10 +156,18 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
             _append_catalog_note(sm, catalog_note, theme)
             sections.append(catalog_note)
 
-    if sm.desktop_plugins or sm.desktop_plugin_scan_truncated:
+    has_desktop_plugins = bool(sm.desktop_plugins or sm.desktop_plugin_scan_truncated)
+    installed_apps = sm.desktop_installed_app_count
+    if has_desktop_plugins or installed_apps > 0:
         sections.append(section_heading("Desktop Plugins", theme))
-        sections.append(_desktop_plugins_table(sm, theme))
-        sections.append(_desktop_plugins_note(sm, theme))
+        if installed_apps > 0:
+            app_label = "app" if installed_apps == 1 else "apps"
+            sections.append(
+                Text(f"  {installed_apps} installed {app_label} recorded", style=theme.banner_text)
+            )
+        if has_desktop_plugins:
+            sections.append(_desktop_plugins_table(sm, theme))
+            sections.append(_desktop_plugins_note(sm, theme))
 
     if sm.mcp_servers:
         sections.append(section_heading("MCP Servers", theme))
@@ -439,7 +447,7 @@ def _plugins_table(sm: SkillsMemory, theme: Theme) -> Table:
         plugins_table.add_row(
             escape(plugin.name),
             escape(plugin.version),
-            _activation_label(plugin.activation),
+            _activation_label(plugin),
             _declares_label(plugin),
             _provenance_label(plugin),
             _catalog_state_label(plugin),
@@ -472,6 +480,12 @@ def _plugins_lifecycle_line(sm: SkillsMemory, theme: Theme) -> Text | None:
     parts: list[str] = []
     if sm.plugin_auto_apply:
         parts.append("auto-apply: on")
+    hours = sm.plugin_auto_update_check_hours
+    if hours is not None and math.isfinite(hours):
+        parts.append(f"checks every {hours:g}h" if hours > 0 else "automatic checks off")
+    last_check = fmt_age_seconds(sm.plugin_update_check_age_seconds)
+    if last_check != "—":
+        parts.append(f"last check attempt {last_check} ago")
     if sm.plugin_isolation:
         parts.append(f"isolation: {sanitize_terminal_text(sm.plugin_isolation)}")
     if sm.plugin_update_available_names:
@@ -484,6 +498,10 @@ def _plugins_lifecycle_line(sm: SkillsMemory, theme: Theme) -> Text | None:
         parts.append(f"default plugins owed: {owed}")
     elif sm.default_plugins_settled:
         parts.append("default plugins: settled")
+    if sm.default_plugins_lock_present:
+        parts.append("default plugin lock holder observed")
+    if sm.default_plugins_rerun_requested:
+        parts.append("default plugin rerun requested")
     if sm.plugin_idle_task_count:
         parts.append(f"{sm.plugin_idle_task_count} idle task(s)")
     if not parts:
@@ -536,8 +554,14 @@ _ACTIVATION_LABELS = {
 }
 
 
-def _activation_label(activation: PluginActivation) -> str:
-    return escape(_ACTIVATION_LABELS.get(activation, str(activation)))
+def _activation_label(plugin: PluginInfo) -> str:
+    activation = plugin.activation
+    label = _ACTIVATION_LABELS.get(activation, str(activation))
+    if activation is PluginActivation.DISABLED and plugin.disabled_by_update:
+        label = "disabled by update"
+    if plugin.in_both_lists:
+        label += "\nin both lists"
+    return escape(label)
 
 
 def _declares_label(plugin: PluginInfo) -> str:
