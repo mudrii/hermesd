@@ -44,7 +44,7 @@ It's not trying to replace the Hermes CLI or your Telegram interface. It's the a
 
 ### 13 Dashboard Panels
 
-See the Hermes Agent v0.23.5 sync and follow-up fixes in the [Unreleased changelog](CHANGELOG.md#unreleased).
+See the Hermes Agent v0.23.5 sync and follow-up fixes in the [2026.11.29 changelog](CHANGELOG.md#20261129---2026-11-29).
 
 | # | Panel | What It Shows |
 |---|-------|---------------|
