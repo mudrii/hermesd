@@ -16,6 +16,9 @@ from pathlib import Path
 from stat import S_ISREG
 from typing import Any, BinaryIO
 
+import yaml
+from yaml.nodes import MappingNode, Node, SequenceNode
+
 # Strips ANSI/OSC/DCS/SOS/PM/APC escape sequences and C0/C1 control codes at
 # the collector boundary so untrusted excerpts never carry terminal controls.
 _CONTROL_ESCAPE_RE = re.compile(
@@ -35,6 +38,83 @@ _MAX_TEXT_READ_BYTES = 256 * 1024
 # Width of the one-line previews shown in compact panels (SOUL.md and cron
 # output excerpts); wide enough for a headline, short enough for a cell.
 _EXCERPT_MAX_CHARS = 80
+_MAX_YAML_ITEMS = 10_000
+_MAX_YAML_DEPTH = 64
+_YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
+
+
+class _BoundedSafeLoader(yaml.SafeLoader):
+    def __init__(self, stream: str) -> None:
+        super().__init__(stream)
+        self._remaining = _MAX_YAML_ITEMS
+        self._depth = 0
+        self._merging: set[MappingNode] = set()
+        self._merged: set[MappingNode] = set()
+
+    def _charge(self, count: int) -> None:
+        self._remaining -= count
+        if self._remaining < 0:
+            raise yaml.YAMLError("YAML item limit exceeded")
+
+    def compose_node(self, parent: Node | None, index: object) -> Node | None:
+        self._charge(1)
+        if self._depth >= _MAX_YAML_DEPTH:
+            raise yaml.YAMLError("YAML nesting limit exceeded")
+        self._depth += 1
+        try:
+            return super().compose_node(parent, index)  # type: ignore[arg-type]  # Accepts keys and None.
+        finally:
+            self._depth -= 1
+
+    def get_single_node(self) -> Node | None:
+        node = super().get_single_node()
+        remaining = _MAX_YAML_ITEMS
+
+        def visit(current: Node, depth: int) -> None:
+            nonlocal remaining
+            remaining -= 1
+            if remaining < 0 or depth > _MAX_YAML_DEPTH:
+                raise yaml.YAMLError("YAML reference limit exceeded")
+            if isinstance(current, MappingNode):
+                for key, value in current.value:
+                    visit(key, depth + 1)
+                    visit(value, depth + 1)
+            elif isinstance(current, SequenceNode):
+                for value in current.value:
+                    visit(value, depth + 1)
+
+        if node is not None:
+            visit(node, 1)
+        return node
+
+    def flatten_mapping(self, node: MappingNode) -> None:
+        if node in self._merged:
+            return
+        if node in self._merging:
+            raise yaml.YAMLError("Recursive YAML merge")
+        self._merging.add(node)
+        # Account for merge expansion before SafeLoader copies any inputs.
+        for key, value in node.value:
+            if key.tag != _YAML_MERGE_TAG:
+                continue
+            for source in value.value if isinstance(value, SequenceNode) else (value,):
+                if isinstance(source, MappingNode):
+                    self.flatten_mapping(source)
+                    self._charge(len(source.value))
+        super().flatten_mapping(node)
+        self._merging.remove(node)
+        self._merged.add(node)
+
+
+def _load_bounded_yaml(text: str) -> object:
+    """Parse a single safe YAML document with bounded graph and merge traversal."""
+    loader = _BoundedSafeLoader(text)
+    try:
+        return loader.get_single_data()
+    except ValueError:
+        raise yaml.YAMLError("Invalid YAML value") from None
+    finally:
+        loader.dispose()
 
 
 def _iso_to_epoch(value: object) -> float | None:

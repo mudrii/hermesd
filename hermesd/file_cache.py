@@ -10,7 +10,7 @@ from typing import Any, TypeGuard, TypeVar
 
 import yaml
 
-from hermesd.collect.common import _open_regular_file
+from hermesd.collect.common import _load_bounded_yaml, _open_regular_file
 
 T = TypeVar("T")
 JsonMapping = dict[str, object]
@@ -265,7 +265,7 @@ def _load_json_mapping(path: Path) -> JsonMapping:
 
 def _load_yaml(path: Path, *, follow_symlinks: bool = False) -> object:
     return _empty_yaml_as_mapping(
-        yaml.safe_load(_read_capped(path, follow_symlinks=follow_symlinks))
+        _load_bounded_yaml(_read_capped(path, follow_symlinks=follow_symlinks))
     )
 
 

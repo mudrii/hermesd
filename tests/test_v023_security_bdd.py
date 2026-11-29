@@ -120,7 +120,7 @@ def test_managed_config_failure_keeps_last_good_while_local_config_refreshes(
     local.write_text("model:\n  default: first\n", encoding="utf-8")
     monkeypatch.setattr("hermesd.collect.security._MAX_TEXT_READ_BYTES", 128)
     monkeypatch.setattr(
-        "hermesd.collect.security._MANAGED_CONFIG_MAX_ITEMS", 20 if failure == "alias_paths" else 10
+        "hermesd.collect.security._MANAGED_CONFIG_MAX_ITEMS", 20 if failure == "alias_paths" else 5
     )
 
     with closing(Collector(hermes_home, managed_config_path=managed)) as collector:

@@ -10,7 +10,6 @@ Strict safety invariants:
 
 from __future__ import annotations
 
-import contextlib
 import errno
 import json
 import os
@@ -21,27 +20,22 @@ from itertools import islice
 from pathlib import Path
 
 import yaml
-from yaml.nodes import MappingNode, Node, SequenceNode
 
 from hermesd.collect.common import (
     _MAX_TEXT_READ_BYTES,
     _coerce_finite_float_or_none,
-    _exists_strict,
     _iso_to_epoch,
+    _load_bounded_yaml,
     _open_regular_file,
     _path_is_within,
-    _path_resolves_under,
     _printable_capped,
-    _read_text_capped,
-    _safe_capped_file,
-    _safe_child_path,
 )
 
 _MAX_SCAN_ENTRIES = 200
+_MAX_HOME_SCAN_ENTRIES = 4096
 _MAX_LSP_SERVERS = 32
 _MAX_LEAF_DEPTH = 16
 _MANAGED_CONFIG_MAX_ITEMS = 10_000
-_YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
 _HOOK_SCRIPT_SUFFIXES = (
     ".sh",
     ".bash",
@@ -59,41 +53,6 @@ _HOOK_SCRIPT_SUFFIXES = (
 )
 # Upstream cap (plugins/platforms/telegram/telegram_flood_cooldown.py:30).
 _TELEGRAM_MAX_WINDOW_SECONDS = 300.0
-
-
-class _ManagedConfigLoader(yaml.SafeLoader):
-    def __init__(self, stream: str) -> None:
-        super().__init__(stream)
-        self._remaining = _MANAGED_CONFIG_MAX_ITEMS
-        self._merging: set[MappingNode] = set()
-        self._merged: set[MappingNode] = set()
-
-    def _charge(self, count: int) -> None:
-        self._remaining -= count
-        if self._remaining < 0:
-            raise RuntimeError("managed config exceeds the YAML item limit")
-
-    def compose_node(self, parent: Node | None, index: object) -> Node | None:
-        self._charge(1)
-        return super().compose_node(parent, index)  # type: ignore[arg-type]  # PyYAML accepts key nodes and None.
-
-    def flatten_mapping(self, node: MappingNode) -> None:
-        if node in self._merged:
-            return
-        if node in self._merging:
-            raise RuntimeError("managed config contains a recursive YAML merge")
-        self._merging.add(node)
-        # Cap the expanded entries before SafeLoader copies the merge inputs.
-        for key, value in node.value:
-            if key.tag != _YAML_MERGE_TAG:
-                continue
-            for source in value.value if isinstance(value, SequenceNode) else (value,):
-                if isinstance(source, MappingNode):
-                    self.flatten_mapping(source)
-                    self._charge(len(source.value))
-        super().flatten_mapping(node)
-        self._merging.remove(node)
-        self._merged.add(node)
 
 
 def _count_leaf_keys(value: dict[object, object]) -> int:
@@ -136,11 +95,7 @@ def _read_managed_config(path: Path | None) -> tuple[bool, int]:
     if len(contents) > _MAX_TEXT_READ_BYTES:
         raise RuntimeError("managed config exceeds the byte limit")
     try:
-        loader = _ManagedConfigLoader(contents.decode("utf-8-sig"))
-        try:
-            parsed = loader.get_single_data()
-        finally:
-            loader.dispose()
+        parsed = _load_bounded_yaml(contents.decode("utf-8-sig"))
     except (yaml.YAMLError, RecursionError, ValueError):
         raise RuntimeError("managed config is not valid YAML") from None
     if parsed is None:
@@ -150,16 +105,22 @@ def _read_managed_config(path: Path | None) -> tuple[bool, int]:
     return True, _count_leaf_keys(parsed)
 
 
-def _security_metadata(path: Path, root: Path, description: str) -> os.stat_result | None:
+def _security_metadata(
+    path: Path, root: Path, description: str, *, directory: bool = False
+) -> os.stat_result | None:
     """Inspect a confined entry without following its last component."""
     try:
-        if path.parent == root or _path_is_within(path.parent, root):
-            return path.lstat()
-    except (FileNotFoundError, NotADirectoryError):
-        pass
+        if path.parent != root and not _path_is_within(path.parent, root):
+            raise RuntimeError(f"{description} path is outside its profile")
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return None
     except OSError:
         raise RuntimeError(f"{description} metadata is unreadable") from None
-    return None
+    valid = stat.S_ISDIR(metadata.st_mode) if directory else stat.S_ISREG(metadata.st_mode)
+    if not valid:
+        raise RuntimeError(f"{description} has an unexpected file type")
+    return metadata
 
 
 def _read_security_json(
@@ -167,7 +128,7 @@ def _read_security_json(
 ) -> dict[str, object] | list[object] | None:
     """Parse a bounded document for immediate projection, with sanitized failures."""
     metadata = _security_metadata(path, root, description)
-    if metadata is None or not stat.S_ISREG(metadata.st_mode):
+    if metadata is None:
         return None
     if metadata.st_size > _MAX_TEXT_READ_BYTES:
         raise RuntimeError(f"{description} exceeds the byte limit")
@@ -210,6 +171,11 @@ def _read_shell_hooks_allowlist(path: Path, profile_home: Path) -> tuple[bool, i
             raise RuntimeError("Shell hook allowlist has invalid approvals")
     else:
         entries = data
+    profile_home = profile_home.absolute()
+    try:
+        canonical_home = profile_home.resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise RuntimeError("Approved shell hook home is unreadable") from None
     count = 0
     drift = 0
     for item in islice(entries, _MAX_SCAN_ENTRIES):
@@ -228,8 +194,7 @@ def _read_shell_hooks_allowlist(path: Path, profile_home: Path) -> tuple[bool, i
             continue
         if not isinstance(script_path_raw, str):
             script_path_raw = _shell_hook_script_token(item.get("command"))
-        live_mtime = _confined_hook_mtime(script_path_raw, profile_home)
-        if live_mtime is not None and abs(live_mtime - recorded_mtime) > 1e-3:
+        if _confined_hook_changed(script_path_raw, profile_home, canonical_home, recorded_mtime):
             drift += 1
     return True, count, drift
 
@@ -250,56 +215,65 @@ def _shell_hook_script_token(command: object) -> str:
     )
 
 
-def _confined_hook_mtime(raw_path: str, profile_home: Path) -> float | None:
+def _confined_hook_changed(
+    raw_path: str, profile_home: Path, canonical_home: Path, recorded_mtime: float
+) -> bool:
     if not raw_path or "\x00" in raw_path or os.name != "posix":
-        return None
-    profile_home = profile_home.absolute()
+        return False
     path = Path(raw_path)
     if raw_path.startswith("~/"):
         try:
             path = path.expanduser()
         except RuntimeError:
-            return None
-    if not path.is_absolute() or not path.is_relative_to(profile_home):
-        return None
-    parts = path.relative_to(profile_home).parts
+            return False
+    if not path.is_absolute():
+        return False
+    if path.is_relative_to(profile_home):
+        parts = path.relative_to(profile_home).parts
+    elif path.is_relative_to(canonical_home):
+        parts = path.relative_to(canonical_home).parts
+    else:
+        return False
     if not parts or ".." in parts:
-        return None
+        return False
     # Walk each directory with a no-follow descriptor so swapping an ancestor
     # after the scope check cannot redirect the mtime probe outside the profile.
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
-        parent_fd = os.open(profile_home, flags)
-        try:
-            for part in parts[:-1]:
-                child_fd = os.open(part, flags, dir_fd=parent_fd)
-                os.close(parent_fd)
-                parent_fd = child_fd
-            metadata = os.stat(parts[-1], dir_fd=parent_fd, follow_symlinks=False)
-            return metadata.st_mtime if stat.S_ISREG(metadata.st_mode) else None
-        finally:
+        parent_fd = os.open(canonical_home, flags)
+    except OSError:
+        raise RuntimeError("Approved shell hook home is unreadable") from None
+    try:
+        for part in parts[:-1]:
+            child_fd = os.open(part, flags, dir_fd=parent_fd)
             os.close(parent_fd)
-    except (FileNotFoundError, NotADirectoryError, ValueError):
-        return None
+            parent_fd = child_fd
+        metadata = os.stat(parts[-1], dir_fd=parent_fd, follow_symlinks=False)
+        return stat.S_ISREG(metadata.st_mode) and abs(metadata.st_mtime - recorded_mtime) > 1e-3
+    except FileNotFoundError:
+        return True
+    except (NotADirectoryError, ValueError):
+        return False
     except OSError as exc:
         if exc.errno == errno.ELOOP:
-            return None
+            return False
         raise RuntimeError("Approved shell hook metadata is unreadable") from None
+    finally:
+        os.close(parent_fd)
 
 
 def _read_vault_status(vault_dir: Path, profile_home: Path) -> tuple[bool, str, bool | None]:
     """Reports key-file or keychain pointer posture without reading key or ciphertext."""
-    directory = _security_metadata(vault_dir, profile_home, "Vault directory")
-    if directory is None or not stat.S_ISDIR(directory.st_mode):
+    if _security_metadata(vault_dir, profile_home, "Vault directory", directory=True) is None:
         return False, "", None
     # A legacy key file takes precedence over a keychain reference upstream.
     key = _security_metadata(vault_dir / "vault.key", profile_home, "Vault key")
-    if key is not None and stat.S_ISREG(key.st_mode):
+    if key is not None:
         return True, "file", key.st_mode & 0o077 == 0
 
     path = vault_dir / "vault.keyref"
     pointer = _security_metadata(path, profile_home, "Vault keychain reference")
-    if pointer is not None and stat.S_ISREG(pointer.st_mode):
+    if pointer is not None:
         data = _read_security_json(path, profile_home, "Vault keychain reference")
         if data is not None:
             if not isinstance(data, dict) or data.get("storage") != "keychain":
@@ -314,13 +288,13 @@ def _read_vault_status(vault_dir: Path, profile_home: Path) -> tuple[bool, str, 
             return True, "keychain", pointer.st_mode & 0o077 == 0
 
     encrypted = _security_metadata(vault_dir / "vault.json.enc", profile_home, "Vault ciphertext")
-    return encrypted is not None and stat.S_ISREG(encrypted.st_mode), "", None
+    return encrypted is not None, "", None
 
 
 def _read_mcp_event_subscriptions(
     path: Path, profile_home: Path, *, now: float
 ) -> tuple[int, int, int]:
-    """Count persisted subscriptions, explicit expirations, and renewal deadlines.
+    """Count persisted subscriptions, expired grants, and renewals due before expiration.
 
     Secrets and raw callback URLs are never retained.
     """
@@ -345,20 +319,32 @@ def _read_mcp_event_subscriptions(
         exp_epoch = _coerce_finite_float_or_none(raw_exp)
         if exp_epoch is None and isinstance(raw_exp, str):
             exp_epoch = _iso_to_epoch(raw_exp)
+        refresh_raw = entry.get("refresh_before")
+        refresh_before = _iso_to_epoch(refresh_raw)
+        if exp_epoch is None:
+            exp_epoch = refresh_before
         if exp_epoch is not None and exp_epoch <= now:
             expired += 1
             continue
-        refresh_before = _iso_to_epoch(entry.get("refresh_before"))
-        if refresh_before is None:
-            continue
-        granted_at = _coerce_finite_float_or_none(entry.get("granted_at"))
+        raw_granted = entry.get("granted_at")
+        granted_at = (
+            _coerce_finite_float_or_none(raw_granted)
+            if isinstance(raw_granted, int | float)
+            else None
+        )
         # tools/mcp_tool_events.py renews at 80% of the grant's lifetime,
-        # or one minute before refresh_before, whichever is sooner.
-        due_at = refresh_before
-        if granted_at is not None:
-            due_at = min(granted_at + 0.8 * (refresh_before - granted_at), refresh_before - 60)
-        if due_at <= now:
+        # or one minute before refresh_before, whichever is sooner. Missing
+        # grants or invalid timestamps require immediate renewal; null is unlimited.
+        if granted_at is None:
             renewal_due += 1
+        elif refresh_raw is not None:
+            due_at = (
+                0.0
+                if refresh_before is None
+                else min(granted_at + 0.8 * (refresh_before - granted_at), refresh_before - 60)
+            )
+            if due_at <= now:
+                renewal_due += 1
     return total, expired, renewal_due
 
 
@@ -371,12 +357,13 @@ def _read_telegram_flood_cooldowns(profile_home: Path, *, now: float) -> tuple[i
     max_remaining: float | None = None
     try:
         with os.scandir(profile_home) as entries:
-            files = [
+            candidates = (
                 Path(entry.path)
-                for entry in islice(entries, _MAX_SCAN_ENTRIES)
+                for entry in islice(entries, _MAX_HOME_SCAN_ENTRIES)
                 if entry.name.startswith("telegram_flood_cooldown_")
                 and entry.name.endswith(".json")
-            ]
+            )
+            files = list(islice(candidates, _MAX_SCAN_ENTRIES))
     except FileNotFoundError:
         return 0, None
     except OSError:
@@ -405,23 +392,26 @@ def _read_telegram_flood_cooldowns(profile_home: Path, *, now: float) -> tuple[i
 
 def _read_lsp_installed_servers(lsp_bin_dir: Path, profile_home: Path) -> list[str]:
     """Stat-only sorted list of server binary names under PROFILE ``lsp/bin/``."""
-    if not _safe_child_path(lsp_bin_dir, profile_home) or not lsp_bin_dir.is_dir():
+    if _security_metadata(lsp_bin_dir, profile_home, "LSP binaries", directory=True) is None:
         return []
     names: list[str] = []
-    with contextlib.suppress(OSError):
-        for entry in islice(lsp_bin_dir.iterdir(), _MAX_SCAN_ENTRIES):
-            if entry.name.startswith("."):
-                continue
-            try:
-                # Allow symlinks inside lsp/ (e.g. node_modules/.bin shims), skip escapes.
-                if entry.is_symlink() and not _path_resolves_under(entry, profile_home):
+    try:
+        with os.scandir(lsp_bin_dir) as entries:
+            for entry in islice(entries, _MAX_SCAN_ENTRIES):
+                if entry.name.startswith("."):
                     continue
-                if entry.is_file():
-                    clean_name = _printable_capped(entry.name, 64)
-                    if clean_name:
+                try:
+                    # Allow in-profile binary shims, skip external targets.
+                    if entry.is_symlink() and not _path_is_within(Path(entry.path), profile_home):
+                        continue
+                    if entry.is_file() and (clean_name := _printable_capped(entry.name, 64)):
                         names.append(clean_name)
-            except OSError:
-                continue
+                except FileNotFoundError:
+                    continue
+    except FileNotFoundError:
+        return []
+    except OSError:
+        raise RuntimeError("LSP binaries are unreadable") from None
     return sorted(set(names))[:_MAX_LSP_SERVERS]
 
 
@@ -430,32 +420,21 @@ def _read_webapp_sign_in_registered(path: Path, profile_home: Path) -> bool:
 
     Never touches ``webapp/session-token`` or any native sign-in token file.
     """
-    if not _safe_child_path(path, profile_home) or not _exists_strict(path) or not path.is_file():
+    data = _read_security_json(path, profile_home, "Web Access registration")
+    if data is None:
         return False
-    if not _safe_capped_file(path, profile_home):
-        return False
-    raw = _read_text_capped(path, profile_home)
-    if not raw:
-        return False
-    with contextlib.suppress(json.JSONDecodeError, RecursionError):
-        data = json.loads(raw)
-        if isinstance(data, dict):
-            client_id, portal = data.get("client_id"), data.get("portal")
-            return (
-                data.get("own_client") is True
-                and isinstance(client_id, str)
-                and client_id.startswith("agent:")
-                and isinstance(portal, str)
-                and bool(portal)
-            )
-    return False
+    if not isinstance(data, dict):
+        raise RuntimeError("Web Access registration has an invalid JSON shape")
+    client_id, portal = data.get("client_id"), data.get("portal")
+    return (
+        data.get("own_client") is True
+        and isinstance(client_id, str)
+        and client_id.startswith("agent:")
+        and isinstance(portal, str)
+        and bool(portal)
+    )
 
 
 def _read_advisory_banner_seen(path: Path, profile_home: Path) -> bool:
     """Stat-only presence check for PROFILE ``cache/advisory_banner_seen``."""
-    return (
-        _safe_child_path(path, profile_home)
-        and _exists_strict(path)
-        and not path.is_symlink()
-        and path.is_file()
-    )
+    return _security_metadata(path, profile_home, "Security advisory marker") is not None

@@ -51,7 +51,7 @@ def test_shared_metrics_distinguishes_open_and_retained_consent_windows(hermes_h
     assert metrics.shared_metrics_open_consent_windows == 1
 
 
-def test_mcp_event_renewal_horizon_is_separate_from_explicit_expiry(hermes_home: Path) -> None:
+def test_mcp_event_renewal_horizon_is_separate_from_grant_expiry(hermes_home: Path) -> None:
     now = 1_800_000_000.0
 
     def grant(issued_seconds_ago: float, refresh_in_seconds: float) -> dict[str, object]:
@@ -71,6 +71,9 @@ def test_mcp_event_renewal_horizon_is_separate_from_explicit_expiry(hermes_home:
                 "not_due": grant(30, 600),
                 "no_expiry": {"granted_at": now, "refresh_before": None},
                 "explicitly_expired": {**grant(600, -1), "expires_at": now - 1},
+                "cursor_only": {"cursor": "fixture-cursor"},
+                "old_grant": {"refresh_before": grant(30, 600)["refresh_before"]},
+                "invalid_expiry": {"granted_at": now, "refresh_before": "unreadable date"},
             }
         ),
         encoding="utf-8",
@@ -79,12 +82,12 @@ def test_mcp_event_renewal_horizon_is_separate_from_explicit_expiry(hermes_home:
     with closing(Collector(hermes_home, clock=lambda: now)) as collector:
         state = collector.collect()
 
-    assert state.integrations.mcp_event_subscription_count == 6
-    assert state.integrations.mcp_event_subscription_expired_count == 1
-    assert state.integrations.mcp_event_subscription_renewal_due_count == 3
+    assert state.integrations.mcp_event_subscription_count == 9
+    assert state.integrations.mcp_event_subscription_expired_count == 2
+    assert state.integrations.mcp_event_subscription_renewal_due_count == 5
     detail = render_to_str(render_panel(7, state, Theme(), detail=True), width=160, no_color=True)
-    assert "3 renewal due" in detail
-    assert "1 expired" in detail
+    assert "5 renewal due" in detail
+    assert "2 expired" in detail
     snapshot = state.model_dump_json()
     assert "PRIVATE_SUBSCRIPTION_IDENTIFIER" not in snapshot
     assert "PRIVATE_CALLBACK_PATH" not in snapshot

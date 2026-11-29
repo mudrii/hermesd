@@ -20,6 +20,7 @@ from hermesd.collect.common import (
     _coerce_bool,
     _coerce_int,
     _exists_strict,
+    _load_bounded_yaml,
     _path_resolves_under,
     _read_text_capped_strict,
 )
@@ -381,7 +382,7 @@ def _skill_frontmatter(path: Path, root: Path | None = None) -> dict[str, Any]:
         frontmatter: list[str] = []
         for line in lines[1:]:
             if line.strip() == "---":
-                data = yaml.safe_load("\n".join(frontmatter)) or {}
+                data = _load_bounded_yaml("\n".join(frontmatter)) or {}
                 return data if isinstance(data, dict) else {}
             frontmatter.append(line)
     return {}
