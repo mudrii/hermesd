@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from contextlib import closing
 from io import StringIO
+from pathlib import Path
 
 import pytest
 from rich.cells import cell_len
@@ -8,6 +10,7 @@ from rich.console import Console
 from rich.layout import Layout
 from rich.style import Style
 
+from hermesd.app import DashboardApp
 from hermesd.models import (
     AuthorityState,
     ConfigSummary,
@@ -22,6 +25,7 @@ from hermesd.models import (
     LogFileUsage,
     MemoryOverview,
     OperationsState,
+    PlatformStatus,
     ProfilesState,
     ProfileSummary,
     PromptCacheRouteEntry,
@@ -102,6 +106,53 @@ def test_compact_operations_keeps_estop_backups_and_concurrent_alerts_visible(wi
     assert "Pre-update staging: 1 abandoned" in body[1]
     assert "+2 more alerts" in body[2]
     assert "Pre-update backups: 2" in body[3]
+
+
+def test_short_overview_shows_operations_alerts_and_backups(hermes_home: Path) -> None:
+    state = DashboardState(
+        runtime=RuntimeStatus(estop_engaged=True),
+        operations=OperationsState(
+            db_recovery=DbRecoveryState(
+                pre_update_emergency_backup_count=2,
+                pre_update_emergency_abandoned_staging_count=1,
+            ),
+            state_db_fts_stale=True,
+            response_unsettled_key_count=3,
+        ),
+    )
+    output = StringIO()
+    console = Console(file=output, width=80, height=24, force_terminal=False)
+    with closing(DashboardApp(hermes_home)) as app:
+        app._set_state(state)
+        console.print(app._build_layout(console))
+
+    assert "PAUSED (ESTOP)" in output.getvalue().splitlines()[0]
+    assert "Staging 1 · +2 alerts · Backups 2" in output.getvalue()
+
+
+def test_wide_overview_keeps_gateway_warnings_ahead_of_platforms(hermes_home: Path) -> None:
+    state = DashboardState(
+        gateway=GatewayState(
+            running=True,
+            pid=123,
+            config_stale=True,
+            prior_oom_kill_seen=True,
+            platforms=[
+                PlatformStatus(name=name, state="connected", profile="coding")
+                for name in ("telegram", "discord", "slack", "whatsapp", "matrix", "email")
+            ],
+        )
+    )
+    output = StringIO()
+    console = Console(file=output, width=120, height=42, force_terminal=False)
+    with closing(DashboardApp(hermes_home)) as app:
+        app._set_state(state)
+        console.print(app._build_layout(console))
+
+    text = output.getvalue()
+    assert "Running" in text
+    assert "config changed, restart needed" in text
+    assert "previous OOM kill" in text
 
 
 @pytest.mark.parametrize("width", [40, 80])

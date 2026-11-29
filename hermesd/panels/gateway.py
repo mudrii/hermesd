@@ -40,7 +40,7 @@ def render_gateway(state: DashboardState, theme: Theme, detail: bool = False) ->
 
 def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     gw = state.gateway
-    lines = Text()
+    lines = Text(no_wrap=True, overflow="ellipsis")
 
     if gw.running:
         dot, label = _serving_badge(gw, theme)
@@ -70,8 +70,11 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     elif gw.update_available or state.update_available:
         lines.append(" (update available)", style=theme.ui_warn)
 
+    status_length = len(lines)
+    # Keep warnings on the second body line even when the platform list is long.
+    _append_compact_warnings(lines, state, theme)
     if gw.platforms:
-        lines.append("    ")
+        lines.append("\n  " if len(lines) > status_length else "    ")
         for p in gw.platforms:
             dot_color = theme.ui_ok if p.state == "connected" else theme.ui_error
             lines.append(f"{sanitize_terminal_text(_platform_label(p))}:", style=theme.ui_label)
@@ -81,9 +84,6 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
             if p.needs_attention:
                 lines.append("! ", style=f"bold {theme.ui_warn}")
             lines.append(" ")
-    # The wide overview gives this row two content lines, so warnings go
-    # straight under the status line and the directory count comes last.
-    _append_compact_warnings(lines, state, theme)
     if state.channels.platform_count:
         lines.append("\n  Directory: ", style=theme.ui_label)
         lines.append(f"{state.channels.platform_count} platforms", style=theme.banner_text)
