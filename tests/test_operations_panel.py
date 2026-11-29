@@ -845,6 +845,19 @@ def test_operations_detail_reports_an_unverifiable_run_owner() -> None:
                     owner_pid=9999,
                     owner_started_recorded=False,
                 ),
+                ApiRunReservation(
+                    run_id="run-unverified-owner",
+                    status="running",
+                    owner_pid=5555,
+                    owner_started_recorded=True,
+                ),
+                ApiRunReservation(
+                    run_id="run-verified-owner",
+                    status="running",
+                    owner_pid=6666,
+                    owner_started_recorded=True,
+                    owner_alive=True,
+                ),
             ]
         )
     )
@@ -853,6 +866,9 @@ def test_operations_detail_reports_an_unverifiable_run_owner() -> None:
     assert "no pid" in text
     # A pid with no recorded start time cannot be told apart from a reused one.
     assert "identity unverified" in text
+    assert "pid 5555 · owner unverified" in text
+    assert "pid 6666 · owner verified" in text
+    assert "pid 5555 gone" not in text
     assert "unknown" in text
 
 

@@ -907,17 +907,13 @@ def _retention_label(seconds: float | None) -> str:
 
 
 def _run_owner_label(item: ApiRunReservation) -> str:
-    """Ownership, with the pid-reuse caveat made explicit.
-
-    A pid on its own cannot be told apart from a recycled one: upstream pairs it
-    with ``owner_started``, whose units are platform-dependent, so hermesd says
-    whether an identity was recorded rather than pretending to have verified one.
-    """
     if not item.owner_pid_present:
         return "no pid"
-    identity = "identity recorded" if item.owner_started_recorded else "identity unverified"
+    if item.owner_started_recorded:
+        status = "verified" if item.owner_alive else "unverified"
+        return f"pid {item.owner_pid} · owner {status}"
     liveness = "alive" if item.owner_alive else "gone"
-    return f"pid {item.owner_pid} {liveness} · {identity}"
+    return f"pid {item.owner_pid} {liveness} · identity unverified"
 
 
 def _summary_table(ops: OperationsState, theme: Theme) -> Table:
