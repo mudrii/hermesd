@@ -244,7 +244,6 @@ class DashboardApp:
             raise ValueError("refresh_rate must be positive")
         if log_tail_bytes <= 0:
             raise ValueError("log_tail_bytes must be positive")
-        self._home = hermes_home
         self._refresh_rate = refresh_rate
         self._no_color = no_color
         self._collector = Collector(
@@ -252,11 +251,12 @@ class DashboardApp:
             profile_name=profile_name,
             log_tail_bytes=log_tail_bytes,
         )
-        self._theme = load_theme(hermes_home)
+        self._home = self._collector.root_home
+        self._theme = load_theme(self._home)
         self._view = ViewState()
         profile_mode_label = "root" if profile_name is None else f"profile:{profile_name}"
         self._state: DashboardState = DashboardState(
-            hermes_home=hermes_home,
+            hermes_home=self._home,
             selected_profile=profile_name,
             profile_mode_label=profile_mode_label,
         )

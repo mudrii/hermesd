@@ -177,19 +177,20 @@ def main(argv: list[str] | None = None) -> None:
     if not hermes_home.is_dir():
         print(f"Error: {hermes_home} does not exist", file=sys.stderr)
         sys.exit(1)
+    bound_home = hermes_home.resolve()
     if args.snapshot_file is not None:
         raw_snapshot_path = args.snapshot_file.expanduser()
         if raw_snapshot_path.is_symlink():
             print("Error: --snapshot-file must not be a symlink", file=sys.stderr)
             sys.exit(1)
-        if _snapshot_file_inside_hermes_home(args.snapshot_file, hermes_home):
+        if _snapshot_file_inside_hermes_home(args.snapshot_file, bound_home):
             print("Error: --snapshot-file must not write under hermes home", file=sys.stderr)
             sys.exit(1)
     from hermesd.app import DashboardApp
 
     try:
         app = DashboardApp(
-            hermes_home=hermes_home,
+            hermes_home=bound_home,
             refresh_rate=args.refresh_rate,
             no_color=args.no_color,
             profile_name=profile_name,
@@ -235,7 +236,10 @@ def main(argv: list[str] | None = None) -> None:
                 if output_path.is_symlink():
                     print("Error: --snapshot-file must not be a symlink", file=sys.stderr)
                     sys.exit(1)
-                if _snapshot_file_inside_hermes_home(output_path, hermes_home):
+                if any(
+                    _snapshot_file_inside_hermes_home(output_path, home)
+                    for home in (bound_home, hermes_home)
+                ):
                     print(
                         "Error: --snapshot-file must not write under hermes home", file=sys.stderr
                     )

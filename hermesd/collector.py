@@ -1218,7 +1218,10 @@ class Collector:
         host_rendezvous_path: Path | None = None,
         managed_config_path: Path | None = None,
     ):
-        self._root_home = hermes_home
+        # File readers and open databases must share the same home for this
+        # Collector's lifetime, even if the caller later retargets an alias.
+        with contextlib.suppress(OSError):
+            hermes_home = _resolve_path_or_oserror(hermes_home)
         self._host_rendezvous_path = host_rendezvous_path
         self._gateway_launch_readout: tuple[int, tuple[Path, str]] | None = None
         self._installed_git_probe: tuple[GitStoreSignature, float, tuple[str, str]] | None = None
@@ -1397,6 +1400,11 @@ class Collector:
         # serializes its own access, so a slow collect pass (git subprocesses,
         # per-profile DB snapshots) must not stall message search.
         self._lock = threading.RLock()
+
+    @property
+    def root_home(self) -> Path:
+        """Return the home shared by this Collector's readers."""
+        return self._paths.root_home
 
     def collect(self) -> DashboardState:
         with self._lock:

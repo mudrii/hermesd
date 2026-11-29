@@ -12,6 +12,7 @@ from hermesd.collect.cron import _cron_error_excerpt
 from hermesd.collect.plugins import install_provenance
 from hermesd.collect.sessions import _summarize_breakdown, _top_sessions
 from hermesd.collector import Collector
+from tests.conftest import _write_minimal_state_db
 
 
 def test_status_values_are_printable_before_snapshot_rendering(hermes_home: Path) -> None:
@@ -68,12 +69,20 @@ def test_path_checker_rejects_a_loop_inside_the_root(hermes_home: Path) -> None:
     assert not _path_resolves_under(alias / "record.json", hermes_home)
 
 
-def test_retargeted_home_alias_refreshes_confined_sources(tmp_path: Path) -> None:
+@pytest.mark.parametrize("profile_name", [None, "coding"])
+def test_retargeted_home_alias_switches_both_sources_on_restart(
+    tmp_path: Path, profile_name: str | None
+) -> None:
     targets = tmp_path / "homes"
     original = targets / "original"
     moved = targets / "moved"
     for home, count in ((original, 1), (moved, 2)):
         home.mkdir(parents=True)
+        db_home = home
+        if profile_name is not None:
+            db_home = home / "profiles" / profile_name
+            db_home.mkdir(parents=True)
+        _write_minimal_state_db(db_home / "state.db", home.name, "cli")
         (home / "gateway-connections.json").write_text(
             json.dumps({"connections": [{"kind": "remote"}] * count})
         )
@@ -84,8 +93,11 @@ def test_retargeted_home_alias_refreshes_confined_sources(tmp_path: Path) -> Non
     home_alias = aliases / "hermes"
     home_alias.symlink_to(current, target_is_directory=True)
 
-    with closing(Collector(home_alias)) as collector:
-        assert collector.collect().operations.fleet_relay.connection_count == 1
+    with closing(Collector(home_alias, profile_name=profile_name)) as collector:
+        before = collector.collect()
+        assert not before.health.failed_sources
+        assert [session.session_id for session in before.sessions] == ["original"]
+        assert before.operations.fleet_relay.connection_count == 1
         replacement = targets / "next"
         replacement.symlink_to(moved, target_is_directory=True)
         registry = home_alias / "gateway-connections.json"
@@ -94,8 +106,15 @@ def test_retargeted_home_alias_refreshes_confined_sources(tmp_path: Path) -> Non
         assert _path_resolves_under(registry, home_alias)
 
         state = collector.collect()
-        assert "fleet_connections" not in state.health.failed_sources
-        assert state.operations.fleet_relay.connection_count == 2
+        assert state.operations.fleet_relay.connection_count == 1
+        assert [session.session_id for session in state.sessions] == ["original"]
+        assert not state.health.failed_sources
+
+    with closing(Collector(home_alias, profile_name=profile_name)) as collector:
+        restarted = collector.collect()
+    assert restarted.operations.fleet_relay.connection_count == 2
+    assert [session.session_id for session in restarted.sessions] == ["moved"]
+    assert not restarted.health.failed_sources
 
 
 def test_desktop_registry_detects_an_atomic_same_timestamp_replacement(hermes_home: Path) -> None:
