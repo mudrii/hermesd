@@ -328,6 +328,7 @@ from hermesd.collect.sessions import (
     _session_cost_is_reported,
     _session_lease_fields,
     _SessionCoordinationRows,
+    _subagent_expired_count,
     _summarize_breakdown,
     _summarize_tokens,
     _summarize_window,
@@ -3643,11 +3644,20 @@ class Collector:
                     outbox_count += 1
         rows = readout.coordination if readout is not None else _SessionCoordinationRows()
         if rows.authority_present or outbox_count:
+            expired = rows.subagent_by_state.get("expired", 0)
+            if rows.subagent_expiry_available and rows.subagent_total:
+                # Deadlines pass even when the shared state.db readout stays cached.
+                now = self._clock()
+                expired = self._db.run_readout(lambda conn: _subagent_expired_count(conn, now))
+            owner_pids = tuple(sorted({pid for pid, _, _ in rows.subagent_owner_rows}))
             coord = coord.model_copy(
                 update=_authority_fields(
                     rows,
-                    now=self._clock(),
+                    expired=expired,
                     pid_exists=self._pid_exists,
+                    observed_owner_start_times=self._process_start_times(owner_pids)
+                    if owner_pids
+                    else {},
                     worker_outbox_count=outbox_count,
                 )
             )
@@ -4660,8 +4670,8 @@ class Collector:
 
     def _with_kanban_boards(self, state: KanbanState) -> KanbanState:
         boards: list[KanbanBoardSummary] = []
-        archived_board_count = 0
         archived_slugs: set[str] = set()
+        active_slugs: set[str] = set()
         root_db = self._paths.shared_path("kanban.db")
         if (
             root_db.exists()
@@ -4687,6 +4697,8 @@ class Collector:
                         for status in ("blocked", "failed", "error")
                     ),
                     stale_claim_count=state.stale_claim_count,
+                    expired_claim_count=state.expired_claim_count,
+                    stale_heartbeat_count=state.stale_heartbeat_count,
                     block_kind_counts=root_block_kinds,
                 )
             )
@@ -4703,62 +4715,59 @@ class Collector:
                     continue
                 if board_dir.name == "_archived":
                     with contextlib.suppress(OSError):
-                        archived_board_count += sum(
-                            1
-                            for child in islice(board_dir.iterdir(), _BOUNDED_SCAN_LIMIT)
-                            if child.is_dir() and not child.is_symlink()
-                        )
+                        for child in islice(board_dir.iterdir(), _BOUNDED_SCAN_LIMIT):
+                            if child.is_dir() and not child.is_symlink():
+                                archive = re.fullmatch(r"(.+)-[0-9]{9,}(?:-[0-9]+)?", child.name)
+                                archived_slugs.add(archive[1] if archive else child.name)
                     continue
-                if board_dir.name.startswith("."):
+                slug = board_dir.name
+                if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", slug) or slug == "default":
                     continue
                 board_meta_path = board_dir / "board.json"
                 if (
-                    _safe_child_path(board_meta_path, self._paths.root_home)
-                    and _exists_strict(board_meta_path)
-                    and _coerce_bool(self._read_json_cached(board_meta_path).get("archived"))
+                    not _safe_child_path(board_meta_path, self._paths.root_home)
+                    or not board_meta_path.is_file()
                 ):
-                    archived_board_count += 1
-                    archived_slugs.add(board_dir.name)
                     continue
+                if _coerce_bool(self._read_json_cached(board_meta_path).get("archived")):
+                    archived_slugs.add(slug)
+                    continue
+                active_slugs.add(slug)
                 db_path = board_dir / "kanban.db"
                 if (
                     not db_path.exists()
                     or db_path.is_symlink()
                     or not _path_resolves_under(db_path, self._paths.root_home)
                 ):
+                    board = self._kanban_board_cache.get(slug) or KanbanBoardSummary(slug=slug)
+                    boards.append(board.model_copy(update={"current": slug == state.current_board}))
                     continue
                 try:
                     read_path, snapshotted = self._kanban_read_path(db_path)
                     summary = _read_kanban_board_summary(
                         read_path,
-                        slug=board_dir.name,
-                        current=board_dir.name == state.current_board,
-                        claim_ttl_seconds=state.claim_ttl_seconds,
+                        slug=slug,
+                        current=slug == state.current_board,
                         now=self._clock(),
                         resolved=snapshotted,
                         protected_home=self._paths.root_home,
                     )
                 except (sqlite3.Error, OSError) as exc:
-                    self._kanban_board_errors.append(
-                        f"{board_dir.name}: {_safe_exception_text(exc)}"
-                    )
-                    cached = self._kanban_board_cache.get(board_dir.name)
+                    self._kanban_board_errors.append(f"{slug}: {_safe_exception_text(exc)}")
+                    cached = self._kanban_board_cache.get(slug)
                     if cached is not None:
                         boards.append(
-                            cached.model_copy(
-                                update={"current": board_dir.name == state.current_board}
-                            )
+                            cached.model_copy(update={"current": slug == state.current_board})
                         )
                     continue
-                self._kanban_board_cache[board_dir.name] = summary
+                self._kanban_board_cache[slug] = summary
                 boards.append(summary)
         return state.model_copy(
             update={
                 "board_count": len(boards),
-                "archived_board_count": archived_board_count,
-                "current_board_archived": bool(
-                    state.current_board and state.current_board in archived_slugs
-                ),
+                "archived_board_count": len(archived_slugs),
+                "current_board_archived": state.current_board in archived_slugs
+                and state.current_board not in active_slugs,
                 "boards": boards,
             }
         )

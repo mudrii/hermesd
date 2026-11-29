@@ -429,7 +429,7 @@ def test_bdd_kanban_900s_ttl_archived_tombstones_and_block_columns(hermes_home: 
     create_kanban_db_tables(c2)
     c2.commit()
     c2.close()
-    (boards / "_archived" / "old-board-20261101").mkdir(parents=True)
+    (boards / "_archived" / f"old-board-{now}").mkdir(parents=True)
     (hermes_home / "kanban" / "current").write_text("old-board\n")
 
     c = Collector(hermes_home, clock=lambda: float(now))
@@ -440,7 +440,7 @@ def test_bdd_kanban_900s_ttl_archived_tombstones_and_block_columns(hermes_home: 
 
     assert state.kanban.claim_ttl_seconds == 900
     assert state.kanban.stale_claim_count == 0
-    assert state.kanban.archived_board_count == 2
+    assert state.kanban.archived_board_count == 1
     assert state.kanban.current_board_archived is True
     assert [b.slug for b in state.kanban.boards] == ["root"]
     assert state.kanban.boards[0].block_kind_counts == {"needs_input": 1}
@@ -1409,9 +1409,9 @@ def test_bdd_p1_1_unified_authority_workers_subagents_and_managed_worker_log(
     )
     conn.execute(
         "INSERT INTO resumable_subagents VALUES "
-        "('sub1', 'paused', 1, 'idle', 4201, 1000, '{\"secret\":\"RECORD_SECRET\"}', ?, ?, ?),"
+        "('sub1', 'claimed', 1, 'gateway_shutdown', 4201, ?, '{\"secret\":\"RECORD_SECRET\"}', ?, ?, ?),"
         "('sub2', 'running', 0, NULL, 9999, 1000, '{\"secret\":\"RECORD_SECRET_2\"}', ?, ?, ?)",
-        (now - 300, now - 60, now + 3600, now - 600, now - 300, now - 10),
+        (int((now - 300) * 100), now - 300, now - 60, now + 3600, now - 600, now - 300, now - 10),
     )
     conn.commit()
     conn.close()
@@ -1435,7 +1435,12 @@ def test_bdd_p1_1_unified_authority_workers_subagents_and_managed_worker_log(
 
     monkeypatch.setattr(sqlite3, "connect", tracing_connect)
 
-    c = Collector(hermes_home, clock=lambda: now, pid_exists=lambda p: p == 4201)
+    c = Collector(
+        hermes_home,
+        clock=lambda: now,
+        pid_exists=lambda p: p == 4201,
+        process_start_times=lambda pids: {4201: now - 300},
+    )
     try:
         state = c.collect()
     finally:
@@ -1478,7 +1483,7 @@ def test_bdd_p1_1_unified_authority_workers_subagents_and_managed_worker_log(
     assert auth.worker_outbox_count == 2
     assert auth.subagent_total == 2
     assert auth.subagent_pinned_count == 1
-    assert auth.subagent_expired_count == 1
+    assert auth.subagent_expired_count == 0
     assert auth.subagent_live_owner_count == 1
     assert auth.subagent_dead_owner_count == 1
 

@@ -200,7 +200,13 @@ def _summary_table(kanban: KanbanState, theme: Theme) -> Table:
         if kanban.current_board_archived:
             current_label += " (⚠ archived)"
         summary.add_row("Current Board", current_label)
-    if kanban.stale_claim_count:
+    if kanban.expired_claim_count:
+        summary.add_row("Expired Claim Deadlines", str(kanban.expired_claim_count))
+    if kanban.stale_heartbeat_count:
+        summary.add_row("Stale Worker Heartbeats", str(kanban.stale_heartbeat_count))
+    if kanban.stale_claim_count and not (
+        kanban.expired_claim_count or kanban.stale_heartbeat_count
+    ):
         summary.add_row("Stale Claims", str(kanban.stale_claim_count))
     if kanban.worker_pid_reused_count:
         summary.add_row("Reused Worker PIDs", str(kanban.worker_pid_reused_count))

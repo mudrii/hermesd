@@ -1189,11 +1189,14 @@ def _authority_section(coord: SessionCoordinationState, theme: Theme) -> Rendera
     if auth.runtime_epoch or auth.instance_id:
         inst = f" ({escape(auth.instance_id)})" if auth.instance_id else ""
         table.add_row("Authority", f"epoch {auth.runtime_epoch}{inst}")
-    if auth.admissions_by_status:
+    if auth.admissions_by_status or auth.admissions_by_intent or auth.admissions_by_outcome:
         parts = [f"{k} {v}" for k, v in sorted(auth.admissions_by_status.items())]
         if auth.admissions_by_intent:
             intents = ", ".join(f"{k}:{v}" for k, v in sorted(auth.admissions_by_intent.items()))
             parts.append(f"intents [{intents}]")
+        if auth.admissions_by_outcome:
+            outcomes = ", ".join(f"{k}:{v}" for k, v in sorted(auth.admissions_by_outcome.items()))
+            parts.append(f"outcomes [{outcomes}]")
         table.add_row("Admissions", escape(" · ".join(parts)))
     if auth.workers_by_status or auth.worker_receipt_count or auth.worker_outbox_count:
         wparts = [f"{auth.workers_active} active"]
@@ -1217,6 +1220,10 @@ def _authority_section(coord: SessionCoordinationState, theme: Theme) -> Rendera
             sparts.append(
                 f"owners {auth.subagent_live_owner_count} live / {auth.subagent_dead_owner_count} dead"
             )
+        if auth.subagent_unverified_owner_count:
+            sparts.append(f"{auth.subagent_unverified_owner_count} owners unverified")
+        if auth.subagent_by_stop_cause.get("gateway_shutdown"):
+            sparts.append(f"{auth.subagent_by_stop_cause['gateway_shutdown']} gateway shutdown")
         table.add_row("Subagents", escape(" · ".join(sparts)))
     return table
 

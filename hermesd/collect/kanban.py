@@ -39,10 +39,9 @@ from hermesd.models import (
 )
 from hermesd.paths import HermesPaths
 
-# Fallback for kanban.claim_ttl_seconds: a task claim older than this with no
-# heartbeat is treated as abandoned. Mirrors hermes-agent v0.23's 900s default
-# (hermes_cli/kanban_db.py:280).
+# Defaults from v0.23's hermes_cli/kanban_db.py.
 _DEFAULT_CLAIM_TTL_SECONDS = 900
+_CLAIM_HEARTBEAT_MAX_STALE_SECONDS = 3600
 
 # Failure circuit breaker: the trip threshold order is per-task max_retries >
 # the dispatcher's kanban.failure_limit config > DEFAULT_FAILURE_LIMIT = 2
@@ -164,11 +163,13 @@ def _read_kanban_state(
         recent_task_rows = _read_recent_enriched_tasks(conn, selected_task_cols)
         worker_lost_count = 0
         pr_accepted_count = 0
-        if _table_exists(conn, "task_events") and _column_exists(conn, "task_events", "event_type"):
+        event_cols = _table_columns(conn, "task_events")
+        event_kind = "kind" if "kind" in event_cols else "event_type"
+        if event_kind in event_cols:
             event_counts = _count_by(
                 conn,
-                "SELECT event_type, COUNT(*) FROM task_events "
-                "WHERE event_type IN ('worker_lost', 'pr_acceptance') GROUP BY event_type",
+                f"SELECT {event_kind}, COUNT(*) FROM task_events "
+                f"WHERE {event_kind} IN ('worker_lost', 'pr_acceptance') GROUP BY {event_kind}",
             )
             worker_lost_count = int(event_counts.get("worker_lost") or 0)
             pr_accepted_count = int(event_counts.get("pr_acceptance") or 0)
@@ -183,11 +184,7 @@ def _read_kanban_state(
                 "attachment_count": _table_count_or_zero(conn, "task_attachments"),
                 "worker_lost_event_count": worker_lost_count,
                 "pr_accepted_event_count": pr_accepted_count,
-                "stale_claim_count": _stale_claim_count_from_tasks(
-                    conn,
-                    base_state.claim_ttl_seconds,
-                    now,
-                ),
+                **_claim_attention_counts(conn, now),
                 "status_counts": status_counts,
                 "assignee_counts": assignee_counts,
                 "active_tasks": [
@@ -233,7 +230,6 @@ def _read_kanban_board_summary(
     *,
     slug: str,
     current: bool,
-    claim_ttl_seconds: int,
     now: float,
     resolved: bool = False,
     protected_home: Path | None = None,
@@ -251,7 +247,7 @@ def _read_kanban_board_summary(
                 conn,
                 "SELECT COUNT(*) FROM tasks WHERE status IN ('blocked', 'failed', 'error')",
             ),
-            stale_claim_count=_stale_claim_count_from_tasks(conn, claim_ttl_seconds, now),
+            **_claim_attention_counts(conn, now),
             block_kind_counts=(
                 _count_by(
                     conn,
@@ -264,26 +260,31 @@ def _read_kanban_board_summary(
         )
 
 
-def _stale_claim_count_from_tasks(
-    conn: sqlite3.Connection, claim_ttl_seconds: int, now_epoch: float
-) -> int:
-    if not _table_exists(conn, "tasks"):
-        return 0
+def _claim_attention_counts(conn: sqlite3.Connection, now_epoch: float) -> dict[str, int]:
+    columns = _table_columns(conn, "tasks")
+    if not {"status"}.issubset(columns) or not {"claim_expires", "last_heartbeat_at"} & columns:
+        return {}
     now = int(now_epoch)
-    ttl = claim_ttl_seconds if claim_ttl_seconds > 0 else _DEFAULT_CLAIM_TTL_SECONDS
-    conditions = []
-    if _column_exists(conn, "tasks", "claim_expires"):
-        conditions.append(f"COALESCE(claim_expires, 0) > 0 AND claim_expires < {now}")
-    if _column_exists(conn, "tasks", "last_heartbeat_at"):
-        conditions.append(f"COALESCE(last_heartbeat_at, 0) > 0 AND last_heartbeat_at < {now - ttl}")
-    if not conditions:
-        return 0
-    return _count_rows(
-        conn,
-        f"SELECT COUNT(*) FROM tasks WHERE status IN ({_ACTIVE_TASK_STATUS_SQL}) AND ("
-        + " OR ".join(f"({condition})" for condition in conditions)
-        + ")",
+    expired = (
+        f"status = 'running' AND CAST(claim_expires AS INTEGER) BETWEEN 1 AND {now - 1}"
+        if "claim_expires" in columns
+        else "0"
     )
+    old_heartbeat = (
+        "CAST(last_heartbeat_at AS INTEGER) BETWEEN 1 "
+        f"AND {now - _CLAIM_HEARTBEAT_MAX_STALE_SECONDS - 1}"
+        if "last_heartbeat_at" in columns
+        else "0"
+    )
+    row = _query_rows(
+        conn,
+        "SELECT "
+        f"COUNT(CASE WHEN ({expired}) OR ({old_heartbeat}) THEN 1 END) AS stale_claim_count, "
+        f"COUNT(CASE WHEN {expired} THEN 1 END) AS expired_claim_count, "
+        f"COUNT(CASE WHEN {old_heartbeat} THEN 1 END) AS stale_heartbeat_count "
+        f"FROM tasks WHERE status IN ({_ACTIVE_TASK_STATUS_SQL})",
+    )[0]
+    return {key: _coerce_int(value) for key, value in row.items()}
 
 
 def _read_task_links(conn: sqlite3.Connection) -> list[KanbanTaskLink]:

@@ -943,6 +943,7 @@ class AuthorityState(BaseModel):
     instance_id: str = ""
     admissions_by_status: dict[str, int] = Field(default_factory=dict)
     admissions_by_intent: dict[str, int] = Field(default_factory=dict)
+    admissions_by_outcome: dict[str, int] = Field(default_factory=dict)
     admissions_queued: int = 0
     admissions_started: int = 0
     admissions_unknown: int = 0
@@ -954,10 +955,12 @@ class AuthorityState(BaseModel):
     worker_outbox_count: int = 0
     subagent_total: int = 0
     subagent_by_state: dict[str, int] = Field(default_factory=dict)
+    subagent_by_stop_cause: dict[str, int] = Field(default_factory=dict)
     subagent_pinned_count: int = 0
     subagent_expired_count: int = 0
     subagent_live_owner_count: int = 0
     subagent_dead_owner_count: int = 0
+    subagent_unverified_owner_count: int = 0
 
 
 class SessionCoordinationState(BaseModel):
@@ -2559,6 +2562,8 @@ class KanbanBoardSummary(BaseModel):
     run_count: int = 0
     problem_count: int = 0
     stale_claim_count: int = 0
+    expired_claim_count: int = 0
+    stale_heartbeat_count: int = 0
     block_kind_counts: dict[str, int] = Field(default_factory=dict)
 
 
@@ -2580,6 +2585,8 @@ class KanbanState(BaseModel):
     current_board: str = ""
     current_board_archived: bool = False
     stale_claim_count: int = 0
+    expired_claim_count: int = 0
+    stale_heartbeat_count: int = 0
     # Listed tasks and runs whose live worker pid now belongs to another
     # process (``kanban_worker_identity`` source).
     worker_pid_reused_count: int = 0

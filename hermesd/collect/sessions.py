@@ -41,9 +41,11 @@ from hermesd.collect.sqlite_util import (
     _count_by,
     _count_rows,
     _query_rows,
+    _table_columns,
     _table_count_or_zero,
     _table_exists,
 )
+from hermesd.collect.system import _fingerprint_start_epoch, _worker_identity
 from hermesd.file_cache import _read_capped
 from hermesd.models import (
     AUTHORITATIVE_COST_STATUSES,
@@ -64,6 +66,7 @@ from hermesd.models import (
     TokenWindowSummary,
     TopSession,
     UsageAnalytics,
+    WorkerIdentity,
 )
 
 
@@ -543,13 +546,16 @@ class _SessionCoordinationRows:
     instance_id: str = ""
     admissions_by_status: Mapping[str, int] = field(default_factory=dict)
     admissions_by_intent: Mapping[str, int] = field(default_factory=dict)
+    admissions_by_outcome: Mapping[str, int] = field(default_factory=dict)
     workers_by_kind: Mapping[str, int] = field(default_factory=dict)
     workers_by_status: Mapping[str, int] = field(default_factory=dict)
     worker_receipt_count: int = 0
     subagent_total: int = 0
     subagent_by_state: Mapping[str, int] = field(default_factory=dict)
+    subagent_by_stop_cause: Mapping[str, int] = field(default_factory=dict)
     subagent_pinned_count: int = 0
-    subagent_meta_rows: tuple[tuple[int, float | None], ...] = ()
+    subagent_owner_rows: tuple[tuple[int, int, int], ...] = ()
+    subagent_expiry_available: bool = False
 
 
 def _read_session_coordination_rows(
@@ -729,12 +735,53 @@ def _read_generation_rows(conn: Any) -> dict[str, Any]:
 
 _ADMISSION_STATUSES = ("queued", "started", "unknown", "terminal")
 _ADMISSION_INTENTS = ("queue", "steer", "redirect")
+_ADMISSION_OUTCOMES = (
+    "completed",
+    "interrupted",
+    "rejected",
+    "failed",
+    "cancelled",
+    "steering",
+    "steered",
+)
 _WORKER_KINDS = ("cron", "child", "compute", "kanban")
 _WORKER_STATUSES = ("registered", "running", "unknown", "terminal")
-_SUBAGENT_META_ROW_LIMIT = 500
+_SUBAGENT_OWNER_GROUP_LIMIT = 500
+_ACTIVE_SUBAGENT_STATES = ("running", "claimed")
+_EXPIRING_SUBAGENT_STATES = ("resumable", "completed", "stopped", "superseded")
+_SUBAGENT_STATES = (*_ACTIVE_SUBAGENT_STATES, *_EXPIRING_SUBAGENT_STATES, "expired")
 
 
-def _read_authority_rows(conn: Any) -> dict[str, Any]:
+def _authority_histogram(
+    conn: sqlite3.Connection,
+    table: str,
+    column: str,
+    columns: frozenset[str],
+    values: tuple[str, ...],
+) -> dict[str, int]:
+    if column not in columns:
+        return {}
+    placeholders = ", ".join("?" * len(values))
+    return _count_by(
+        conn,
+        f"SELECT {column}, COUNT(*) FROM {table} WHERE {column} IN ({placeholders}) GROUP BY {column}",
+        values,
+    )
+
+
+def _subagent_expired_count(conn: sqlite3.Connection, now: float) -> int:
+    placeholders = ", ".join("?" * len(_EXPIRING_SUBAGENT_STATES))
+    # The reaper expires overdue parked and terminal rows even when pinned,
+    # clearing the pin in the same write. Live or claimed rows are excluded.
+    return _count_rows(
+        conn,
+        "SELECT COUNT(*) FROM resumable_subagents WHERE state = 'expired' "
+        f"OR (expires_at <= ? AND state IN ({placeholders}))",
+        (now, *_EXPIRING_SUBAGENT_STATES),
+    )
+
+
+def _read_authority_rows(conn: sqlite3.Connection) -> dict[str, Any]:
     """Read unified gateway authority, worker, and subagent counts without content columns.
 
     Strictly never selects ``payload_json``, ``lineage_json``, ``adoption_digest``,
@@ -743,97 +790,95 @@ def _read_authority_rows(conn: Any) -> dict[str, Any]:
     present = False
     runtime_epoch = 0
     instance_id = ""
-    if _table_exists(conn, "runtime_epoch"):
+    epoch_columns = _table_columns(conn, "runtime_epoch")
+    if {"singleton", "epoch"}.issubset(epoch_columns):
+        selected_epoch = "epoch, instance_id" if "instance_id" in epoch_columns else "epoch"
         rows = _query_rows(
-            conn, "SELECT epoch, instance_id FROM runtime_epoch WHERE singleton = 1 LIMIT 1"
+            conn, f"SELECT {selected_epoch} FROM runtime_epoch WHERE singleton = 1 LIMIT 1"
         )
         if rows:
             present = True
             runtime_epoch = max(0, _coerce_int(rows[0].get("epoch")))
             instance_id = _printable_capped(rows[0].get("instance_id"), 64)
 
-    admissions_by_status: dict[str, int] = {}
-    admissions_by_intent: dict[str, int] = {}
-    if _table_exists(conn, "session_admissions"):
-        status_ph = ", ".join("?" * len(_ADMISSION_STATUSES))
-        admissions_by_status = _count_by(
-            conn,
-            f"SELECT status, COUNT(*) FROM session_admissions WHERE status IN ({status_ph}) GROUP BY status",
-            _ADMISSION_STATUSES,
-        )
-        intent_ph = ", ".join("?" * len(_ADMISSION_INTENTS))
-        admissions_by_intent = _count_by(
-            conn,
-            f"SELECT intent, COUNT(*) FROM session_admissions WHERE intent IN ({intent_ph}) GROUP BY intent",
-            _ADMISSION_INTENTS,
-        )
-        if admissions_by_status or admissions_by_intent:
-            present = True
-
-    workers_by_kind: dict[str, int] = {}
-    workers_by_status: dict[str, int] = {}
-    if _table_exists(conn, "worker_executions"):
-        kind_ph = ", ".join("?" * len(_WORKER_KINDS))
-        workers_by_kind = _count_by(
-            conn,
-            f"SELECT kind, COUNT(*) FROM worker_executions WHERE kind IN ({kind_ph}) GROUP BY kind",
-            _WORKER_KINDS,
-        )
-        wstatus_ph = ", ".join("?" * len(_WORKER_STATUSES))
-        workers_by_status = _count_by(
-            conn,
-            f"SELECT status, COUNT(*) FROM worker_executions WHERE status IN ({wstatus_ph}) GROUP BY status",
-            _WORKER_STATUSES,
-        )
-        if workers_by_kind or workers_by_status:
-            present = True
-
+    admissions_table = "session_admissions"
+    admissions_columns = _table_columns(conn, admissions_table)
+    admissions_by_status = _authority_histogram(
+        conn, admissions_table, "status", admissions_columns, _ADMISSION_STATUSES
+    )
+    admissions_by_intent = _authority_histogram(
+        conn, admissions_table, "intent", admissions_columns, _ADMISSION_INTENTS
+    )
+    admissions_by_outcome = _authority_histogram(
+        conn, admissions_table, "outcome", admissions_columns, _ADMISSION_OUTCOMES
+    )
+    workers_table = "worker_executions"
+    worker_columns = _table_columns(conn, workers_table)
+    workers_by_kind = _authority_histogram(
+        conn, workers_table, "kind", worker_columns, _WORKER_KINDS
+    )
+    workers_by_status = _authority_histogram(
+        conn, workers_table, "status", worker_columns, _WORKER_STATUSES
+    )
     worker_receipt_count = _table_count_or_zero(conn, "worker_receipts")
-    if worker_receipt_count > 0:
-        present = True
 
-    subagent_total = 0
-    subagent_by_state: dict[str, int] = {}
+    subagents_table = "resumable_subagents"
+    subagent_cols = _table_columns(conn, subagents_table)
+    subagent_total = _table_count_or_zero(conn, subagents_table)
+    subagent_by_state = _authority_histogram(
+        conn, subagents_table, "state", subagent_cols, _SUBAGENT_STATES
+    )
+    subagent_by_stop_cause = _authority_histogram(
+        conn, subagents_table, "stop_cause", subagent_cols, ("gateway_shutdown",)
+    )
     subagent_pinned_count = 0
-    subagent_meta: list[tuple[int, float | None]] = []
-    if _table_exists(conn, "resumable_subagents"):
-        subagent_total = _table_count_or_zero(conn, "resumable_subagents")
-        if subagent_total > 0:
-            present = True
-            raw_sub_states = _count_by(
-                conn,
-                "SELECT COALESCE(state, 'unknown'), COUNT(*) "
-                "FROM resumable_subagents GROUP BY state ORDER BY 2 DESC LIMIT 16",
-            )
-            subagent_by_state = {
-                _printable_capped(k, 32) or "unknown": v for k, v in raw_sub_states.items()
-            }
-            subagent_pinned_count = _count_rows(
-                conn, "SELECT COUNT(*) FROM resumable_subagents WHERE COALESCE(pinned, 0) != 0"
-            )
-            for row in _query_rows(
-                conn,
-                f"SELECT owner_pid, expires_at FROM resumable_subagents LIMIT {_SUBAGENT_META_ROW_LIMIT}",
-            ):
-                raw_pid = row.get("owner_pid")
-                pid = 0 if isinstance(raw_pid, bool) else _coerce_int(raw_pid)
-                subagent_meta.append(
-                    (pid if 0 < pid <= _MAX_PID else 0, _optional_epoch(row.get("expires_at")))
+    if "pinned" in subagent_cols:
+        subagent_pinned_count = _count_rows(
+            conn, "SELECT COUNT(*) FROM resumable_subagents WHERE COALESCE(pinned, 0) != 0"
+        )
+    subagent_owners: list[tuple[int, int, int]] = []
+    if {"state", "owner_pid"}.issubset(subagent_cols):
+        start = "owner_started_at" if "owner_started_at" in subagent_cols else "NULL"
+        for row in _query_rows(
+            conn,
+            f"SELECT owner_pid, {start} AS started, COUNT(*) AS row_count FROM resumable_subagents "
+            "WHERE state IN ('running', 'claimed') AND owner_pid BETWEEN 1 AND ? "
+            f"GROUP BY owner_pid, {start} ORDER BY row_count DESC, owner_pid LIMIT {_SUBAGENT_OWNER_GROUP_LIMIT}",
+            (_MAX_PID,),
+        ):
+            subagent_owners.append(
+                (
+                    _coerce_int(row.get("owner_pid")),
+                    _coerce_int(row.get("started")),
+                    _coerce_int(row.get("row_count")),
                 )
+            )
 
     return {
-        "authority_present": present,
+        "authority_present": present
+        or bool(
+            admissions_by_status
+            or admissions_by_intent
+            or admissions_by_outcome
+            or workers_by_kind
+            or workers_by_status
+            or worker_receipt_count
+            or subagent_total
+        ),
         "runtime_epoch": runtime_epoch,
         "instance_id": instance_id,
         "admissions_by_status": admissions_by_status,
         "admissions_by_intent": admissions_by_intent,
+        "admissions_by_outcome": admissions_by_outcome,
         "workers_by_kind": workers_by_kind,
         "workers_by_status": workers_by_status,
         "worker_receipt_count": worker_receipt_count,
         "subagent_total": subagent_total,
         "subagent_by_state": subagent_by_state,
+        "subagent_by_stop_cause": subagent_by_stop_cause,
         "subagent_pinned_count": subagent_pinned_count,
-        "subagent_meta_rows": tuple(subagent_meta),
+        "subagent_owner_rows": tuple(subagent_owners),
+        "subagent_expiry_available": {"state", "expires_at"}.issubset(subagent_cols),
     }
 
 
@@ -1022,22 +1067,29 @@ def _generation_fields(rows: _SessionCoordinationRows) -> dict[str, Any]:
 def _authority_fields(
     rows: _SessionCoordinationRows,
     *,
-    now: float,
+    expired: int,
     pid_exists: Callable[[int], bool],
+    observed_owner_start_times: Mapping[int, float],
     worker_outbox_count: int = 0,
 ) -> dict[str, Any]:
-    """Materialize ``AuthorityState`` at ``now`` with live owner PID checks."""
-    expired = 0
+    """Materialize current owner identity for running and claimed subagents."""
     live_owners = 0
     dead_owners = 0
-    for pid, expires_at in rows.subagent_meta_rows:
-        if expires_at is not None and expires_at <= now:
-            expired += 1
-        if pid > 0:
-            if pid_exists(pid):
-                live_owners += 1
-            else:
-                dead_owners += 1
+    owner_alive = {pid: pid_exists(pid) for pid in {row[0] for row in rows.subagent_owner_rows}}
+    for pid, started, count in rows.subagent_owner_rows:
+        owner = _worker_identity(
+            pid,
+            _fingerprint_start_epoch(str(started)),
+            observed_owner_start_times,
+            owner_alive.__getitem__,
+        )
+        if owner is WorkerIdentity.LIVE:
+            live_owners += count
+        elif owner in (WorkerIdentity.DEAD, WorkerIdentity.REUSED):
+            dead_owners += count
+    active_subagents = sum(
+        rows.subagent_by_state.get(state, 0) for state in _ACTIVE_SUBAGENT_STATES
+    )
     admissions = dict(rows.admissions_by_status)
     workers = dict(rows.workers_by_status)
     return {
@@ -1047,6 +1099,7 @@ def _authority_fields(
             instance_id=rows.instance_id,
             admissions_by_status=admissions,
             admissions_by_intent=dict(rows.admissions_by_intent),
+            admissions_by_outcome=dict(rows.admissions_by_outcome),
             admissions_queued=int(admissions.get("queued") or 0),
             admissions_started=int(admissions.get("started") or 0),
             admissions_unknown=int(admissions.get("unknown") or 0),
@@ -1058,10 +1111,12 @@ def _authority_fields(
             worker_outbox_count=max(0, worker_outbox_count),
             subagent_total=rows.subagent_total,
             subagent_by_state=dict(rows.subagent_by_state),
+            subagent_by_stop_cause=dict(rows.subagent_by_stop_cause),
             subagent_pinned_count=rows.subagent_pinned_count,
             subagent_expired_count=expired,
             subagent_live_owner_count=live_owners,
             subagent_dead_owner_count=dead_owners,
+            subagent_unverified_owner_count=max(0, active_subagents - live_owners - dead_owners),
         )
     }
 
