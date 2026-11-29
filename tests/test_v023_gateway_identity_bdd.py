@@ -240,6 +240,95 @@ def test_calver_only_checkout_uses_project_version_from_release(
         assert collector.collect().gateway.hermes_version == "0.21.6+1"
 
 
+@pytest.mark.parametrize("confined", [True, False], ids=["confined", "outside-home"])
+def test_linked_checkout_requires_local_head_before_accepting_source_check(
+    hermes_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, confined: bool
+) -> None:
+    git = shutil.which("git")
+    if git is None:
+        pytest.skip("requires Git")
+    main = (hermes_home if confined else tmp_path) / "main-checkout"
+    main.mkdir()
+    install = hermes_home / "hermes-agent"
+
+    def git_run(cwd: Path, *args: str) -> str:
+        return subprocess.run(
+            [
+                git,
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                *args,
+            ],
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    git_run(main, "init", "--quiet")
+    git_run(main, "commit", "--quiet", "--allow-empty", "-m", "Release")
+    git_run(main, "tag", "v0.23.5")
+    git_run(main, "worktree", "add", "--quiet", "-b", "fixture-linked", str(install))
+    release = git_run(install, "rev-parse", "HEAD")
+    wrong_head = "c" * 40
+    source_check = hermes_home / "source-checks" / "checkout.json"
+
+    def record(head: str) -> None:
+        _json(
+            source_check,
+            identity={
+                "root": str(install.resolve()),
+                "home": str(hermes_home.resolve()),
+                "head": head,
+            },
+            status={"behind": 2, "updateAvailable": True, "sourceVersion": "0.23.6"},
+        )
+
+    if not confined:
+        # The stamp can identify the displayed package, but cannot prove the
+        # current HEAD of a checkout whose Git store is outside the home.
+        _json(
+            install / "install-stamp.json", displayVersion="0.23.4", source="git", commit=wrong_head
+        )
+    record(wrong_head)
+    original_run = subprocess.run
+    probes: list[list[str]] = []
+
+    def count_probes(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "--git-dir" in args:
+            probes.append(args)
+        return original_run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", count_probes)
+    with closing(Collector(hermes_home)) as collector:
+        stale = collector.collect()
+        assert (stale.gateway.hermes_version, stale.update_available) == (
+            "0.23.5" if confined else "0.23.4",
+            False,
+        )
+        probe_count = len(probes)
+        assert bool(probes) is confined
+        record(release)
+        current = collector.collect()
+        assert current.update_available is confined
+        assert len(probes) == probe_count
+        if confined:
+            git_run(install, "commit", "--quiet", "--allow-empty", "-m", "Advance linked checkout")
+            advanced = collector.collect()
+            assert advanced.gateway.hermes_version == "0.23.5+1"
+            assert not advanced.update_available
+            record(git_run(install, "rev-parse", "HEAD"))
+            assert collector.collect().update_available
+            git_run(install, "checkout", "--quiet", "--detach", release)
+            detached = collector.collect()
+            assert detached.gateway.hermes_version == "0.23.5"
+            assert not detached.update_available
+
+
 @pytest.mark.parametrize("recorded_start,launches", [(_START, True), (_START - 100, False)])
 def test_gateway_routes_to_validated_launch_home(
     profiled_hermes_home: Path, tmp_path: Path, recorded_start: float, launches: bool

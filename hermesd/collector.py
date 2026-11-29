@@ -399,6 +399,7 @@ from hermesd.collect.system import (
     _kanban_worker_identity,
     _latest_runtime_activity_age,
     _lease_age_seconds,
+    _linked_git_checkout,
     _observed_process_start_times,
     _pid_exists,
     _proc_boot_epoch,
@@ -1220,7 +1221,9 @@ class Collector:
             hermes_home = _resolve_path_or_oserror(hermes_home)
         self._host_rendezvous_path = host_rendezvous_path
         self._gateway_launch_readout: tuple[int, tuple[Path, str]] | None = None
-        self._installed_git_probe: tuple[GitStoreSignature, float, tuple[str, str]] | None = None
+        self._installed_git_probe: (
+            tuple[tuple[GitStoreSignature, str], float, tuple[str, str]] | None
+        ) = None
         self._managed_config_path = managed_config_path
         self._config_yaml_had_content = False
         self._desktop_plugin_scan = DesktopPluginScan()
@@ -3493,11 +3496,11 @@ class Collector:
         ):
             version = _excerpt(stamp.get("displayVersion") or stamp.get("baseVersion") or "", 64)
             if version and version not in {"0.0.0", "unknown"}:
-                if stamp.get("source") != "git" or not (install / ".git").is_dir():
+                if stamp.get("source") != "git" or not os.path.lexists(install / ".git"):
                     return version, commit
                 git_version, git_commit = self._read_installed_git_version(install)
                 if not git_commit or commit == git_commit:
-                    return version, commit
+                    return version, git_commit
                 return git_version, git_commit
         version, git_commit = self._read_installed_git_version(install)
         if git_commit:
@@ -3530,30 +3533,40 @@ class Collector:
 
     def _read_installed_git_version(self, install: Path) -> tuple[str, str]:
         git_dir = install / ".git"
-        if not _safe_child_path(git_dir, self._paths.root_home) or not git_dir.is_dir():
+        root = self._paths.root_home
+        if not _safe_child_path(git_dir, root):
             return "", ""
+        revision = "HEAD"
         try:
+            if not git_dir.is_dir():
+                linked = _linked_git_checkout(git_dir, root) if git_dir.is_file() else None
+                if linked is None:
+                    return "", ""
+                git_dir, revision = linked
             signature = _confined_git_signature(git_dir)
-        except OSError:
+        except (OSError, UnicodeError):
             return "", ""
         if not any(entry[0] == "HEAD" for entry in signature):
             return "", ""
+        cache_key = signature, revision
         now = self._clock()
         previous = self._installed_git_probe
         if (
             previous is not None
-            and previous[0] == signature
+            and previous[0] == cache_key
             and (previous[2][0] or 0 <= now - previous[1] < _INSTALLED_GIT_RETRY_SECONDS)
         ):
             version, commit = previous[2]
         else:
-            version, commit = _read_installed_git_identity(git_dir, timeout=1.0)
-            self._installed_git_probe = (signature, now, (version, commit))
+            version, commit = _read_installed_git_identity(git_dir, timeout=1.0, revision=revision)
+            self._installed_git_probe = (cache_key, now, (version, commit))
         return version or (f"git.{commit[:8]}" if commit else ""), commit
 
     def _matching_source_check(
         self, home: Path, install: Path, installed_commit: str
     ) -> dict[str, Any]:
+        if not installed_commit:
+            return {}
         sc_dir = home / "source-checks"
         if not _safe_child_path(sc_dir, self._paths.root_home) or not sc_dir.is_dir():
             return {}
@@ -3576,7 +3589,7 @@ class Collector:
                 str(canonical_home),
             ):
                 return {}
-            if installed_commit and identity.get("head") != installed_commit:
+            if identity.get("head") != installed_commit:
                 return {}
             return _as_dict(raw.get("status"))
 

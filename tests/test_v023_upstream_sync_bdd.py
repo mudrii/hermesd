@@ -581,6 +581,9 @@ def test_bdd_source_check_and_pm_receipt_discrimination(hermes_home: Path) -> No
     (hermes_home / "hermes-agent" / "pyproject.toml").write_text(
         '[project]\nname = "hermes-agent"\nversion = "0.23.4"\n', encoding="utf-8"
     )
+    (hermes_home / "hermes-agent" / "install-stamp.json").write_text(
+        json.dumps({"displayVersion": "0.23.4", "commit": "aaa1111"}), encoding="utf-8"
+    )
 
     sc_dir = hermes_home / "source-checks"
     sc_dir.mkdir(exist_ok=True)
@@ -594,7 +597,7 @@ def test_bdd_source_check_and_pm_receipt_discrimination(hermes_home: Path) -> No
                 "identity": {
                     "root": str((hermes_home / "hermes-agent").resolve()),
                     "home": str(hermes_home.resolve()),
-                    "head": "aaa111",
+                    "head": "aaa1111",
                 },
                 "status": {
                     "supported": True,

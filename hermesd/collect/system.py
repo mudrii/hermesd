@@ -32,6 +32,8 @@ from hermesd.collect.common import (
     _open_regular_file,
     _optional_epoch,
     _read_text_capped,
+    _resolve_path_or_oserror,
+    _safe_child_path,
 )
 from hermesd.models import ProcessLiveness, WorkerIdentity
 from hermesd.paths import HermesPaths
@@ -320,6 +322,7 @@ _GIT_REF_SCAN_LIMIT = 500
 _GIT_LOOSE_REF_VALIDATION_LIMIT = 8192
 _GIT_OBJECT_VALIDATION_LIMIT = 100_000
 _GIT_CONFIG_BYTE_LIMIT = 256 * 1024
+_GIT_POINTER_BYTE_LIMIT = 4096
 _GIT_CONFIG_INCLUDE = re.compile(
     rb'^[ \t\r\v\f]*\[[ \t]*include(?:if)?(?:[ .\t"]|\])', re.IGNORECASE | re.MULTILINE
 )
@@ -521,10 +524,60 @@ def _read_checkpoint_git(
     return result.stdout.rstrip("\n")
 
 
-def _read_installed_git_identity(repo_dir: Path, *, timeout: float) -> tuple[str, str]:
+def _read_git_pointer(path: Path, root: Path) -> str:
+    if not _safe_child_path(path, root):
+        return ""
+    with _open_regular_file(path) as handle:
+        data = handle.read(_GIT_POINTER_BYTE_LIMIT + 1)
+    if len(data) > _GIT_POINTER_BYTE_LIMIT:
+        return ""
+    value = data.decode("utf-8").strip()
+    return value if not any(char in value for char in "\x00\n\r") else ""
+
+
+def _linked_git_checkout(marker: Path, root: Path) -> tuple[Path, str] | None:
+    """Resolve a registered worktree whose shared Git store is inside the home."""
+    header, _, target = _read_git_pointer(marker, root).partition(" ")
+    if header != "gitdir:" or not target:
+        return None
+    git_dir = marker.parent / target
+    if not _safe_child_path(git_dir, root):
+        return None
+    git_dir = _resolve_path_or_oserror(git_dir)
+    if git_dir.parent.name != "worktrees":
+        return None
+    common_dir = git_dir.parent.parent
+    backlink = _read_git_pointer(git_dir / "gitdir", root)
+    common = _read_git_pointer(git_dir / "commondir", root)
+    if (
+        not backlink
+        or _resolve_path_or_oserror(git_dir / backlink) != _resolve_path_or_oserror(marker)
+        or not common
+        or _resolve_path_or_oserror(git_dir / common) != common_dir
+    ):
+        return None
+    # Only the worktree's HEAD needs reading. Git runs against the validated
+    # shared store, so the private directory cannot change Git's config.
+    head = _read_git_pointer(git_dir / "HEAD", root)
+    ref = head.removeprefix("ref: ")
+    if _is_checkpoint_oid(head) or (ref != head and ref.startswith("refs/heads/")):
+        return common_dir, ref
+    return None
+
+
+def _read_installed_git_identity(
+    repo_dir: Path, *, timeout: float, revision: str = "HEAD"
+) -> tuple[str, str]:
     """Read the current commit and the highest reachable stable Hermes release."""
+    head_args: tuple[str, ...]
+    if revision.startswith("refs/heads/"):
+        # Match the full literal ref name, without interpreting Git revision syntax.
+        head_args = ("show-ref", "--verify", "--hash", "--", revision)
+    else:
+        target = revision if revision == "HEAD" else f"{revision}^{{commit}}"
+        head_args = ("rev-parse", "--verify", target)
     try:
-        commit = _read_confined_git(repo_dir, "rev-parse", "--verify", "HEAD", timeout=timeout)
+        commit = _read_confined_git(repo_dir, *head_args, timeout=timeout)
     except (OSError, subprocess.SubprocessError):
         return "", ""
     if not _is_checkpoint_oid(commit):
