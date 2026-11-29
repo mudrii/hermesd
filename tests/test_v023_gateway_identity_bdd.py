@@ -278,3 +278,66 @@ def test_previous_exit_prefers_critical_watchdog_over_host_oom(hermes_home: Path
     )
     with closing(Collector(hermes_home)) as collector:
         assert collector.collect().gateway.previous_exit_class == "watchdog_memory_starved"
+
+
+@pytest.mark.parametrize(
+    ("marker", "running"),
+    [
+        ("stale", False),
+        ("foreign-home", False),
+        ("foreign-namespace", False),
+        ("wrong-kind", False),
+        ("legacy-same-pid", False),
+        ("legacy-new-pid", True),
+        ("verified-replacement", True),
+    ],
+)
+def test_gateway_pid_fallback_does_not_adopt_disproved_or_foreign_writer(
+    hermes_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marker: str, running: bool
+) -> None:
+    from hermesd import collector as collector_module
+
+    monkeypatch.setattr(collector_module, "_local_pid_namespace", lambda: "17")
+    previous_start = int((_START - 100) * 100)
+    observed_start = int(_START * 100)
+    other_pid = _PID + 1
+    _json(
+        hermes_home / "gateway_state.json",
+        pid=_PID,
+        start_time=previous_start,
+        hermes_home=str(hermes_home.resolve()),
+        pidns="17",
+        gateway_state="running",
+        served_profiles=["default", "coding"],
+    )
+    markers: dict[str, object] = {
+        "stale": {"pid": _PID, "start_time": previous_start},
+        "foreign-home": {
+            "pid": other_pid,
+            "start_time": observed_start,
+            "hermes_home": str(tmp_path / "other-home"),
+        },
+        "foreign-namespace": {"pid": other_pid, "start_time": observed_start, "pidns": "18"},
+        "wrong-kind": {"pid": other_pid, "start_time": observed_start, "kind": "serve"},
+        "legacy-same-pid": _PID,
+        "legacy-new-pid": other_pid,
+        "verified-replacement": {
+            "pid": _PID,
+            "start_time": observed_start,
+            "hermes_home": str(hermes_home.resolve()),
+            "pidns": "17",
+        },
+    }
+    (hermes_home / "gateway.pid").write_text(json.dumps(markers[marker]), encoding="utf-8")
+    with closing(
+        Collector(
+            hermes_home,
+            pid_exists=lambda pid: pid in {_PID, other_pid},
+            process_start_times=lambda pids: {_PID: _START, other_pid: _START},
+            clock=lambda: _NOW,
+        )
+    ) as collector:
+        gateway = collector.collect().gateway
+    assert gateway.running is running
+    assert not gateway.writer_identity_verified
+    assert not gateway.served_profiles_recorded

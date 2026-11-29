@@ -2628,7 +2628,7 @@ class Collector:
                     if state_signature is not None:
                         self._invalidated_gateway_state_signature = state_signature
                     # Recorded PID is dead — check if launchd has a live gateway
-                    launchd_pid = self._find_gateway_launchd_pid()
+                    launchd_pid = self._find_gateway_launchd_pid(disproved_pid=recorded_pid)
                     if launchd_pid:
                         pid = launchd_pid
                     else:
@@ -3201,30 +3201,31 @@ class Collector:
         )
         return current.model_copy(update=fields)
 
-    def _find_gateway_launchd_pid(self) -> int | None:
-        """Check if launchd has a live hermes gateway process."""
+    def _find_gateway_launchd_pid(self, *, disproved_pid: int = 0) -> int | None:
+        """Use a live, same-home gateway PID marker when runtime state is stale."""
         launch_home, _ = self._gateway_launch_home()
         pid_file = launch_home / "gateway.pid"
-        if pid_file.exists():
-            try:
-                content = _read_text_capped(pid_file, self._paths.root_home).strip()
-                if content:
-                    data = json.loads(content)
-                    raw_pid = data.get("pid") if isinstance(data, dict) else data
-                    # A JSON true is not pid 1, and an overflowing or non-scalar
-                    # value is no pid at all.
-                    lpid = 0 if isinstance(raw_pid, bool) else _coerce_int(raw_pid)
-                    if lpid > 0 and self._pid_exists(lpid):
-                        return lpid
-            except (
-                ValueError,
-                RecursionError,
-                json.JSONDecodeError,
-                ProcessLookupError,
-                PermissionError,
-                OSError,
-            ):
-                pass
+        try:
+            raw = json.loads(_read_text_capped(pid_file, launch_home))
+            record = _as_dict(raw)
+            pid = _coerce_pid(record.get("pid") if isinstance(raw, dict) else raw)
+            if pid <= 0 or record.get("kind") not in (None, "", "hermes-gateway"):
+                return None
+            home = record.get("hermes_home")
+            if home not in (None, "", str(launch_home.resolve())):
+                return None
+            namespace = record.get("pidns")
+            if namespace not in (None, "") and namespace != _local_pid_namespace():
+                return None
+            start = record.get("start_time")
+            if start is not None:
+                return pid if self._gateway_process_matches(pid, start) is True else None
+            # Old markers do not carry a birth stamp. They cannot overturn
+            # evidence that this particular process incarnation is gone.
+            if pid != disproved_pid and self._pid_exists(pid):
+                return pid
+        except (ValueError, RuntimeError, OSError):
+            pass
         return None
 
     def _collect_hermes_version(self) -> tuple[str, int]:
