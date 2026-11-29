@@ -86,7 +86,7 @@ and this project uses date-based versions in `YYYY.M.D` form.
 - Retain last-good JSON per reader byte limit and exercise FIFO and terminal-markup boundaries.
 - Reuse confined Hosted Rooms, llama.cpp, and pending-paste readouts while refreshing timestamps, ownership, and deadlines.
 - Use one SQLite change fingerprint for snapshots and summaries. Keep verified checkpoint refs visible during a temporary loss of `HEAD`.
-- Re-resolve home aliases for path-confinement checks. Accept explicit empty config mappings and retain last-good results when a linked config target or Desktop sidecar becomes unreadable.
+- Bind each dashboard run to the Hermes home's resolved target. Accept explicit empty config mappings and keep Config and Local Runtime in sync when `config.yaml` is removed.
 - Reject malformed Fleet registry collections, refresh server liveness and paste expiry from last-good records, and count every deadline in a bounded Telegram journal.
 - Disclose capped package inventories and require distinct positions for split GGUF shards.
 - Reconcile the Gateway drain and update views with current boot and version evidence. Select the highest reachable stable Git release and sanitize Gateway JSON status text.
@@ -94,6 +94,12 @@ and this project uses date-based versions in `YYYY.M.D` form.
 - Keep pending Hosted Rooms visible until target copy or retirement is confirmed. Verify modern Kanban worker identities and retained API run owners using recorded process evidence.
 - Normalize legacy Kanban timestamps before sorting, count recent Cron failure tombstones, and compare stored prompt-cache routes as written by the Agent.
 - Keep Gateway and Operations warnings visible in short dashboard rows and show the Sessions prompt-cache scan limit even when the inspected window has no clocks.
+- Keep the Gateway serving state, priority warnings, and overflow visible in compact rows. Label the local GGUF counts as filesystem inventory.
+- Keep plugin discovery and installed-app counts available during optional Desktop metadata failures. Reject Fleet registries with malformed entries and preserve the last good summary.
+- Advance API run deadlines and owner liveness during store read failures. Identify expiry totals retained from the last readable snapshot.
+- Recognize exited, unreaped processes and compare modern Kanban births at native precision. Honor the Curator claim grace period while its owner metadata is incomplete.
+- Reuse the Cron failure query across refreshes when old tombstones fall outside the 24-hour window, and invalidate legacy checkpoint counts when shallow history changes.
+- Verify local linked Git checkout versions and HEAD-scoped update records when the shared Git store is confined to the Hermes home.
 - **v0.23 Upstream Drift Alignment (Phase 0):** Updated checkpoints v2 store (`checkpoints/store/` + `.gc-pending` + `legacy-*`), cron cancelled/missed execution counters, `ticker_heartbeat <epoch> <pid>`, pending-only suggestions, Curator per-state usage and recent ledger activity, WA-19 dual-store hosted rooms (`state.db` + `shared-state.db` on single shared `HermesDB` open) & new event kinds, `runs_idempotency.db` closed tombstones, profile-scoped `response_store.db`, 16 MiB/24h TTL plugin catalog + SSH URL normalization + dir-keyed `.install-metadata.json` provenance + `IN_BOTH_LISTS`, gateway `draining`/`starting` liveness, `.drain_request.json` boot-epoch & 1h TTL, `host-gateway.json` rendezvous discovery, `sessions.{created_source,compression_overload_streak,auto_archived}`, `profiles/.deleted/` tombstones & ghost filtering, Kanban 900s claim TTL & `board.json` validation, `memories/*.bak.*` drift backups & char-budget gauges, dead MCP supervisor regex, and expanded rotated log tracking.
 
 ## [2026.11.29] - 2026-11-29
