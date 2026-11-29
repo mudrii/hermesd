@@ -405,8 +405,9 @@ def _status_header(state: DashboardState, theme: Theme) -> Text:
         header.append(f"\n  Parked Profiles: {parked_str}", style=theme.ui_warn)
     if gw.update_in_progress:
         live_tag = "live" if gw.update_in_progress_live else "stale"
+        owner = f"pid {gw.update_in_progress_pid} " if gw.update_in_progress_pid else ""
         header.append(
-            f"\n  Update in progress: pid {gw.update_in_progress_pid} ({live_tag})",
+            f"\n  Update in progress: {owner}({live_tag})",
             style=theme.ui_warn,
         )
     if gw.paused_gateways_record_count:

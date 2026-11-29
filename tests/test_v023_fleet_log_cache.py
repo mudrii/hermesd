@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import closing
 from pathlib import Path
 
 from rich.console import Console
@@ -10,6 +11,36 @@ from hermesd.collector import Collector
 from hermesd.panels.gateway import render_gateway
 from hermesd.panels.operations import render_operations
 from hermesd.theme import Theme
+
+
+def test_update_marker_v2_validates_delegate_and_bounds_empty_grace(hermes_home: Path) -> None:
+    now = 1_800_000_000.0
+    marker = hermes_home / ".hermes-update-in-progress"
+    marker.write_text(
+        f"41\n{int(now - 10)}\nct:{now - 20:.3f}\ndelegate:42 ct:{now - 5:.3f}\n",
+        encoding="utf-8",
+    )
+
+    with closing(
+        Collector(
+            hermes_home,
+            clock=lambda: now,
+            pid_exists=lambda pid: pid in (41, 42),
+            process_start_times=lambda pids: {41: now - 2, 42: now - 5},
+        )
+    ) as collector:
+        delegated = collector.collect().gateway
+        assert delegated.update_in_progress_live
+        assert delegated.update_in_progress_pid == 42
+
+        marker.write_text("", encoding="utf-8")
+        os.utime(marker, (now - 4, now - 4))
+        pending = collector.collect().gateway
+        assert pending.update_in_progress_live
+        assert pending.update_in_progress_pid == 0
+
+        os.utime(marker, (now - 6, now - 6))
+        assert not collector.collect().gateway.update_in_progress_live
 
 
 def test_bootstrap_aggregates_owed_failed_and_fresh_lock_records(hermes_home: Path) -> None:

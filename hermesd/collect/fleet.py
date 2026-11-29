@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 from collections.abc import Callable, Sequence
 from itertools import islice
 from pathlib import Path
@@ -35,6 +36,7 @@ from hermesd.collect.common import (
     _path_resolves_under,
     _printable_capped,
     _read_text_capped,
+    _read_text_capped_strict,
     _safe_capped_file,
     _safe_child_path,
 )
@@ -49,6 +51,10 @@ _HEADER_NAME_LIMIT = 16
 _BOOTSTRAP_INSTALL_LIMIT = 32
 _BOOTSTRAP_FILE_LIMIT = 32
 _BOOTSTRAP_LOCK_STALE_SECONDS = 600.0
+_UPDATE_LOCK_EMPTY_GRACE_SECONDS = 5.0
+_UPDATE_LOCK_MAX_UNVERIFIED_AGE_SECONDS = 20 * 60
+_UPDATE_LOCK_CREATION = re.compile(r"ct:([0-9]+(?:\.[0-9]+)?)")
+_UPDATE_LOCK_DELEGATE = re.compile(r"delegate:([0-9]+) ct:([0-9]+(?:\.[0-9]+)?)")
 _UPDATE_AVAILABLE_LIMIT = 64
 _OWED_LIMIT = 32
 _PLUGIN_LOCK_STAMP_MAX_BYTES = 64
@@ -369,6 +375,47 @@ def _read_bootstrap_counts(bootstrap: Path, home: Path, now: float) -> tuple[int
     return len(pending), failed
 
 
+def _update_marker_holder(
+    marker: Path,
+    root: Path,
+    *,
+    now: float,
+    pid_exists: Callable[[int], bool],
+    process_start_times: Callable[[Sequence[int]], dict[int, float]],
+) -> tuple[int, bool, float | None]:
+    raw = _read_text_capped_strict(marker, root)
+    mtime_age = _age_seconds(_mtime(marker), now)
+    if not raw:
+        return 0, mtime_age is not None and mtime_age < _UPDATE_LOCK_EMPTY_GRACE_SECONDS, mtime_age
+    lines = [line.strip() for line in raw.removeprefix("\ufeff").splitlines()]
+    owner = _coerce_pid(lines[0]) if lines and lines[0].isascii() and lines[0].isdigit() else 0
+    started = (
+        _optional_epoch(lines[1])
+        if len(lines) > 1 and lines[1].isascii() and lines[1].isdigit()
+        else None
+    )
+    age = _age_seconds(started, now)
+    if owner <= 0 or age is None:
+        return owner, False, mtime_age
+    creation = _UPDATE_LOCK_CREATION.fullmatch(lines[2]) if len(lines) > 2 else None
+    candidates = [(owner, _optional_epoch(creation[1]) if creation else None)]
+    for line in lines[3:]:
+        match = _UPDATE_LOCK_DELEGATE.fullmatch(line)
+        if match and (pid := _coerce_pid(match[1])) > 0:
+            candidates.append((pid, _optional_epoch(match[2])))
+            break
+    live = {pid for pid, _ in candidates if pid_exists(pid)}
+    with_birth = sorted({pid for pid, birth in candidates if pid in live and birth is not None})
+    observed = process_start_times(with_birth) if with_birth else {}
+    for pid, birth in candidates:
+        verdict = _worker_identity(pid, birth, observed, live.__contains__)
+        if verdict is WorkerIdentity.LIVE or (
+            verdict is WorkerIdentity.UNVERIFIED and age <= _UPDATE_LOCK_MAX_UNVERIFIED_AGE_SECONDS
+        ):
+            return pid, True, age
+    return owner, False, age
+
+
 def _read_update_runtime_markers(
     root_home: Path,
     *,
@@ -385,12 +432,13 @@ def _read_update_runtime_markers(
     marker = root_home / ".hermes-update-in-progress"
     if _safe_capped_file(marker, root_home) and _exists_strict(marker):
         in_progress = True
-        lines = _read_text_capped(marker, root_home).splitlines()
-        if lines:
-            in_progress_pid = _coerce_pid(lines[0].strip())
-            in_progress_live = in_progress_pid > 0 and pid_exists(in_progress_pid)
-        started = _coerce_float(lines[1].strip()) if len(lines) > 1 else 0.0
-        in_progress_age = _age_seconds(started if started > 0 else _mtime(marker), now)
+        in_progress_pid, in_progress_live, in_progress_age = _update_marker_holder(
+            marker,
+            root_home,
+            now=now,
+            pid_exists=pid_exists,
+            process_start_times=process_start_times,
+        )
 
     paused_total = 0
     owners: list[tuple[int, float | None]] = []
