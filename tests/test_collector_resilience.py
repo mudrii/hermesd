@@ -37,6 +37,7 @@ from tests.test_collector_hosted_rooms import _build_populated_db as build_share
 from tests.test_collector_operations import (
     create_projects_db_tables,
     create_verification_evidence_db_tables,
+    insert_verification_event,
 )
 from tests.test_v023_cron_delivery_cache import _create_queue
 
@@ -741,11 +742,22 @@ def _setup_response_store(home: Path) -> None:
 
 
 def _setup_verification(home: Path) -> None:
-    _sqlite_file(home / "verification_evidence.db", create_verification_evidence_db_tables)
+    def build(conn: sqlite3.Connection) -> None:
+        create_verification_evidence_db_tables(conn)
+        insert_verification_event(conn)
+
+    _sqlite_file(home / "verification_evidence.db", build)
 
 
 def _setup_projects(home: Path) -> None:
-    _sqlite_file(home / "projects.db", create_projects_db_tables)
+    def build(conn: sqlite3.Connection) -> None:
+        create_projects_db_tables(conn)
+        conn.execute(
+            "INSERT INTO projects (id, slug, name, created_at) "
+            "VALUES ('project-1', 'audit', 'Audit', '2026-11-29T00:00:00Z')"
+        )
+
+    _sqlite_file(home / "projects.db", build)
 
 
 def _setup_hosted_rooms(home: Path) -> None:
@@ -818,10 +830,10 @@ _GUARDED_FILES = [
         "operations",
         "verification_evidence.db",
         _setup_verification,
-        lambda s: s.operations.verification_db_present,
+        lambda s: s.operations.verification_event_count,
     ),
     _GuardedFile(
-        "operations", "projects.db", _setup_projects, lambda s: s.operations.projects_db_present
+        "operations", "projects.db", _setup_projects, lambda s: s.operations.project_count
     ),
     _GuardedFile(
         "hosted_rooms",
@@ -907,7 +919,21 @@ def test_a_reappearing_file_resets_the_absence_count(hermes_home: Path) -> None:
         *(
             case
             for case in _GUARDED_FILES
-            if case.relpath in {"kanban.db", "response_store.db", "state.db", "runs_idempotency.db"}
+            if case.relpath
+            in {
+                "kanban.db",
+                "projects.db",
+                "response_store.db",
+                "runs_idempotency.db",
+                "state.db",
+                "verification_evidence.db",
+            }
+        ),
+        _GuardedFile(
+            "cron_executions",
+            "cron/executions.db",
+            _no_setup,
+            lambda s: tuple(row.execution_id for row in s.cron_executions.recent),
         ),
         _GuardedFile(
             "cron_deliveries",

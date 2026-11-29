@@ -4777,9 +4777,10 @@ class Collector:
         """Execution history and incidents, named from the already-collected jobs."""
         job_names = {job.job_id: job.name for job in cron.jobs if job.job_id}
         db_path = self._paths.shared_path("cron", "executions.db")
-        # A database that still exists but no longer resolves under ~/.hermes
-        # was swapped for something else; that is a failure, not an absence.
-        if _exists_strict(db_path) and not _safe_child_path(db_path, self._paths.root_home):
+        # A symlink is an unsafe replacement even when its target is absent.
+        if db_path.is_symlink() or (
+            _exists_strict(db_path) and not _safe_child_path(db_path, self._paths.root_home)
+        ):
             last = self._last_good_by_source.get("cron_executions")
             if last is not None and last.db_present:
                 raise RuntimeError("cron/executions.db replaced by unsafe path")
@@ -5366,7 +5367,7 @@ class Collector:
         last = self._last_good_by_source.get("operations")
         if not self._present_or_confirmed_absent(
             db_path.name,
-            _exists_strict(db_path),
+            db_path.is_symlink() or _exists_strict(db_path),
             had_last_good=last is not None and last.verification_db_present,
         ):
             return operations
@@ -5439,7 +5440,7 @@ class Collector:
         last = self._last_good_by_source.get("operations")
         if not self._present_or_confirmed_absent(
             db_path.name,
-            _exists_strict(db_path),
+            db_path.is_symlink() or _exists_strict(db_path),
             had_last_good=last is not None and last.projects_db_present,
         ):
             return operations
