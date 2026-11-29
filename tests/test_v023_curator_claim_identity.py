@@ -107,7 +107,9 @@ def test_unreadable_curator_claim_owner_holds_through_the_age_grace(
         assert fresh.curator.run_claim_pid is None
         assert fresh.curator.run_claim_live
         assert "curator_activity" not in fresh.health.failed_sources
-        assert "Claim held: pid ? (10s)" in render_to_str(render_curator(fresh, Theme()))
+        assert "Claim held: pid ? (10s)" in render_to_str(
+            render_curator(fresh, Theme()), no_color=True
+        )
 
         now += 3590
         assert collector.collect().curator.run_claim_live
