@@ -13,12 +13,14 @@ import struct
 import subprocess
 import sys
 import time
+import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from typing import NamedTuple
 
 from hermesd.collect.common import (
+    _MAX_TEXT_READ_BYTES,
     _age_seconds,
     _coerce_float,
     _coerce_int,
@@ -294,6 +296,8 @@ _GIT_CONFIG_INCLUDE = re.compile(
     rb'^[ \t\r\v\f]*\[[ \t]*include(?:if)?(?:[ .\t"]|\])', re.IGNORECASE | re.MULTILINE
 )
 
+_HERMES_STABLE_TAG = re.compile(r"v(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)")
+
 GitStoreSignature = tuple[tuple[str, int, int, int, int, int], ...]
 
 
@@ -487,6 +491,82 @@ def _read_checkpoint_git(
     if result.returncode != 0:
         raise OSError(f"git {args[0]} failed while reading checkpoint metadata")
     return result.stdout.rstrip("\n")
+
+
+def _read_installed_git_identity(repo_dir: Path, *, timeout: float) -> tuple[str, str]:
+    """Read the current commit and the highest reachable stable Hermes release."""
+    try:
+        commit = _read_confined_git(repo_dir, "rev-parse", "--verify", "HEAD", timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return "", ""
+    if not _is_checkpoint_oid(commit):
+        return "", ""
+    try:
+        rows = _read_checkpoint_git(
+            repo_dir,
+            "for-each-ref",
+            f"--merged={commit}",
+            f"--count={_GIT_LOOSE_REF_VALIDATION_LIMIT + 1}",
+            "--format=%(refname:strip=2)%09%(objectname)",
+            "refs/tags/v[0-9]*",
+            timeout=timeout,
+        ).splitlines()
+        if len(rows) > _GIT_LOOSE_REF_VALIDATION_LIMIT:
+            return "", commit
+        releases = []
+        for row in rows:
+            tag, _, oid = row.partition("\t")
+            if _HERMES_STABLE_TAG.fullmatch(tag) and _is_checkpoint_oid(oid):
+                releases.append((tuple(map(int, tag[1:].split("."))), tag[1:], oid))
+        if releases:
+            _, version, oid = max(releases)
+            distance = _read_checkpoint_git(
+                repo_dir, "rev-list", "--count", f"{oid}..{commit}", timeout=timeout
+            )
+            if not distance.isdecimal():
+                return "", commit
+            return (version if distance == "0" else f"{version}+{distance}"), commit
+        legacy_version = _git_calver_project_version(repo_dir, commit, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return "", commit
+    return legacy_version or f"git.{commit[:8]}", commit
+
+
+def _git_calver_project_version(repo_dir: Path, commit: str, *, timeout: float) -> str:
+    """Read the version attached to a legacy calendar release's project file."""
+    try:
+        described = _read_checkpoint_git(
+            repo_dir,
+            "describe",
+            "--tags",
+            "--long",
+            "--match",
+            "v2[0-9][0-9][0-9].*",
+            commit,
+            timeout=timeout,
+        )
+    except OSError:
+        return ""
+    match = re.fullmatch(r"(v2\d{3}\.\d+\.\d+)-(\d+)-g[0-9a-f]+", described)
+    if match is None:
+        return ""
+    tag, distance = match.groups()
+    entry = _read_checkpoint_git(
+        repo_dir, "ls-tree", "-l", tag, "--", "pyproject.toml", timeout=timeout
+    )
+    blob = re.fullmatch(r"100(?:644|755) blob ([0-9a-f]{40,64}) +(\d+)\tpyproject\.toml", entry)
+    if blob is None or int(blob[2]) > _MAX_TEXT_READ_BYTES:
+        return ""
+    # Reading the sized object by oid keeps the cap valid across ref changes.
+    raw = _read_checkpoint_git(repo_dir, "cat-file", "blob", blob[1], timeout=timeout)
+    try:
+        project = tomllib.loads(raw).get("project")
+    except tomllib.TOMLDecodeError:
+        return ""
+    version = project.get("version") if isinstance(project, dict) else None
+    if not isinstance(version, str) or not _HERMES_STABLE_TAG.fullmatch(f"v{version}"):
+        return ""
+    return version if distance == "0" else f"{version}+{distance}"
 
 
 class GitCheckpointRef(NamedTuple):

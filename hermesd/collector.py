@@ -394,8 +394,8 @@ from hermesd.collect.system import (
     _observed_process_start_times,
     _pid_exists,
     _proc_boot_epoch,
-    _read_confined_git,
     _read_estop,
+    _read_installed_git_identity,
     _surface_liveness,
     _validate_confined_git_contents,
     _worker_identity,
@@ -3533,43 +3533,13 @@ class Collector:
         if (
             previous is not None
             and previous[0] == signature
-            and (previous[2][1] or 0 <= now - previous[1] < _INSTALLED_GIT_RETRY_SECONDS)
+            and (previous[2][0] or 0 <= now - previous[1] < _INSTALLED_GIT_RETRY_SECONDS)
         ):
-            return previous[2]
-        described = self._describe_installed_git(git_dir)
-        self._installed_git_probe = (signature, now, described)
-        return described
-
-    def _describe_installed_git(self, git_dir: Path) -> tuple[str, str]:
-        try:
-            described = _read_confined_git(
-                git_dir,
-                "describe",
-                "--tags",
-                "--long",
-                "--always",
-                "--abbrev=40",
-                "--match",
-                "v[0-9]*.[0-9]*.[0-9]*",
-                "--exclude",
-                "v[0-9][0-9][0-9][0-9]*",
-                "--exclude",
-                "v*[!0-9.]*",
-                "HEAD",
-                timeout=1.0,
-            ).strip()
-        except (OSError, subprocess.SubprocessError):
-            return "", ""
-        match = re.fullmatch(
-            r"v((?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))-(\d+)-g([0-9a-f]{40,64})",
-            described,
-        )
-        if match:
-            version, distance, commit = match.groups()
-            return (version if distance == "0" else f"{version}+{distance}"), commit
-        if re.fullmatch(r"[0-9a-f]{40,64}", described):
-            return f"git.{described[:8]}", described
-        return "", ""
+            version, commit = previous[2]
+        else:
+            version, commit = _read_installed_git_identity(git_dir, timeout=1.0)
+            self._installed_git_probe = (signature, now, (version, commit))
+        return version or (f"git.{commit[:8]}" if commit else ""), commit
 
     def _matching_source_check(
         self, home: Path, install: Path, installed_commit: str
