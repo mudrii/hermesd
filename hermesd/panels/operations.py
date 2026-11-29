@@ -31,6 +31,7 @@ from hermesd.models import (
     ProcessReceiptsState,
     RuntimeStatus,
     StateSnapshotSummary,
+    WorkerIdentity,
     checkpoint_prune_overdue_after,
 )
 from hermesd.panels.formatting import escape_terminal_text as escape
@@ -421,11 +422,12 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
         ltable = Table(box=None, show_header=False, padding=(0, 2))
         ltable.add_column("Key", style=theme.ui_label)
         ltable.add_column("Value", style=theme.banner_text)
-        status_str = (
-            f"running (pid {lr.server_pid}, port {lr.server_port})"
-            if lr.server_running
-            else ("stopped" if lr.server_pid or lr.server_port else "inactive")
-        )
+        if lr.server_running:
+            status_str = f"running (pid {lr.server_pid}, port {lr.server_port})"
+        elif lr.server_identity is WorkerIdentity.UNVERIFIED:
+            status_str = f"unverified (pid {lr.server_pid})"
+        else:
+            status_str = "stopped" if lr.server_pid or lr.server_port else "inactive"
         ltable.add_row("Server", status_str)
         if lr.presets:
             ltable.add_row(
@@ -433,10 +435,13 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
                 f"{len(lr.presets)} model(s) · {lr.spilled_model_count} spilled · "
                 f"{lr.refused_model_count} refused · {lr.window_override_count} override(s)",
             )
-        if lr.gguf_file_count or lr.gguf_total_bytes:
+        if lr.gguf_file_count or lr.gguf_total_bytes or lr.gguf_truncated:
+            prefix = "≥" if lr.gguf_truncated else ""
             ltable.add_row(
                 "GGUF Models",
-                f"{lr.gguf_file_count} file(s) · {_size_label(lr.gguf_total_bytes)}",
+                f"{prefix}{lr.gguf_model_count} staged model(s) · "
+                f"{prefix}{lr.gguf_file_count} file(s) · "
+                f"{_approx_size(lr.gguf_total_bytes, lr.gguf_truncated)}",
             )
         sections.append(ltable)
 
@@ -468,15 +473,21 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
                 f"{pm.pastes_pending_count} pending ({pm.pastes_expired_pending_count} expired)",
             )
         if pm.scratch_prune_stuck:
+            age = pm.scratch_prune_stuck_age_seconds
+            scratch_detail = "⚠ stuck record"
+            if age is not None:
+                scratch_detail += f" ({fmt_age_seconds(age)} ago)"
             ptable.add_row(
                 "Scratch Prune",
-                f"⚠ stuck ({fmt_age_seconds(pm.scratch_prune_stuck_age_seconds)} ago)",
+                scratch_detail,
             )
         if pm.incomplete_backup_count:
             ptable.add_row(
                 "Incomplete Backups",
                 f"{pm.incomplete_backup_count} file(s) ({_size_label(pm.incomplete_backup_bytes)})",
             )
+        if pm.inventory_truncated:
+            ptable.add_row("Inventory", "partial scan")
         sections.append(ptable)
 
     if no_artifacts:
@@ -1225,6 +1236,7 @@ def _disk_has_readout(disk: DiskUsageState) -> bool:
         or disk.spillover_cache_bytes
         or disk.plugin_data_bytes
         or disk.gguf_models_bytes
+        or disk.gguf_models_truncated
         or disk.cache_hogs
         or disk.state_db_wal_bytes
         or disk.databases
@@ -1278,8 +1290,10 @@ def _disk_table(ops: OperationsState, disk: DiskUsageState, theme: Theme) -> Tab
             "Plugin Data",
             _approx_size(disk.plugin_data_bytes, disk.plugin_data_truncated),
         )
-    if disk.gguf_models_bytes:
-        table.add_row("GGUF Models", _size_label(disk.gguf_models_bytes))
+    if disk.gguf_models_bytes or disk.gguf_models_truncated:
+        table.add_row(
+            "GGUF Models", _approx_size(disk.gguf_models_bytes, disk.gguf_models_truncated)
+        )
     for hog in disk.cache_hogs:
         table.add_row(
             escape(f"cache/{hog.name}"),

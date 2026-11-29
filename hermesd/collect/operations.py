@@ -12,6 +12,7 @@ import re
 import shlex
 import sqlite3
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -45,7 +46,6 @@ from hermesd.collect.common import (
     _safe_mtime,
 )
 from hermesd.collect.kanban import _kanban_board_present
-from hermesd.collect.local_runtime import _read_gguf_totals
 from hermesd.collect.redaction import _redact_command_string, _redact_secret_text
 from hermesd.collect.sqlite_util import (
     _count_rows,
@@ -910,7 +910,20 @@ _SNAPSHOT_TEXT_MAX_CHARS = 80
 TreeSizeCache = dict[str, tuple[tuple[int, int], float, int, bool]]
 
 
-def _bounded_tree_bytes(directory: Path, max_entries: int | None = None) -> tuple[int, bool]:
+@dataclass(slots=True)
+class InventoryBudget:
+    remaining: int
+
+    def visit(self) -> bool:
+        if self.remaining <= 0:
+            return False
+        self.remaining -= 1
+        return True
+
+
+def _bounded_tree_bytes(
+    directory: Path, max_entries: int | None = None, *, budget: InventoryBudget | None = None
+) -> tuple[int, bool]:
     """Total regular-file bytes under ``directory``, never following symlinks.
 
     Visits at most ``max_entries`` entries (default ``_TREE_WALK_MAX_ENTRIES``)
@@ -929,7 +942,7 @@ def _bounded_tree_bytes(directory: Path, max_entries: int | None = None) -> tupl
             continue
         with scan as entries:
             for entry in entries:
-                if visited >= limit:
+                if visited >= limit or (budget is not None and not budget.visit()):
                     return total, True
                 visited += 1
                 try:
@@ -951,6 +964,7 @@ def _cached_tree_bytes(
     cache: TreeSizeCache | None,
     min_interval: float = 0.0,
     may_walk: bool = True,
+    budget: InventoryBudget | None = None,
 ) -> tuple[int, bool, bool] | None:
     """``_bounded_tree_bytes`` memoized per directory: ``(bytes, truncated, walked)``.
 
@@ -960,8 +974,9 @@ def _cached_tree_bytes(
     ``may_walk`` false a stale total is still returned (and None when there is
     none), so a caller can spread expensive walks across refreshes.
     """
+    may_walk = may_walk and (budget is None or budget.remaining > 0)
     if cache is None:
-        return (*_bounded_tree_bytes(directory), True)
+        return (*_bounded_tree_bytes(directory, budget=budget), True) if may_walk else None
     try:
         stat = directory.stat()
     except OSError:
@@ -978,7 +993,7 @@ def _cached_tree_bytes(
             return cached[2], cached[3], False
     if not may_walk:
         return None
-    size, truncated = _bounded_tree_bytes(directory)
+    size, truncated = _bounded_tree_bytes(directory, budget=budget)
     if len(cache) >= 256:
         cache.clear()
     cache[key] = (signature, now, size, truncated)
@@ -1424,7 +1439,7 @@ _LOG_GROWTH_SAMPLE_SECONDS = 60.0
 _LOG_GROWTH_WINDOW_SECONDS = 3600.0
 # doctor_state.py:168-170 — cache/ entries this big outside the pruned dirs warn.
 _CACHE_HOG_MIN_BYTES = 1 << 30
-_PRUNED_CACHE_DIRS = frozenset({"scratch", "terminal"})
+_PRUNED_CACHE_DIRS = frozenset({"scratch", "terminal", "pruned", "spillover"})
 _MAX_CACHE_DIRS = 64
 # doctor_state.py:354-390 — WAL info above 10 MB, warning above 50 MB.
 _WAL_NOTE_BYTES = 10 * _MIB
@@ -1625,6 +1640,9 @@ def _read_disk_usage(
     now: float,
     tree_cache: TreeSizeCache,
     log_samples: LogGrowthSamples,
+    inventory_budget: InventoryBudget,
+    gguf_models_bytes: int,
+    gguf_models_truncated: bool,
     journal_mode: Callable[[Path], tuple[str, str]] = _read_journal_mode,
 ) -> DiskUsageState:
     """Disk footprint and retention checks, mirroring ``hermes doctor``.
@@ -1648,6 +1666,7 @@ def _read_disk_usage(
             cache=tree_cache,
             min_interval=_DISK_WALK_MIN_INTERVAL_SECONDS,
             may_walk=budget > 0,
+            budget=inventory_budget,
         )
         if result is None:
             pending += 1
@@ -1659,9 +1678,6 @@ def _read_disk_usage(
 
     sessions_bytes, sessions_truncated = walk(profile_home / "sessions")
     plugin_data_bytes, plugin_data_truncated = walk(profile_home / "plugin-data")
-    _, gguf_models_bytes = _read_gguf_totals(
-        root_home / "runtimes" / "llamacpp" / "models", root_home
-    )
     checkpoints_dir = profile_home / "checkpoints"
     checkpoints_bytes, checkpoints_truncated = walk(checkpoints_dir)
     checkpoint_gc_pending = False
@@ -1683,15 +1699,8 @@ def _read_disk_usage(
                     and _path_resolves_under(entry, checkpoints_dir)
                 ):
                     checkpoint_legacy_count += 1
-                    legacy_walk = _cached_tree_bytes(
-                        entry,
-                        now=now,
-                        cache=tree_cache,
-                        min_interval=_DISK_WALK_MIN_INTERVAL_SECONDS,
-                        may_walk=True,
-                    )
-                    if legacy_walk is not None:
-                        checkpoint_legacy_bytes += legacy_walk[0]
+                    legacy_bytes, _ = walk(entry)
+                    checkpoint_legacy_bytes += legacy_bytes
     cache_dir = profile_home / "cache"
     scratch_bytes = 0
     scratch_truncated = False
@@ -1746,6 +1755,7 @@ def _read_disk_usage(
         plugin_data_bytes=plugin_data_bytes,
         plugin_data_truncated=plugin_data_truncated,
         gguf_models_bytes=gguf_models_bytes,
+        gguf_models_truncated=gguf_models_truncated,
         cache_hogs=hogs,
         state_db_wal_bytes=wal_bytes,
         state_db_wal_verdict=_wal_verdict(wal_bytes),

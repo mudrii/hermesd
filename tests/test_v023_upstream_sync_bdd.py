@@ -2227,6 +2227,7 @@ def test_bdd_p2_1_managed_llamacpp_local_runtime_drops_api_key(hermes_home: Path
                 "pid": 6100,
                 "port": 18434,
                 "base_url": "http://127.0.0.1:18434/v1",
+                "create_time": now,
                 "api_key": "LLAMA_JSON_API_KEY_SECRET",
             }
         ),
@@ -2247,7 +2248,12 @@ def test_bdd_p2_1_managed_llamacpp_local_runtime_drops_api_key(hermes_home: Path
         encoding="utf-8",
     )
 
-    c = Collector(hermes_home, clock=lambda: now, pid_exists=lambda p: p == 6100)
+    c = Collector(
+        hermes_home,
+        clock=lambda: now,
+        pid_exists=lambda p: p == 6100,
+        process_start_times=lambda pids: dict.fromkeys(pids, now),
+    )
     try:
         state = c.collect()
     finally:

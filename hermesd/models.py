@@ -3276,6 +3276,7 @@ class DiskUsageState(BaseModel):
     plugin_data_bytes: int = 0
     plugin_data_truncated: bool = False
     gguf_models_bytes: int = 0
+    gguf_models_truncated: bool = False
     # cache/* dirs outside the pruned scratch/terminal at or above 1 GiB
     # (``hermes_cli/doctor_state.py:168-190``).
     cache_hogs: list[CacheDirUsage] = Field(default_factory=list)
@@ -3339,13 +3340,14 @@ class LocalRuntimePresetDecision(BaseModel):
 
 
 class LocalRuntimeState(BaseModel):
-    """Managed ``llama.cpp`` local runtime state (ROOT ``runtimes/llamacpp/``).
+    """Managed ``llama.cpp`` state from root ``runtimes/llamacpp/`` and ``models/``.
 
     ``server.json["api_key"]`` is dropped immediately and ``.api_key`` is never opened.
     """
 
     present: bool = False
     server_running: bool = False
+    server_identity: WorkerIdentity = WorkerIdentity.NONE
     server_pid: int = 0
     server_port: int = 0
     server_base_url: str = ""
@@ -3354,7 +3356,9 @@ class LocalRuntimeState(BaseModel):
     refused_model_count: int = 0
     window_override_count: int = 0
     gguf_file_count: int = 0
+    gguf_model_count: int = 0
     gguf_total_bytes: int = 0
+    gguf_truncated: bool = False
     config_enabled: bool = False
     config_models_max: int = 0
 
@@ -3373,6 +3377,7 @@ class PackageManagerState(BaseModel):
     env_count: int = 0
     env_total_bytes: int = 0
     env_bytes_truncated: bool = False
+    inventory_truncated: bool = False
     partials_bytes: int = 0
     partials_files: int = 0
     sandboxes_bytes: int = 0

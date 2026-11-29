@@ -212,7 +212,12 @@ from hermesd.collect.kanban import (
     _read_kanban_notify,
     _read_kanban_state,
 )
-from hermesd.collect.local_runtime import _read_local_runtime, _read_package_manager
+from hermesd.collect.local_runtime import (
+    GGUFInventory,
+    GGUFInventoryCache,
+    _read_local_runtime,
+    _read_package_manager,
+)
 from hermesd.collect.logs import (
     _ERROR_LOG_TAIL_LINES,
     _LOG_LINE_PATTERN,
@@ -229,6 +234,7 @@ from hermesd.collect.migration import (
 )
 from hermesd.collect.operations import (
     _BOUNDED_SCAN_LIMIT,
+    InventoryBudget,
     LogGrowthSamples,
     ProcessReceiptCache,
     StateDbRead,
@@ -574,6 +580,7 @@ _PROCESS_MARKER_FIELDS = (
 _FLEET_RELAY_FIELDS = ("fleet_relay",)
 _LOCAL_RUNTIME_FIELDS = ("local_runtime",)
 _PACKAGE_MANAGER_FIELDS = ("package_manager",)
+_INVENTORY_ENTRIES_PER_REFRESH = 12000
 # skills/.hub — the fields the `skills_hub` source owns on SkillsMemory.
 _SKILLS_HUB_FIELDS = ("hub_lock_present", "hub_installed_count", "hub_quarantine_count")
 # skills/.hub/quarantine/ listing bound: one entry per quarantined skill.
@@ -1193,6 +1200,9 @@ class Collector:
         # Bounded recursive directory sizes (state snapshots, disk usage),
         # memoized per directory signature with a TTL.
         self._tree_size_cache: TreeSizeCache = {}
+        self._inventory_budget = InventoryBudget(_INVENTORY_ENTRIES_PER_REFRESH)
+        self._gguf_inventory_cache = GGUFInventoryCache()
+        self._gguf_inventory_pass = (-1, GGUFInventory())
         # Per-file (observed-at, size) samples behind the log growth rates.
         self._log_growth_samples: LogGrowthSamples = {}
         # One incremental scanner per health-scanned log file (byte offset,
@@ -1248,6 +1258,7 @@ class Collector:
                 raise RuntimeError("collector is closed")
             self._prune_stale_caches()
             self._collect_pass += 1
+            self._inventory_budget.remaining = _INVENTORY_ENTRIES_PER_REFRESH
             health = _CollectionHealth()
             session_rows = self._collect_session_rows(health)
             return self._build_dashboard_state(health, session_rows)
@@ -5020,6 +5031,7 @@ class Collector:
 
     def _collect_disk_usage(self) -> DiskUsageState:
         """Disk & retention readout (``hermes doctor``'s size checks, read-only)."""
+        inventory = self._gguf_inventory()
         return _read_disk_usage(
             root_logs=self._paths.shared_path("logs"),
             root_home=self._paths.root_home,
@@ -5029,6 +5041,9 @@ class Collector:
             now=self._clock(),
             tree_cache=self._tree_size_cache,
             log_samples=self._log_growth_samples,
+            inventory_budget=self._inventory_budget,
+            gguf_models_bytes=inventory.size_bytes,
+            gguf_models_truncated=inventory.truncated,
             journal_mode=self._cached_journal_mode,
         )
 
@@ -5272,22 +5287,31 @@ class Collector:
             }
         )
 
+    def _gguf_inventory(self) -> GGUFInventory:
+        if self._gguf_inventory_pass[0] != self._collect_pass:
+            inventory = self._gguf_inventory_cache.read(
+                self._paths.shared_path(), self._clock(), self._inventory_budget
+            )
+            self._gguf_inventory_pass = (self._collect_pass, inventory)
+        return self._gguf_inventory_pass[1]
+
     def _with_local_runtime(self, operations: OperationsState) -> OperationsState:
-        """Read ROOT ``runtimes/llamacpp/`` & ``local_runtime.*`` config."""
+        """Read machine-root runtime and models plus ``local_runtime.*`` config."""
         return operations.model_copy(
             update={
                 "local_runtime": _read_local_runtime(
                     self._paths.shared_path(),
                     cfg=self._read_yaml_cached(),
                     pid_exists=self._pid_exists,
+                    process_start_times=self._process_start_times,
                     read_json=self._read_json_cached,
+                    inventory=self._gguf_inventory(),
                 )
             }
         )
 
     def _with_package_manager(self, operations: OperationsState) -> OperationsState:
-        """Read ROOT ``tools/facts*``, ``installs/``, ``cache/partials/`` and PROFILE
-        ``sandboxes/``, ``pastes/``, ``cache/scratch/.prune_stuck.json``, ``backups/*.incomplete.zip``."""
+        """Read root package and backup inventory, and profile sandbox, paste and scratch state."""
         return operations.model_copy(
             update={
                 "package_manager": _read_package_manager(
@@ -5295,6 +5319,8 @@ class Collector:
                     profile_home=self._paths.profile_path(),
                     now=self._clock(),
                     read_json=self._read_json_cached,
+                    tree_cache=self._tree_size_cache,
+                    budget=self._inventory_budget,
                 )
             }
         )
