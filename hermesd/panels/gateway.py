@@ -365,11 +365,17 @@ def _status_header(state: DashboardState, theme: Theme) -> Text:
             f"\n  Launch profile: {sanitize_terminal_text(gw.gateway_launch_profile)}",
             style=theme.banner_dim,
         )
-    if gw.active_agents:
+    if gw.active_agents or gw.busy or gw.drainable or gw.restart_requested:
         header.append(f"\n  {gw.active_agents} active agents", style=theme.ui_accent)
+    if gw.busy:
+        header.append("  busy", style=theme.ui_warn)
+    if gw.drainable:
+        header.append("  drainable", style=theme.banner_dim)
+    if gw.restart_requested:
+        header.append("  ⚠ restart requested", style=theme.ui_warn)
     if gw.active_work_count:
         kinds = ", ".join(f"{k}:{v}" for k, v in sorted(gw.active_work_kinds.items()))
-        header.append(f"  active work: {gw.active_work_count}", style=theme.ui_warn)
+        header.append(f"\n  active work: {gw.active_work_count}", style=theme.ui_warn)
         if kinds:
             header.append(f" ({sanitize_terminal_text(kinds)})", style=theme.banner_dim)
     finite_p95 = gw.api_p95_ms is not None and math.isfinite(gw.api_p95_ms)
@@ -420,12 +426,6 @@ def _status_header(state: DashboardState, theme: Theme) -> Text:
             f"\n  State DB integrity (post-unclean): {sanitize_terminal_text(gw.exit_diag_state_db_integrity)}",
             style=theme.ui_ok if gw.exit_diag_state_db_integrity == "ok" else theme.ui_error,
         )
-    if gw.busy:
-        header.append("  busy", style=theme.ui_warn)
-    if gw.drainable:
-        header.append("  drainable", style=theme.banner_dim)
-    if gw.restart_requested:
-        header.append("  ⚠ restart requested", style=theme.ui_warn)
     if gw.drain_active:
         _append_drain(header, gw, theme)
     elif gw.drain_stale:
@@ -837,9 +837,12 @@ def _forensic_files_text(gw: GatewayState, theme: Theme) -> Text:
 
 
 def _updates_section(gw: GatewayState, theme: Theme) -> list[RenderableType]:
+    has_outcome = bool(gw.last_update_outcome or gw.update_receipt_unfinished)
+    has_versions = bool(gw.last_update_from_version or gw.last_update_to_version)
     if not (
-        gw.last_update_outcome
-        or gw.update_receipt_unfinished
+        has_outcome
+        or has_versions
+        or gw.last_update_failed_step
         or gw.update_pending_manual_serve_count
         or gw.runtime_code_skew
         or gw.runtime_code_skew_source
@@ -848,40 +851,42 @@ def _updates_section(gw: GatewayState, theme: Theme) -> list[RenderableType]:
     ):
         return []
     text = Text()
-    text.append("\nUpdates\n", style=f"bold {theme.ui_label}")
+    text.append("\nUpdates", style=f"bold {theme.ui_label}")
     if gw.pm_receipt_kind:
         pm_age = (
             f"  {fmt_age_seconds(gw.pm_receipt_age_seconds)} ago"
             if gw.pm_receipt_age_seconds is not None
             else ""
         )
-        text.append("  PM receipt: ", style=theme.ui_label)
+        text.append("\n  PM receipt: ", style=theme.ui_label)
         text.append(
             f"{sanitize_terminal_text(gw.pm_receipt_kind)}"
-            f" ({_text_or_dash(gw.pm_receipt_outcome)}){pm_age}\n",
+            f" ({_text_or_dash(gw.pm_receipt_outcome)}){pm_age}",
             style=theme.banner_dim,
         )
-    text.append("  Outcome: ", style=theme.ui_label)
-    text.append(
-        _text_or_dash(gw.last_update_outcome),
-        style=theme.ui_warn if gw.update_receipt_unfinished else theme.ui_ok,
-    )
-    if gw.last_update_finished_age_seconds is not None:
+    if has_outcome:
+        text.append("\n  Outcome: ", style=theme.ui_label)
         text.append(
-            f"  finished {fmt_age_seconds(gw.last_update_finished_age_seconds)} ago",
-            style=theme.banner_dim,
+            _text_or_dash(gw.last_update_outcome),
+            style=theme.ui_warn if gw.update_receipt_unfinished else theme.ui_ok,
         )
-    elif gw.update_receipt_unfinished:
-        text.append("  unfinished", style=theme.ui_warn)
-    if gw.update_post_swap_pid is not None:
+        if gw.last_update_finished_age_seconds is not None:
+            text.append(
+                f"  finished {fmt_age_seconds(gw.last_update_finished_age_seconds)} ago",
+                style=theme.banner_dim,
+            )
+        elif gw.update_receipt_unfinished:
+            text.append("  unfinished", style=theme.ui_warn)
+        if gw.update_post_swap_pid is not None:
+            text.append(
+                f"  finished by post-swap pid {gw.update_post_swap_pid}", style=theme.banner_dim
+            )
+    if has_versions:
+        text.append("\n  Version: ", style=theme.ui_label)
         text.append(
-            f"  finished by post-swap pid {gw.update_post_swap_pid}", style=theme.banner_dim
+            f"{_text_or_dash(gw.last_update_from_version)} → {_text_or_dash(gw.last_update_to_version)}",
+            style=theme.banner_text,
         )
-    text.append("\n  Version: ", style=theme.ui_label)
-    text.append(
-        f"{_text_or_dash(gw.last_update_from_version)} → {_text_or_dash(gw.last_update_to_version)}",
-        style=theme.banner_text,
-    )
     if gw.last_update_failed_step:
         text.append(
             f"\n  Failed step: {sanitize_terminal_text(gw.last_update_failed_step)}",
@@ -1026,17 +1031,42 @@ def _migration_section(mig: MigrationState, theme: Theme) -> list[RenderableType
     "multiplexed (verified)" when the live artifacts cover the recorded set. The
     words "migrated" and "migration complete" are deliberately absent.
     """
-    if not (mig.manifest_present or mig.multiplex_flag_on or mig.multiplex_flag_retired_off):
-        return []
+    backend = _backend_migration_section(mig, theme)
+    if not (
+        mig.manifest_present
+        or mig.multiplex_flag_on
+        or mig.multiplex_flag_retired_off
+        or mig.standalone_shim
+        or mig.auto_multiplex_migration_disabled
+    ):
+        return backend
     text = Text()
     text.append("\nMultiplex Migration\n", style=f"bold {theme.ui_label}")
     _append_migration_verdict(text, mig, theme)
     _append_migration_intent(text, mig, theme)
     _append_migration_progress(text, mig, theme)
     if not mig.manifest_parsed:
-        return [text]
+        return [text, *backend]
     _append_migration_roster(text, mig, theme)
-    return [text, _migration_table(mig, theme)]
+    return [text, _migration_table(mig, theme), *backend]
+
+
+def _backend_migration_section(mig: MigrationState, theme: Theme) -> list[RenderableType]:
+    if not mig.backend_migration_state:
+        return []
+    text = Text("\nBackend Migration\n", style=f"bold {theme.ui_label}")
+    text.append(f"  {sanitize_terminal_text(mig.backend_migration_state)}", style=theme.banner_text)
+    if mig.backend_migration_old_address or mig.backend_migration_new_address:
+        text.append(
+            f" · {_text_or_dash(mig.backend_migration_old_address)}"
+            f" → {_text_or_dash(mig.backend_migration_new_address)}",
+            style=theme.banner_dim,
+        )
+    if mig.backend_migration_message:
+        text.append(
+            f"\n  {sanitize_terminal_text(mig.backend_migration_message)}", style=theme.banner_dim
+        )
+    return [text]
 
 
 def _append_migration_verdict(text: Text, mig: MigrationState, theme: Theme) -> None:

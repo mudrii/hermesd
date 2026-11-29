@@ -3100,18 +3100,20 @@ class Collector:
         path = self._paths.shared_path(_MANIFEST_NAME)
         last = self._last_good_by_source.get("migration")
         had_last_good = bool(last is not None and last.manifest_present)
+        cfg = self._read_yaml_reporting_stale()
+        now = self._clock()
         if not _safe_child_path(path, self._paths.root_home):
             if had_last_good:
                 raise RuntimeError(f"{path.name} became unsafe")
-            return MigrationState()
+            return _migration_state({}, now=now, cfg=cfg, gateway=gateway, manifest_present=False)
         if not self._present_or_confirmed_absent(
             path.name, _exists_strict(path), had_last_good=had_last_good
         ):
-            return MigrationState()
+            return _migration_state({}, now=now, cfg=cfg, gateway=gateway, manifest_present=False)
         return _migration_state(
             self._read_json_reporting_stale(path, allow_unparsed=True),
-            now=self._clock(),
-            cfg=self._read_yaml_reporting_stale(),
+            now=now,
+            cfg=cfg,
             gateway=gateway,
         )
 

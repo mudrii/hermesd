@@ -79,6 +79,16 @@ def _write_config(home: Path, *, multiplex: object = True, nested: bool = True) 
     (home / "config.yaml").write_text(yaml.dump(cfg))
 
 
+def test_configured_standalone_policy_is_visible_without_manifest(hermes_home: Path) -> None:
+    (hermes_home / "config.yaml").write_text(
+        "gateway:\n  standalone: true\n  auto_multiplex_migration: false\n", encoding="utf-8"
+    )
+    state = _collect(hermes_home).migration
+    assert not state.manifest_present
+    assert state.standalone_shim
+    assert state.auto_multiplex_migration_disabled
+
+
 def _manifest(**overrides: object) -> dict[str, object]:
     data: dict[str, object] = {
         "version": 1,

@@ -177,6 +177,7 @@ def _migration_state(
     now: float,
     cfg: JsonMapping,
     gateway: GatewayState,
+    manifest_present: bool = True,
 ) -> MigrationState:
     """Recorded intent from ``manifest`` judged against the live gateway and config.
 
@@ -195,7 +196,7 @@ def _migration_state(
     served_recorded = gateway.served_profiles_recorded
     if not manifest:
         return MigrationState(
-            manifest_present=True,
+            manifest_present=manifest_present,
             multiplex_flag_on=flag_on,
             multiplex_flag_retired_off=retired_off,
             standalone_shim=standalone_shim,
