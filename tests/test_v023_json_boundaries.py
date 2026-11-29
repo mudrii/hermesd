@@ -131,6 +131,51 @@ def test_desktop_registry_detects_an_atomic_same_timestamp_replacement(hermes_ho
         assert collector.collect().skills_memory.desktop_installed_app_count == 2
 
 
+def test_desktop_inventories_refresh_when_optional_metadata_is_unreadable(
+    hermes_home: Path,
+) -> None:
+    plugins = hermes_home / "desktop-plugins"
+    for name in ("affected", "healthy"):
+        directory = plugins / name
+        directory.mkdir(parents=True)
+        (directory / "plugin.js").touch()
+    affected = plugins / "affected" / ".hermes-package.json"
+    healthy = plugins / "healthy" / ".hermes-package.json"
+    affected.write_text("{")
+    healthy.write_text('{"version":"1.0"}')
+    registry = hermes_home / "desktop-installed-apps.json"
+    registry.write_text('["one","two"]')
+
+    with closing(Collector(hermes_home)) as collector:
+        cold = collector.collect()
+        assert "desktop_plugins" in cold.health.failed_sources
+        assert cold.skills_memory.desktop_installed_app_count == 2
+        assert {p.name: p.package_version for p in cold.skills_memory.desktop_plugins} == {
+            "affected": "",
+            "healthy": "1.0",
+        }
+
+        affected.write_text('{"version":"1.1"}')
+        assert "desktop_plugins" not in collector.collect().health.failed_sources
+        affected.write_text("{")
+        healthy.write_text('{"version":"2.0"}')
+        registry.write_text('["one","two","three"]')
+        warm = collector.collect()
+        assert "desktop_plugins" in warm.health.failed_sources
+        assert warm.skills_memory.desktop_installed_app_count == 3
+        assert {p.name: p.package_version for p in warm.skills_memory.desktop_plugins} == {
+            "affected": "1.1",
+            "healthy": "2.0",
+        }
+
+        registry.write_text("{")
+        affected.write_text('{"version":"2.1"}')
+        registry_failed = collector.collect()
+        assert "desktop_plugins" in registry_failed.health.failed_sources
+        assert registry_failed.skills_memory.desktop_installed_app_count == 3
+        assert registry_failed.skills_memory.desktop_plugins[0].package_version == "2.1"
+
+
 @pytest.mark.parametrize("sidecar_name", [".hermes-package.json", ".hermes-origin.json"])
 def test_desktop_sidecar_failure_preserves_last_good_plugin_metadata(
     hermes_home: Path, sidecar_name: str

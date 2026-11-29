@@ -146,7 +146,11 @@ from hermesd.collect.curator import (
     _state_transition_label,
     _suppressed_count,
 )
-from hermesd.collect.desktop_plugins import read_desktop_installed_app_count, read_desktop_plugins
+from hermesd.collect.desktop_plugins import (
+    DesktopPluginScan,
+    read_desktop_installed_app_count,
+    scan_desktop_plugins,
+)
 from hermesd.collect.fleet import (
     _BOOTSTRAP_INSTALL_LIMIT,
     _HOME_ENTRY_SCAN_LIMIT,
@@ -425,7 +429,6 @@ from hermesd.models import (
     CronUsageState,
     CuratorRun,
     DashboardState,
-    DesktopPluginInfo,
     DiskUsageState,
     GatewayLoopHealth,
     GatewayState,
@@ -579,13 +582,6 @@ _ACTIVE_SURFACE_LIMIT = 200
 # bounded inventory never presents itself as a complete one.
 _PLUGIN_DIR_ENTRY_LIMIT = 200
 _PLUGIN_LIMIT = 200
-# The desktop inventory enriches SkillsMemory through an independent health
-# source so a transient root listing failure cannot blank agent integrations.
-_DESKTOP_PLUGIN_FIELDS = (
-    "desktop_plugins",
-    "desktop_plugin_scan_truncated",
-    "desktop_installed_app_count",
-)
 _PLUGIN_UPDATE_FIELDS = (
     "plugin_update_check_age_seconds",
     "plugin_update_available_names",
@@ -1227,6 +1223,8 @@ class Collector:
         self._installed_git_probe: tuple[GitStoreSignature, float, tuple[str, str]] | None = None
         self._managed_config_path = managed_config_path
         self._config_yaml_had_content = False
+        self._desktop_plugin_scan = DesktopPluginScan()
+        self._desktop_installed_app_count = 0
         self._hosted_rooms_primary: _HostedRoomsRaw | None = None
         self._hosted_rooms_shared: _StandaloneRoomsReadout | None = None
         self._hosted_rooms_shared_cache: _StandaloneRoomsCache | None = None
@@ -2101,11 +2099,8 @@ class Collector:
             _SourceSpec(
                 "skills_memory",
                 "desktop_plugins",
-                lambda: self._with_desktop_plugins(results["skills_memory"]),
+                lambda: self._with_desktop_plugins(results["skills_memory"], health),
                 lambda: results["skills_memory"],
-                fallback=lambda: self._last_source_fields(
-                    "desktop_plugins", results["skills_memory"], _DESKTOP_PLUGIN_FIELDS
-                ),
             ),
             # Second writer of the `skills_memory` field: the live catalog cache
             # adds drift/removal verdicts on top of the discovered plugins. An
@@ -6595,22 +6590,39 @@ class Collector:
         ]
         return plugins, truncated
 
-    def _with_desktop_plugins(self, current: SkillsMemory) -> SkillsMemory:
+    def _with_desktop_plugins(
+        self, current: SkillsMemory, health: _CollectionHealth
+    ) -> SkillsMemory:
         """Add the root app-extension inventory without coupling its health to skills."""
-        plugins, truncated = self._collect_desktop_plugins()
+        try:
+            self._desktop_plugin_scan = scan_desktop_plugins(
+                self._paths.shared_path("desktop-plugins"),
+                self._paths.root_home,
+                previous=self._desktop_plugin_scan.plugins,
+            )
+        except (OSError, RuntimeError) as exc:
+            health.mark_failed("desktop_plugins", _safe_exception_text(exc))
+        else:
+            if self._desktop_plugin_scan.metadata_error:
+                health.mark_failed("desktop_plugins", self._desktop_plugin_scan.metadata_error)
+
         path = self._paths.shared_path("desktop-installed-apps.json")
-        if not _safe_or_absent_child_path(path, self._paths.root_home):
-            raise RuntimeError("desktop installed-app registry is unsafe")
-        app_count = self._signature_cached(
-            "desktop_installed_app_count",
-            path,
-            lambda: read_desktop_installed_app_count(path, self._paths.root_home),
-        )
+        try:
+            if not _safe_or_absent_child_path(path, self._paths.root_home):
+                raise RuntimeError("desktop installed-app registry is unsafe")
+            self._desktop_installed_app_count = self._signature_cached(
+                "desktop_installed_app_count",
+                path,
+                lambda: read_desktop_installed_app_count(path, self._paths.root_home),
+            )
+        except (OSError, RuntimeError) as exc:
+            health.mark_failed("desktop_plugins", _safe_exception_text(exc))
+
         return current.model_copy(
             update={
-                "desktop_plugins": plugins,
-                "desktop_plugin_scan_truncated": truncated,
-                "desktop_installed_app_count": app_count,
+                "desktop_plugins": list(self._desktop_plugin_scan.plugins.values()),
+                "desktop_plugin_scan_truncated": self._desktop_plugin_scan.truncated,
+                "desktop_installed_app_count": self._desktop_installed_app_count,
             }
         )
 
@@ -6946,13 +6958,6 @@ class Collector:
                 "catalog_removed": match is not None,
                 "catalog_removed_reason": match.reason if match else "",
             }
-        )
-
-    def _collect_desktop_plugins(self) -> tuple[list[DesktopPluginInfo], bool]:
-        """Read the app-level root defined by desktop-plugins-root.ts:1-38."""
-        return read_desktop_plugins(
-            self._paths.shared_path("desktop-plugins"),
-            self._paths.root_home,
         )
 
     def _scan_plugin_dirs(self, base: Path) -> tuple[list[tuple[Path, str, ManifestChoice]], bool]:
