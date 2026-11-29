@@ -274,19 +274,24 @@ def test_gateway_panel_detail_updates_behind_warns():
     assert "hermes update" in text
 
 
-def test_gateway_panel_detail_stopped_up_to_date():
+@pytest.mark.parametrize(
+    ("check_status", "label"),
+    [("current", "(up to date)"), ("unknown", "(update check unknown)")],
+)
+def test_gateway_panel_detail_stopped_update_evidence(check_status, label):
     state = DashboardState(
         gateway=GatewayState(
             running=False,
             state="stopped",
             hermes_version="1.2.3",
             updates_behind=0,
+            update_check_status=check_status,
         ),
     )
     panel = render_panel(1, state, Theme(), detail=True)
     text = render_to_str(panel, width=80)
     assert "Stopped" in text
-    assert "(up to date)" in text
+    assert label in text
 
 
 def test_render_panel_invalid_number():
