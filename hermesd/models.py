@@ -2858,6 +2858,7 @@ class DbRecoveryState(BaseModel):
     auto_maintenance_lock_file_present: bool = False
     fts_rebuild_lock_present: bool = False
     pre_update_emergency_backup_count: int = 0
+    pre_update_emergency_abandoned_staging_count: int = 0
     # True when the bounded directory listing was cut short, so every count above
     # is a floor and not an inventory.
     scan_truncated: bool = False
@@ -2878,7 +2879,7 @@ class DbRecoveryState(BaseModel):
     @computed_field  # type: ignore[prop-decorator]
     @property
     def artifacts_present(self) -> bool:
-        """Derived: anything at all was found, settled or in progress."""
+        """Whether repair artifacts or abandoned pre-update staging were found."""
         return bool(
             self.repair_ledger_present
             or self.malformed_backup_count
@@ -2888,7 +2889,7 @@ class DbRecoveryState(BaseModel):
             or self.repair_lock_file_present
             or self.auto_maintenance_lock_file_present
             or self.fts_rebuild_lock_present
-            or self.pre_update_emergency_backup_count
+            or self.pre_update_emergency_abandoned_staging_count
         )
 
 

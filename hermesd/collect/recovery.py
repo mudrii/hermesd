@@ -13,6 +13,9 @@ hermes-agent's own repair code:
   generation whose inode was retired underneath a writer
   (``RETIRED_GENERATION_DIR_SUFFIX``, ``hermes_state_dbfile.py:228``,
   ``capture_retired_wal_generation`` ``:334-425``);
+* ``state.db.pre-update-emergency-<utc stamp>-<pid>.bak`` — checked snapshots
+  from the updater, published from ``.partial`` staging files
+  (``hermes_cli/backup_sqlite.py:224-283``);
 * ``state.db.repair.lock`` and ``state.db.auto-maintenance.lock``
   (``_open_lock_file``, ``hermes_state_repair.py:176-229``).
 
@@ -35,6 +38,7 @@ import json
 from datetime import datetime
 from itertools import islice
 from pathlib import Path
+from stat import S_ISREG
 from typing import Any
 
 from hermesd.collect.common import (
@@ -67,6 +71,9 @@ _RETIRED_WAL_INFIX = ".retired-wal-"
 # the ``.malformed-backup-`` prefix on purpose (``hermes_state_repair.py:487-501``).
 _INCOMPLETE_INFIX = ".incomplete"
 _PARTIAL_SUFFIX = ".partial"
+# The updater reclaims staging and its rollback journal after this age.
+_PRE_UPDATE_ABANDONED_SECONDS = 2 * 3600
+_PRE_UPDATE_STAGING_SUFFIXES = (".partial", ".partial-journal")
 _MANIFEST_NAME = "manifest.json"
 # Copied with a damaged database and pruned with it
 # (``_DB_SIDECAR_SUFFIXES``, ``hermes_state_repair.py:51``).
@@ -151,6 +158,8 @@ def _read_db_recovery(db_path: Path, root: Path, *, now: float) -> DbRecoverySta
     generations: list[str] = []
     generation_staging = 0
     pre_update_emergency_count = 0
+    pre_update_abandoned_count = 0
+    abandoned_before = now - _PRE_UPDATE_ABANDONED_SECONDS
     truncated = False
 
     for index, entry in enumerate(islice(parent.iterdir(), _RECOVERY_SCAN_LIMIT + 1)):
@@ -180,8 +189,20 @@ def _read_db_recovery(db_path: Path, root: Path, *, now: float) -> DbRecoverySta
                 generation_staging += 1
             else:
                 generations.append(entry_name)
-        elif entry_name.startswith(prefixes[3]) and entry.is_file():
-            pre_update_emergency_count += 1
+        elif entry_name.startswith(prefixes[3]):
+            is_backup = entry_name.endswith(".bak")
+            if not is_backup and not entry_name.endswith(_PRE_UPDATE_STAGING_SUFFIXES):
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue  # The updater may have just published or removed it.
+            if not S_ISREG(info.st_mode):
+                continue
+            if is_backup:
+                pre_update_emergency_count += 1
+            elif info.st_mtime < abandoned_before:
+                pre_update_abandoned_count += 1
 
     # The directory name embeds a UTC ``%Y%m%d-%H%M%S`` stamp, so a reverse
     # lexical sort is chronological — the same ordering upstream uses for its
@@ -203,6 +224,7 @@ def _read_db_recovery(db_path: Path, root: Path, *, now: float) -> DbRecoverySta
         auto_maintenance_lock_file_present=maintenance_lock,
         fts_rebuild_lock_present=fts_rebuild_lock,
         pre_update_emergency_backup_count=pre_update_emergency_count,
+        pre_update_emergency_abandoned_staging_count=pre_update_abandoned_count,
         scan_truncated=truncated,
     )
 

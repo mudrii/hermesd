@@ -803,3 +803,50 @@ def test_empty_recovery_renders_no_section() -> None:
 
     assert "Database Recovery" not in rendered
     assert "No operations artifacts found" in rendered
+
+
+def test_retained_emergency_backups_remain_visible_without_a_recovery_alert(
+    hermes_home: Path,
+) -> None:
+    backup = hermes_home / "state.db.pre-update-emergency-2026-11-29T04-12-15-123456Z-1234.bak"
+    backup.write_bytes(b"retained emergency backup")
+    # The updater may be running; a fresh staging copy and unrelated suffix are not backups.
+    staging = backup.with_suffix(".partial")
+    staging.write_bytes(b"currently copying")
+    os.utime(staging, (_NOW - 7200, _NOW - 7200))
+    backup.with_suffix(".txt").write_text("unrelated")
+
+    recovery = _collect(hermes_home).operations.db_recovery
+
+    assert recovery.pre_update_emergency_backup_count == 1
+    assert recovery.artifacts_present is False
+    assert recovery.model_dump()["pre_update_emergency_backup_count"] == 1
+    expanded = _render(recovery)
+    assert "Pre-Update Backups" in expanded
+    assert "1 retained emergency backup" in expanded
+    assert "No operations artifacts found" not in expanded
+    assert "Abandoned Pre-Update Staging" not in expanded
+    assert "Pre-update staging" not in _render(recovery, detail=False)
+
+
+def test_only_aged_emergency_staging_copies_and_journals_trigger_recovery_alert(
+    hermes_home: Path,
+) -> None:
+    prefix = "state.db.pre-update-emergency-2026-11-29T04-12-15-123456Z"
+    for suffix in ("-1234.partial", "-1234.partial-journal", "-1235.partial.note"):
+        path = hermes_home / (prefix + suffix)
+        path.write_bytes(b"staging evidence")
+        os.utime(path, (_NOW - 7201, _NOW - 7201))
+    fresh = hermes_home / f"{prefix}-1236.partial"
+    fresh.write_bytes(b"currently copying")
+    os.utime(fresh, (_NOW - 60, _NOW - 60))
+    (hermes_home / f"{prefix}-5555.partial").symlink_to(hermes_home / f"{prefix}-1234.partial")
+
+    recovery = _collect(hermes_home).operations.db_recovery
+
+    assert recovery.pre_update_emergency_backup_count == 0
+    assert recovery.pre_update_emergency_abandoned_staging_count == 2
+    assert recovery.artifacts_present is True
+    assert "Abandoned Pre-Update Staging" in _render(recovery)
+    assert "2 files older than 2h" in _render(recovery)
+    assert "⚠ Pre-update staging: 2 abandoned files" in _render(recovery, detail=False)

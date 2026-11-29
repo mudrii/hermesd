@@ -214,6 +214,12 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     if ops.snapshot_failed_count:
         lines.append("  ⚠ Snapshots: ", style=theme.ui_warn)
         lines.append(f"{ops.snapshot_failed_count} with failed DBs\n", style=theme.ui_warn)
+    abandoned = ops.db_recovery.pre_update_emergency_abandoned_staging_count
+    if abandoned:
+        files = "file" if abandoned == 1 else "files"
+        lines.append(
+            f"  ⚠ Pre-update staging: {abandoned} abandoned {files}\n", style=theme.ui_warn
+        )
     if ops.checkpoint_prune_overdue:
         age = ops.checkpoint_prune_marker_age_seconds
         lines.append("  ⚠ Checkpoint prune overdue ", style=theme.ui_warn)
@@ -347,7 +353,11 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
     # Recovery evidence sits beside the State DB section because it describes
     # artifacts of that same file. Rendered whenever there is a database to have
     # left them, so "no ledger" is stated rather than silently omitted.
-    if ops.db_recovery.artifacts_present or ops.state_db_size_bytes:
+    if (
+        ops.db_recovery.artifacts_present
+        or ops.db_recovery.pre_update_emergency_backup_count
+        or ops.state_db_size_bytes
+    ):
         sections.extend(_recovery_section(ops.db_recovery, theme))
 
     if ops.moa_trace_count:
@@ -538,6 +548,7 @@ def _has_no_artifacts(ops: OperationsState, state: DashboardState | None = None)
         and not ops.checkpoint_prune_marker_present
         and not ops.spawn_ledger_corrupt_present
         and not ops.db_recovery.artifacts_present
+        and not ops.db_recovery.pre_update_emergency_backup_count
         and not ops.hosted_rooms.db_present
         and not ops.api_runs.db_present
         and not ops.process_marker_running
@@ -928,10 +939,19 @@ def _recovery_section(recovery: DbRecoveryState, theme: Theme) -> list[Renderabl
         table.add_row("Malformed Backups", _malformed_backup_label(recovery))
     if recovery.retired_wal_count:
         table.add_row("Retired WAL", _retired_wal_label(recovery))
-    if recovery.pre_update_emergency_backup_count:
+    backups = recovery.pre_update_emergency_backup_count
+    if backups:
+        name = "backup" if backups == 1 else "backups"
         table.add_row(
             "Pre-Update Backups",
-            f"{recovery.pre_update_emergency_backup_count} emergency backup(s)",
+            f"{backups} retained emergency {name}",
+        )
+    abandoned = recovery.pre_update_emergency_abandoned_staging_count
+    if abandoned:
+        files = "file" if abandoned == 1 else "files"
+        table.add_row(
+            "Abandoned Pre-Update Staging",
+            Text(f"{abandoned} {files} older than 2h", theme.ui_warn),
         )
     table.add_row("Lock Files", _lock_files_label(recovery))
     if recovery.malformed_backup_staging_count or recovery.retired_wal_staging_count:
