@@ -15,7 +15,14 @@ from hermesd.collector import Collector
 
 @pytest.mark.parametrize(
     "replacement",
-    ['{"connections":{},"quarantined":[]}', '{"connections":[],"quarantined":{}}'],
+    [
+        '{"connections":{},"quarantined":[]}',
+        '{"connections":[],"quarantined":{}}',
+        '{"connections":[null]}',
+        '{"connections":[{"kind":"remote"},{}]}',
+        '{"connections":[false]}',
+        '{"connections":[],"quarantined":[null]}',
+    ],
 )
 def test_fleet_registry_keeps_last_good_when_collection_shape_changes(
     hermes_home: Path, replacement: str
@@ -30,11 +37,13 @@ def test_fleet_registry_keeps_last_good_when_collection_shape_changes(
         failed = collector.collect()
         assert "fleet_connections" in failed.health.failed_sources
         assert failed.operations.fleet_relay.connection_count == 1
+        assert len(failed.operations.fleet_relay.connections) == 1
 
         registry.write_text('{"connections":[],"quarantined":[]}')
         recovered = collector.collect()
         assert "fleet_connections" not in recovered.health.failed_sources
         assert recovered.operations.fleet_relay.connection_count == 0
+        assert not recovered.operations.fleet_relay.connections
 
 
 @pytest.mark.parametrize("failure", ["roster", "outbox"])

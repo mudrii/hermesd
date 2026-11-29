@@ -145,7 +145,12 @@ def _read_fleet_connections(
     except FileNotFoundError:
         return {"corrupt_connections_backup_count": corrupt_count}
     for key in ("connections", "quarantined"):
-        if key in data and not isinstance(data[key], list):
+        if key not in data:
+            continue
+        collection = data[key]
+        if not isinstance(collection, list) or any(
+            not isinstance(item, dict) or not item for item in collection
+        ):
             raise ValueError("Gateway connections store has invalid collections")
     raw_conns = _as_list(data.get("connections"))
     quarantined = _as_list(data.get("quarantined"))
@@ -153,8 +158,6 @@ def _read_fleet_connections(
     remote_count = 0
     for item in raw_conns:
         conn_entry = _as_dict(item)
-        if not conn_entry:
-            continue
         kind = _printable_capped(conn_entry.get("kind"), 32)
         if kind == "remote":
             remote_count += 1
