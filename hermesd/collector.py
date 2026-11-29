@@ -268,7 +268,6 @@ from hermesd.collect.operations import (
     _read_state_db as _read_state_db_tables,
 )
 from hermesd.collect.plugins import (
-    CATALOG_SIDECAR_NAME,
     FOREIGN_HARNESS_DIRS,
     INSTALL_METADATA_NAME,
     LIVE_CATALOG_MAX_STALE_SECONDS,
@@ -277,10 +276,8 @@ from hermesd.collect.plugins import (
     PLUGIN_CATALOG_MAX_BYTES,
     PLUGIN_KIND_STANDALONE,
     CatalogCacheEntry,
-    CatalogProvenance,
     ManifestChoice,
     RemovedCatalogIndex,
-    catalog_provenance,
     catalog_provenance_from_install,
     catalog_update_available,
     category_prefix,
@@ -2173,19 +2170,36 @@ class Collector:
         last: SkillsMemory | None = self._last_good_by_source.get("plugin_catalog")
         if last is None:
             return restored
+
+        def receipt_identity(plugin: PluginInfo) -> tuple[str, str, str, str, str, str | None]:
+            return (
+                plugin.manifest_key,
+                plugin.name,
+                plugin.catalog_name,
+                plugin.catalog_repo,
+                plugin.catalog_sha,
+                plugin.catalog_pin,
+            )
+
         flags = {
-            (plugin.manifest_key or plugin.name): {
+            receipt_identity(plugin): {
                 name: getattr(plugin, name) for name in _PLUGIN_CATALOG_FLAGS
             }
             for plugin in last.plugins
         }
         plugins = [
-            plugin.model_copy(update=flags[plugin.manifest_key or plugin.name])
-            if (plugin.manifest_key or plugin.name) in flags
+            plugin.model_copy(update=previous)
+            if (previous := flags.get(receipt_identity(plugin))) is not None
             else plugin
             for plugin in current.plugins
         ]
-        return restored.model_copy(update={"plugins": plugins})
+        return restored.model_copy(
+            update={
+                "plugins": plugins,
+                "plugin_catalog_update_count": sum(p.catalog_update_available for p in plugins),
+                "plugin_catalog_removed_count": sum(p.catalog_removed for p in plugins),
+            }
+        )
 
     def _fresh_session_rows(
         self,
@@ -6200,8 +6214,8 @@ class Collector:
     def _with_plugin_catalog(self, current: SkillsMemory) -> SkillsMemory:
         """Flag catalog drift, catalog removals and unmanaged installs.
 
-        Upstream compares an installed plugin's ``.hermes-catalog.json`` sha
-        with the live catalog's pin (``plugins_cmd_catalog.py:277-291``) and
+        Upstream compares the install receipt's peeled sha and certified pin
+        with the live catalog's pin (``plugins_cmd_catalog.py:181-186``) and
         blocks installs whose name/catalog name/repo is on the kill list
         (``plugin_catalog.py:198-211``, ``plugins_cmd_catalog.py:96-103``). The
         live catalog reaches disk through ``cache/plugin-catalog.json``
@@ -6299,7 +6313,7 @@ class Collector:
         removed_index: RemovedCatalogIndex,
     ) -> PluginInfo:
         entry = entries.get(plugin.catalog_name) if plugin.catalog_name else None
-        update = catalog_update_available(plugin.catalog_sha, entry)
+        update = catalog_update_available(plugin.catalog_sha, plugin.catalog_pin, entry)
         match = removed_index.match(plugin.name, plugin.catalog_name, plugin.catalog_repo)
         if not update and match is None:
             return plugin
@@ -6431,17 +6445,20 @@ class Collector:
             hooks = raw.get("provides_hooks") or raw.get("hooks") or []
 
         gate = gate_plugin(key=key, name=name, kind=kind, enabled=enabled, disabled=disabled)
-        # v0.23 keys .install-metadata.json by plugin directory name; fall back
-        # to manifest name for pre-v0.23 installs.
-        install_entry = install_metadata.get(plugin_dir.name)
-        if install_entry is None:
-            install_entry = install_metadata.get(name)
+        # The installer publishes only directly beneath plugins/. Catalog
+        # review belongs to that exact directory's receipt, never a name the
+        # plugin manifest chose or a file copied from its tree.
+        directory_receipt = None
+        install_entry = None
+        if plugin_dir.parent == base and not plugin_dir.is_symlink():
+            directory_receipt = install_metadata.get(plugin_dir.name)
+            # Older receipts keyed by manifest name can still supply the install
+            # source and revision without borrowing a reviewed catalog identity.
+            install_entry = (
+                directory_receipt if directory_receipt is not None else install_metadata.get(name)
+            )
         install = install_provenance(install_entry)
-        # Authoritative catalog provenance lives on the installer-owned record;
-        # the in-tree .hermes-catalog.json is a convenience fallback only.
-        catalog = catalog_provenance_from_install(install_entry) or self._read_catalog_sidecar(
-            plugin_dir, base
-        )
+        catalog = catalog_provenance_from_install(directory_receipt)
         names_set = {candidate for candidate in (key, name, plugin_dir.name) if candidate}
         dashboard_path = plugin_dir / "dashboard" / "manifest.json"
         dashboard_manifest = (
@@ -6474,6 +6491,7 @@ class Collector:
             catalog_name=catalog.name if catalog else "",
             catalog_repo=catalog.repo if catalog else "",
             catalog_sha=catalog.sha if catalog else "",
+            catalog_pin=catalog.pin if catalog else None,
             catalog_tier=catalog.tier if catalog else "",
             catalog_installed_at=catalog.installed_at if catalog else "",
         )
@@ -6505,13 +6523,6 @@ class Collector:
         if not _exists_strict(path) or not _safe_capped_file(path, plugins_dir):
             return {}
         return self._read_json_confined(path)
-
-    def _read_catalog_sidecar(self, plugin_dir: Path, base: Path) -> CatalogProvenance | None:
-        """``<plugin_dir>/.hermes-catalog.json``, or None for a non-catalog install."""
-        path = plugin_dir / CATALOG_SIDECAR_NAME
-        if not _exists_strict(path) or not _safe_capped_file(path, base):
-            return None
-        return catalog_provenance(self._read_json_confined(path))
 
     def _plugin_init_source(self, plugin_dir: Path) -> str:
         """Text of a plugin's ``__init__.py``, for import-free kind detection.

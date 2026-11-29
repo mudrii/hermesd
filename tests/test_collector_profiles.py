@@ -493,8 +493,8 @@ def test_plugin_catalog_cache_is_read_from_the_shared_root_under_a_profile(
     plugin_dir = profiled_hermes_home / "plugins" / "root-weather"
     plugin_dir.mkdir(parents=True)
     (plugin_dir / "plugin.yaml").write_text("name: root-weather\n")
-    (plugin_dir / ".hermes-catalog.json").write_text(
-        json.dumps({"catalog_name": "root-weather", "sha": "b" * 40})
+    (plugin_dir.parent / ".install-metadata.json").write_text(
+        json.dumps({"root-weather": {"catalog": {"name": "root-weather", "sha": "b" * 40}}})
     )
 
     c = Collector(profiled_hermes_home, profile_name="coding")

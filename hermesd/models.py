@@ -1965,7 +1965,7 @@ class PluginInfo(BaseModel):
     * ``install_source`` is ``source`` in ``plugins/.install-metadata.json`` (a
       credential-scrubbed git URL), while ``PluginInfo.source`` is upstream's
       discovery root (``user``/``bundled``/``project``/``entrypoint``);
-    * ``catalog_*`` prefixes every key of ``<plugin_dir>/.hermes-catalog.json``,
+    * ``catalog_*`` prefixes fields from the installer receipt's ``catalog`` block,
       whose ``sha`` and ``repo`` would otherwise be indistinguishable from the
       installed revision and the install source.
     """
@@ -1997,15 +1997,16 @@ class PluginInfo(BaseModel):
     installed_revision: str = ""
     pinned_revision: str = ""
     install_source: str = ""
-    # <plugin_dir>/.hermes-catalog.json — the catalog entry that was reviewed,
-    # which is not necessarily the commit that was installed.
+    # Installer-owned catalog identity, checked-out SHA, and verified catalog pin.
+    # A blank pin records an off-pin install, while None means no verdict was recorded.
     catalog_name: str = ""
     catalog_repo: str = ""
     catalog_sha: str = ""
+    catalog_pin: str | None = None
     catalog_tier: str = ""
     catalog_installed_at: str = ""
     # cache/plugin-catalog.json comparisons (the live catalog's view of this
-    # plugin): an entry sha that differs from the sidecar's reviewed sha, and
+    # plugin): an entry sha that matches neither recorded object, and
     # the kill-list verdict for name/catalog name/repo. Neither is set when the
     # cache is absent — no cache, no claim.
     catalog_update_available: bool = False
@@ -2043,13 +2044,7 @@ class PluginInfo(BaseModel):
     @computed_field  # type: ignore[prop-decorator]
     @property
     def unmanaged(self) -> bool:
-        """Derived: neither provenance sidecar recorded anything usable.
-
-        A catalog sidecar would fill ``catalog_*`` and an install record would
-        fill ``installed_revision``/``install_source``; neither existing means
-        the directory was never installed by the plugin tooling — a local or
-        hand-copied plugin, which is a fact about the files, not an error.
-        """
+        """Whether the installer receipt supplies no usable provenance."""
         return not (
             self.catalog_name or self.catalog_sha or self.installed_revision or self.install_source
         )
@@ -2057,22 +2052,14 @@ class PluginInfo(BaseModel):
     @computed_field  # type: ignore[prop-decorator]
     @property
     def provenance_drift(self) -> bool:
-        """True when the catalog's reviewed SHA and the installed HEAD disagree.
-
-        ``install_catalog_entry`` installs at ``ref or entry.sha`` and then writes
-        the sidecar from ``entry`` (hermes_cli/plugins_cmd_catalog.py:108-118), so
-        an explicit ``--ref`` leaves the two apart by design — and the sidecar
-        alone is then not evidence of what code is on disk. Both sides must be
-        full 40-hex revisions: a malformed SHA is a corrupt sidecar, not a move,
-        and claiming drift from it would invent a comparison hermesd cannot make.
-        """
+        """Report an explicit off-pin receipt or a mismatch between recorded HEADs."""
         catalog = self.catalog_sha.lower()
         installed = self.installed_revision.lower()
         if not _FULL_REVISION_PATTERN.fullmatch(catalog):
             return False
         if not _FULL_REVISION_PATTERN.fullmatch(installed):
             return False
-        return catalog != installed
+        return catalog != installed or self.catalog_pin == ""
 
 
 class MCPServerInfo(BaseModel):

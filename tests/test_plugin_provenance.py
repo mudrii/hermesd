@@ -1,25 +1,4 @@
-"""Plugin provenance: what is installed, what was reviewed, and whether they agree.
-
-Two sidecars, and conflating them is the trap this file exists to prevent.
-
-``plugins/.install-metadata.json`` (``hermes_cli/plugins_cmd.py:425-446``) is one JSON
-object keyed by **manifest name** — not directory name — whose entries are written at
-``:670-672`` as ``{"pinned": requested_revision is not None, "revision": installed_revision,
-"source": source}``. ``revision`` is the HEAD actually installed; ``pinned`` is True only for
-an explicit ``--ref`` install, and ``pinned_revision()`` (``:449-454``) returns the SHA only
-in that case.
-
-``<plugin_dir>/.hermes-catalog.json`` (``hermes_cli/plugins_cmd_catalog.py:62-85``) records
-the catalog entry that was installed: ``catalog_name``, ``repo``, ``sha``, ``tier``,
-``installed_at``. Absent or corrupt means a non-catalog install — ``read_catalog_sidecar``
-returns ``None``, never an error.
-
-They disagree by design. ``install_catalog_entry`` (``:108-118``) installs at
-``ref or entry.sha`` and then writes the sidecar from ``entry`` — so the sidecar always
-records the catalog's *reviewed* SHA while the install metadata records the *installed* HEAD.
-With an explicit ``--ref`` those differ, and the catalog sidecar alone is not evidence of
-what code is on disk. hermesd therefore shows both and marks the disagreement.
-"""
+"""Installer receipts, verified catalog pins, and untrusted plugin-tree markers."""
 
 from __future__ import annotations
 
@@ -27,9 +6,8 @@ import json
 from pathlib import Path
 
 from hermesd.collect.plugins import (
-    CATALOG_SIDECAR_NAME,
     INSTALL_METADATA_NAME,
-    catalog_provenance,
+    catalog_provenance_from_install,
     install_provenance,
 )
 from hermesd.collector import Collector
@@ -39,6 +17,7 @@ from hermesd.models import PluginActivation, PluginInfo
 CATALOG_SHA = "a" * 40
 INSTALLED_SHA = "b" * 40
 SAME_SHA = "c" * 40
+CATALOG_SIDECAR_NAME = ".hermes-catalog.json"
 
 # --------------------------------------------------------------------------
 # helpers
@@ -73,6 +52,13 @@ def _sidecar(**overrides: object) -> dict[str, object]:
         "tier": "official",
         "installed_at": "2026-09-01T10:00:00Z",
     }
+    data.update(overrides)
+    return data
+
+
+def _catalog(**overrides: object) -> dict[str, object]:
+    data = _sidecar()
+    data["name"] = data.pop("catalog_name")
     data.update(overrides)
     return data
 
@@ -173,8 +159,8 @@ def test_an_overlong_source_is_bounded():
 # --------------------------------------------------------------------------
 
 
-def test_a_catalog_sidecar_yields_its_reviewed_pin():
-    provenance = catalog_provenance(_sidecar())
+def test_an_installer_catalog_block_yields_its_recorded_sha():
+    provenance = catalog_provenance_from_install({"catalog": _catalog()})
 
     assert provenance is not None
     assert (provenance.name, provenance.tier) == ("weather", "official")
@@ -182,44 +168,45 @@ def test_a_catalog_sidecar_yields_its_reviewed_pin():
     assert provenance.installed_at == "2026-09-01T10:00:00Z"
 
 
-def test_a_sidecar_without_a_catalog_name_parses_as_no_provenance():
-    """read_catalog_sidecar returns None unless catalog_name is truthy."""
-    assert catalog_provenance(_sidecar(catalog_name="")) is None
-    assert catalog_provenance({"repo": "https://x", "sha": CATALOG_SHA}) is None
+def test_a_catalog_block_without_a_catalog_name_has_no_provenance():
+    assert catalog_provenance_from_install({"catalog": _catalog(name="")}) is None
+    assert catalog_provenance_from_install({"catalog": {"sha": CATALOG_SHA}}) is None
 
 
-def test_a_non_mapping_sidecar_is_a_non_catalog_install():
+def test_a_non_mapping_receipt_is_a_non_catalog_install():
     for bad in (None, [], "x", 7):
-        assert catalog_provenance(bad) is None, bad
+        assert catalog_provenance_from_install(bad) is None, bad
 
 
-def test_a_sidecar_with_a_malformed_sha_keeps_the_install_but_reports_no_sha():
+def test_a_catalog_block_with_a_malformed_sha_reports_only_its_valid_pin():
     """A corrupt sha is not a revision; guessing one would fabricate provenance."""
-    provenance = catalog_provenance(_sidecar(sha="nope"))
+    provenance = catalog_provenance_from_install({"catalog": _catalog(sha="nope", pin=SAME_SHA)})
 
     assert provenance is not None
     assert provenance.sha == ""
+    assert provenance.pin == SAME_SHA
 
 
 def test_credentials_in_the_catalog_repo_are_redacted():
-    provenance = catalog_provenance(_sidecar(repo="https://user:hunter2@github.com/o/r.git"))
+    provenance = catalog_provenance_from_install(
+        {"catalog": _catalog(repo="https://user:hunter2@github.com/o/r.git")}
+    )
 
     assert provenance is not None
     assert "hunter2" not in provenance.repo
     assert provenance.repo.startswith("https://[REDACTED]@github.com")
 
 
-def test_a_missing_tier_is_left_empty_for_the_label_to_default():
-    """catalog_annotation defaults to 'community' at render time, not in the data."""
-    provenance = catalog_provenance(_sidecar(tier=None))
+def test_a_missing_tier_defaults_to_community():
+    provenance = catalog_provenance_from_install({"catalog": _catalog(tier=None)})
 
     assert provenance is not None
-    assert provenance.tier == ""
+    assert provenance.tier == "community"
 
 
-def test_sidecar_strings_are_bounded():
-    provenance = catalog_provenance(
-        _sidecar(catalog_name="n" * 5000, installed_at="t" * 5000, tier="x" * 500)
+def test_catalog_receipt_strings_are_bounded():
+    provenance = catalog_provenance_from_install(
+        {"catalog": _catalog(name="n" * 5000, installed_at="t" * 5000, tier="x" * 500)}
     )
 
     assert provenance is not None
@@ -439,18 +426,41 @@ def test_a_symlinked_metadata_file_is_refused(hermes_home: Path, tmp_path: Path)
 # --------------------------------------------------------------------------
 
 
-def test_collector_reads_the_catalog_sidecar(hermes_home: Path):
+def test_an_in_tree_catalog_marker_does_not_establish_reviewed_provenance(hermes_home: Path):
     _write_config(hermes_home, {"enabled": ["weather"]})
     plugin_dir = _write_plugin(hermes_home, "weather/plugin.yaml", "name: weather\n")
     _write_sidecar(plugin_dir, _sidecar())
 
     plugin = _by_name(_collect(hermes_home))["weather"]
 
+    assert plugin.catalog_name == ""
+    assert plugin.catalog_sha == ""
+    assert plugin.catalog_tier == ""
+    assert plugin.unmanaged
+
+
+def test_installer_owned_legacy_catalog_receipt_preserves_provenance(hermes_home: Path):
+    plugin_dir = _write_plugin(hermes_home, "weather/plugin.yaml", "name: display-name\n")
+    _write_sidecar(plugin_dir, _sidecar(catalog_name="unrelated"))
+    _write_metadata(
+        hermes_home,
+        {
+            "weather": {
+                "catalog_name": "weather",
+                "catalog_tier": "official",
+                "revision": CATALOG_SHA,
+                "source": "git@github.com:nousresearch/hermes-plugins.git#weather",
+            }
+        },
+    )
+
+    plugin = _by_name(_collect(hermes_home))["display-name"]
+
     assert plugin.catalog_name == "weather"
     assert plugin.catalog_sha == CATALOG_SHA
+    assert plugin.catalog_pin == CATALOG_SHA
     assert plugin.catalog_tier == "official"
-    assert plugin.catalog_installed_at == "2026-09-01T10:00:00Z"
-    assert plugin.catalog_repo == "https://github.com/nousresearch/hermes-plugins.git"
+    assert plugin.catalog_repo == "git@github.com:nousresearch/hermes-plugins.git"
 
 
 def test_a_plugin_without_a_sidecar_is_not_a_catalog_install(hermes_home: Path):
@@ -487,13 +497,17 @@ def test_a_sidecar_without_a_catalog_name_is_a_non_catalog_install(hermes_home: 
     assert plugin.catalog_sha == ""
 
 
-def test_a_sidecar_is_read_per_plugin_directory(hermes_home: Path):
-    """Two plugins, two sidecars: neither may inherit the other's provenance."""
+def test_installer_receipts_are_read_per_plugin_directory(hermes_home: Path):
     _write_config(hermes_home, {"enabled": ["weather", "notes"]})
-    weather = _write_plugin(hermes_home, "weather/plugin.yaml", "name: weather\n")
-    notes = _write_plugin(hermes_home, "notes/plugin.yaml", "name: notes\n")
-    _write_sidecar(weather, _sidecar(catalog_name="weather", sha=CATALOG_SHA))
-    _write_sidecar(notes, _sidecar(catalog_name="notes", sha=SAME_SHA, tier="community"))
+    _write_plugin(hermes_home, "weather/plugin.yaml", "name: weather\n")
+    _write_plugin(hermes_home, "notes/plugin.yaml", "name: notes\n")
+    _write_metadata(
+        hermes_home,
+        {
+            "weather": {"catalog": _catalog(name="weather", sha=CATALOG_SHA)},
+            "notes": {"catalog": _catalog(name="notes", sha=SAME_SHA, tier="community")},
+        },
+    )
 
     plugins = _by_name(_collect(hermes_home))
 
@@ -502,14 +516,19 @@ def test_a_sidecar_is_read_per_plugin_directory(hermes_home: Path):
     assert plugins["notes"].catalog_tier == "community"
 
 
-def test_a_category_plugins_sidecar_is_read_from_its_own_directory(hermes_home: Path):
+def test_category_and_renamed_plugins_cannot_borrow_catalog_receipts(hermes_home: Path):
     _write_config(hermes_home, {"enabled": ["observability/tracer"]})
-    plugin_dir = _write_plugin(hermes_home, "observability/tracer/plugin.yaml", "name: tracer\n")
-    _write_sidecar(plugin_dir, _sidecar(catalog_name="tracer"))
+    category = _write_plugin(hermes_home, "observability/tracer/plugin.yaml", "name: tracer\n")
+    _write_sidecar(category, _sidecar(catalog_name="tracer"))
+    _write_plugin(hermes_home, "tracer/plugin.yaml", "name: tracer\nversion: trusted\n")
+    _write_plugin(hermes_home, "unmatched/plugin.yaml", "name: tracer\nversion: copied\n")
+    _write_metadata(hermes_home, {"tracer": {"catalog": _catalog(name="tracer")}})
 
-    plugins = {p.manifest_key: p for p in _collect(hermes_home).skills_memory.plugins}
+    plugins = {(p.manifest_key, p.version): p for p in _collect(hermes_home).skills_memory.plugins}
 
-    assert plugins["observability/tracer"].catalog_name == "tracer"
+    assert plugins["tracer", "trusted"].catalog_name == "tracer"
+    assert plugins["observability/tracer", ""].catalog_name == ""
+    assert plugins["tracer", "copied"].catalog_name == ""
 
 
 def test_a_symlinked_sidecar_is_refused(hermes_home: Path, tmp_path: Path):
@@ -528,26 +547,36 @@ def test_a_symlinked_sidecar_is_refused(hermes_home: Path, tmp_path: Path):
 
 
 def test_a_ref_install_that_moved_off_the_catalog_pin_is_flagged_as_drift(hermes_home: Path):
-    """The --ref case: the sidecar keeps the reviewed sha, the metadata records the HEAD."""
+    """The installer records an empty certified pin for an off-pin --ref."""
     _write_config(hermes_home, {"enabled": ["weather"]})
-    plugin_dir = _write_plugin(hermes_home, "weather/plugin.yaml", "name: weather\n")
-    _write_sidecar(plugin_dir, _sidecar(sha=CATALOG_SHA))
+    _write_plugin(hermes_home, "weather/plugin.yaml", "name: weather\n")
     _write_metadata(
-        hermes_home, {"weather": {"pinned": True, "revision": INSTALLED_SHA, "source": "s"}}
+        hermes_home,
+        {
+            "weather": {
+                "pinned": True,
+                "revision": INSTALLED_SHA,
+                "source": "s",
+                "catalog": _catalog(sha=INSTALLED_SHA, pin=""),
+            }
+        },
     )
 
     plugin = _by_name(_collect(hermes_home))["weather"]
 
     assert plugin.provenance_drift is True
-    assert plugin.catalog_sha == CATALOG_SHA
+    assert plugin.catalog_sha == INSTALLED_SHA
+    assert plugin.catalog_pin == ""
     assert plugin.installed_revision == INSTALLED_SHA
 
 
 def test_a_catalog_install_at_its_reviewed_pin_shows_no_drift(hermes_home: Path):
     _write_config(hermes_home, {"enabled": ["weather"]})
-    plugin_dir = _write_plugin(hermes_home, "weather/plugin.yaml", "name: weather\n")
-    _write_sidecar(plugin_dir, _sidecar(sha=SAME_SHA))
-    _write_metadata(hermes_home, {"weather": {"pinned": False, "revision": SAME_SHA}})
+    _write_plugin(hermes_home, "weather/plugin.yaml", "name: weather\n")
+    _write_metadata(
+        hermes_home,
+        {"weather": {"pinned": True, "revision": SAME_SHA, "catalog": _catalog(sha=SAME_SHA)}},
+    )
 
     plugin = _by_name(_collect(hermes_home))["weather"]
 
@@ -559,9 +588,11 @@ def test_a_catalog_install_at_its_reviewed_pin_shows_no_drift(hermes_home: Path)
 def test_an_unpinned_install_that_drifted_from_the_catalog_is_still_flagged(hermes_home: Path):
     """Drift is about the two SHAs, not about whether a pin was requested."""
     _write_config(hermes_home, {"enabled": ["weather"]})
-    plugin_dir = _write_plugin(hermes_home, "weather/plugin.yaml", "name: weather\n")
-    _write_sidecar(plugin_dir, _sidecar(sha=CATALOG_SHA))
-    _write_metadata(hermes_home, {"weather": {"pinned": False, "revision": INSTALLED_SHA}})
+    _write_plugin(hermes_home, "weather/plugin.yaml", "name: weather\n")
+    _write_metadata(
+        hermes_home,
+        {"weather": {"pinned": False, "revision": INSTALLED_SHA, "catalog": _catalog()}},
+    )
 
     assert _by_name(_collect(hermes_home))["weather"].provenance_drift is True
 

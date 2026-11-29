@@ -26,9 +26,10 @@ def _write_plugin(home: Path, name: str, *, catalog_sha: str | None = None) -> N
     plugin_dir.mkdir(parents=True, exist_ok=True)
     (plugin_dir / "plugin.yaml").write_text(f"name: {name}\nversion: 1.0.0\n")
     if catalog_sha is not None:
-        (plugin_dir / ".hermes-catalog.json").write_text(
-            json.dumps({"catalog_name": name, "sha": catalog_sha})
-        )
+        metadata = plugin_dir.parent / ".install-metadata.json"
+        receipt = json.loads(metadata.read_text()) if metadata.exists() else {}
+        receipt[name] = {"catalog": {"name": name, "sha": catalog_sha}}
+        metadata.write_text(json.dumps(receipt))
 
 
 def test_plugin_catalog_failure_keeps_the_fresh_plugin_inventory(
