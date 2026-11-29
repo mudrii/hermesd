@@ -22,6 +22,7 @@ and this project uses date-based versions in `YYYY.M.D` form.
 
 - Reject symlink loops while resolving SQLite protection roots and snapshot paths across Python 3.11–3.14.
 - Enforce each file reader's byte limit when returning a last-good cached document.
+- Keep prompt-cache routes visible when individual gap samples are invalid and classify them only from evidence in the route store.
 - **v0.23 Upstream Drift Alignment (Phase 0):** Updated checkpoints v2 store (`checkpoints/store/` + `.gc-pending` + `legacy-*`), cron cancelled/missed execution counters, `ticker_heartbeat <epoch> <pid>`, pending-only suggestions, curator `curated_files`/`disabled_skills`/per-state usage + 10-field ledger, WA-19 dual-store hosted rooms (`state.db` + `shared-state.db` on single shared `HermesDB` open) & new event kinds, `runs_idempotency.db` closed tombstones, profile-scoped `response_store.db`, 16 MiB/24h TTL plugin catalog + SSH URL normalization + dir-keyed `.install-metadata.json` provenance + `IN_BOTH_LISTS`, gateway `draining`/`starting` liveness, `.drain_request.json` boot-epoch & 1h TTL, `host-gateway.json` rendezvous discovery, `sessions.{created_source,compression_overload_streak,auto_archived}`, `profiles/.deleted/` tombstones & ghost filtering, Kanban 900s claim TTL & `board.json` validation, `memories/*.bak.*` drift backups & char-budget gauges, dead MCP supervisor regex, and expanded rotated log tracking.
 
 ## [2026.11.29] - 2026-11-29

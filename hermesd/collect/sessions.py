@@ -1071,8 +1071,6 @@ def _authority_fields(
 
 _PROMPT_CACHE_ROUTE_EXPIRY_SECONDS = 7 * 24 * 3600.0
 _PROMPT_CACHE_MIN_SAMPLES = 2
-_PROMPT_CACHE_DEFAULT_TIER_SECONDS = 1800.0
-_PROMPT_CACHE_MIN_FIRE_SECONDS = 60.0
 _PROMPT_CACHE_ROUTE_ROW_LIMIT = 24
 
 
@@ -1109,17 +1107,15 @@ def _finite_number(value: object) -> float | None:
     return _coerce_finite_float_or_none(value)
 
 
-def _distinct_sample_sessions(
-    entry: Mapping[str, Any], field_name: str, keep: list[bool] | None = None
-) -> int:
-    raw_gaps = entry.get(field_name)
-    values = raw_gaps if isinstance(raw_gaps, list) else []
+def _distinct_sample_sessions(entry: Mapping[str, Any], field_name: str) -> int:
+    values = _as_list(entry.get(field_name))
     if not values:
         return 0
-    raw_sids = entry.get(f"{field_name}_sessions")
-    sids = [str(s) for s in raw_sids] if isinstance(raw_sids, list) else []
+    sids = [str(s) for s in _as_list(entry.get(f"{field_name}_sessions"))]
     aligned = ([""] * len(values) + sids)[-len(values) :]
-    return len({sid for idx, sid in enumerate(aligned) if keep is None or keep[idx]})
+    return len(
+        {sid for gap, sid in zip(values, aligned, strict=True) if _finite_number(gap) is not None}
+    )
 
 
 def _classify_prompt_cache_route(entry: Mapping[str, Any]) -> str:
@@ -1138,23 +1134,8 @@ def _classify_prompt_cache_route(entry: Mapping[str, Any]) -> str:
         and _distinct_sample_sessions(entry, "write_on_hit_gaps") >= _PROMPT_CACHE_MIN_SAMPLES
     ):
         return "write-on-hit"
-    hit_gaps = [
-        num for x in _as_list(entry.get("hit_gaps")) if (num := _finite_number(x)) is not None
-    ]
-    longest_hit_val = _finite_number(entry.get("longest_hit")) or 0.0
-    longest_hit = max([longest_hit_val, *hit_gaps], default=0.0)
-    miss_gaps = [
-        num for x in _as_list(entry.get("miss_gaps")) if (num := _finite_number(x)) is not None
-    ]
-    keep = [longest_hit < gap < _PROMPT_CACHE_DEFAULT_TIER_SECONDS for gap in miss_gaps]
-    early = [gap for gap, ok in zip(miss_gaps, keep, strict=True) if ok]
-    if (
-        len(early) >= _PROMPT_CACHE_MIN_SAMPLES
-        and _distinct_sample_sessions(entry, "miss_gaps", keep) >= _PROMPT_CACHE_MIN_SAMPLES
-    ):
-        life = min(early)
-        delay = life * (5.0 / 6.0)
-        return "short-lived" if delay < _PROMPT_CACHE_MIN_FIRE_SECONDS else f"lifetime:{int(life)}"
+    # The store does not persist the caller's cache tier. Agent skips lifetime
+    # classification when that context is missing.
     return "healthy" if reads >= _PROMPT_CACHE_MIN_SAMPLES else "learning"
 
 
@@ -1183,8 +1164,7 @@ def _parse_prompt_cache_routes(
         model = _printable_capped(parts[2] if len(parts) > 2 else "", 80)
         mode = _printable_capped(parts[3] if len(parts) > 3 else "", 16)
         rule = _classify_prompt_cache_route(entry)
-        bucket = "short-lived" if rule.startswith("lifetime:") else rule
-        rule_counts[bucket] = rule_counts.get(bucket, 0) + 1
+        rule_counts[rule] = rule_counts.get(rule, 0) + 1
         entries.append(
             PromptCacheRouteEntry(
                 provider=provider,
@@ -1201,10 +1181,10 @@ def _parse_prompt_cache_routes(
             )
         )
     # Surface degraded rules first, then newest updated.
-    severity = {"no-cache": 0, "write-on-hit": 1, "short-lived": 2}
+    severity = {"no-cache": 0, "write-on-hit": 1}
     entries.sort(
         key=lambda e: (
-            severity.get("short-lived" if e.rule.startswith("lifetime:") else e.rule, 3),
+            severity.get(e.rule, 2),
             e.age_seconds if e.age_seconds is not None else math.inf,
             e.model,
         )

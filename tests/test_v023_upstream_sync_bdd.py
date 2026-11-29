@@ -1497,7 +1497,7 @@ def test_bdd_p1_2_prompt_cache_lifecycle_routes_warming_and_pruned_spillover(
 ) -> None:
     """Given sessions with prompt_cache_clock JSON (including a URL with embedded credentials),
     session_model_usage with task='cache_warm' vs task='title',
-    cache/prompt_cache_routes.json with no-cache, write-on-hit, short-lived, and expired entries,
+    cache/prompt_cache_routes.json with no-cache, write-on-hit, learning, and expired entries,
     and cache/pruned/ + cache/spillover/ files,
     When Collector collects state,
     Then session cache status/TTL/redacted route are populated, learned routes are classified with
@@ -1613,8 +1613,8 @@ def test_bdd_p1_2_prompt_cache_lifecycle_routes_warming_and_pruned_spillover(
             "samples": 3,
             "longest_hit": 10.0,
             "hit_gaps": [10.0],
-            "miss_gaps": [45.0, 50.0],
-            "miss_gaps_sessions": ["s1", "s2"],
+            "miss_gaps": [None, 45.0, 50.0],
+            "miss_gaps_sessions": ["s0", "s1", "s2"],
             "updated": now - 120,
         },
         "oldprov|https://api.old.example/v1|expired-model|implicit": {
@@ -1660,7 +1660,8 @@ def test_bdd_p1_2_prompt_cache_lifecycle_routes_warming_and_pruned_spillover(
     assert pcr.expired_route_count == 1
     assert pcr.rule_counts["write-on-hit"] == 1
     assert pcr.rule_counts["no-cache"] == 1
-    assert pcr.rule_counts["short-lived"] == 1
+    assert pcr.rule_counts["learning"] == 1
+    assert "short-lived" not in pcr.rule_counts
 
     assert state.disk.pruned_cache_files == 1
     assert state.disk.pruned_cache_bytes == len(b"PRUNED_BODY_SECRET" * 100)
