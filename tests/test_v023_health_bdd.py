@@ -33,6 +33,53 @@ def test_config_without_local_yaml_stays_healthy(hermes_home: Path, backend: str
             assert refreshed.config == first.config
 
 
+def test_ambient_remote_backend_is_scoped_to_default_home(
+    hermes_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HERMES_CONFIG_BACKEND", "remote")
+    monkeypatch.setattr("hermesd.collector.default_hermes_home", lambda: hermes_home)
+    alternate = hermes_home.parent / "alternate"
+    alternate.mkdir()
+
+    with closing(Collector(hermes_home)) as live, closing(Collector(alternate)) as other:
+        assert live.collect().config.config_backend_remote
+        assert not other.collect().config.config_backend_remote
+
+
+def test_config_preserves_last_good_until_missing_yaml_is_confirmed(hermes_home: Path) -> None:
+    path = hermes_home / "config.yaml"
+    path.write_text("model:\n  default: starting-model\n", encoding="utf-8")
+    with closing(Collector(hermes_home)) as collector:
+        assert collector.collect().config.model == "starting-model"
+        path.unlink()
+        stale = collector.collect()
+        assert stale.config.model == "starting-model"
+        assert "config" in stale.health.failed_sources
+        absent = collector.collect()
+        assert absent.config.model == ""
+        assert "config" not in absent.health.failed_sources
+
+        path.write_text("model:\n  default: restored-model\n", encoding="utf-8")
+        assert collector.collect().config.model == "restored-model"
+
+
+def test_prompt_cache_preserves_last_good_until_removal_is_confirmed(hermes_home: Path) -> None:
+    path = hermes_home / "cache" / "prompt_cache_routes.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"openai|||implicit": {"updated": 99}}), encoding="utf-8")
+
+    with closing(Collector(hermes_home, clock=lambda: 100)) as collector:
+        before = collector.collect().token_analytics.prompt_cache_routes
+        assert before.active_route_count == 1
+        path.unlink()
+        stale = collector.collect()
+        assert stale.token_analytics.prompt_cache_routes == before
+        assert "prompt_cache_routes" in stale.health.failed_sources
+        absent = collector.collect()
+        assert not absent.token_analytics.prompt_cache_routes.present
+        assert "prompt_cache_routes" not in absent.health.failed_sources
+
+
 def test_authority_with_only_worker_outboxes_stays_healthy(hermes_home: Path) -> None:
     (hermes_home / "worker-outboxes" / "admission-worker-0123").mkdir(parents=True)
 

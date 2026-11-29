@@ -13,12 +13,14 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shlex
 import stat
+from collections.abc import Iterable
 from itertools import islice
 from pathlib import Path
-from typing import Any
 
 import yaml
+from yaml.nodes import MappingNode, Node, SequenceNode
 
 from hermesd.collect.common import (
     _MAX_TEXT_READ_BYTES,
@@ -37,21 +39,86 @@ from hermesd.collect.common import (
 _MAX_SCAN_ENTRIES = 200
 _MAX_LSP_SERVERS = 32
 _MAX_LEAF_DEPTH = 16
+_MANAGED_CONFIG_MAX_ITEMS = 10_000
+_YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
+_HOOK_SCRIPT_SUFFIXES = (
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".fish",
+    ".py",
+    ".pyw",
+    ".rb",
+    ".pl",
+    ".lua",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".ts",
+)
 # Upstream cap (plugins/platforms/telegram/telegram_flood_cooldown.py:30).
 _TELEGRAM_MAX_WINDOW_SECONDS = 300.0
 
 
-def _count_leaf_keys(value: object, *, _depth: int = 0) -> int:
-    """Count non-empty leaf config keys in a managed-scope YAML mapping."""
-    if not isinstance(value, dict) or _depth >= _MAX_LEAF_DEPTH:
-        return 0
-    total = 0
-    for child in value.values():
-        if isinstance(child, dict) and child:
-            total += _count_leaf_keys(child, _depth=_depth + 1)
-        elif child is not None:
-            total += 1
-    return total
+class _ManagedConfigLoader(yaml.SafeLoader):
+    def __init__(self, stream: str) -> None:
+        super().__init__(stream)
+        self._remaining = _MANAGED_CONFIG_MAX_ITEMS
+        self._merging: set[MappingNode] = set()
+        self._merged: set[MappingNode] = set()
+
+    def _charge(self, count: int) -> None:
+        self._remaining -= count
+        if self._remaining < 0:
+            raise RuntimeError("managed config exceeds the YAML item limit")
+
+    def compose_node(self, parent: Node | None, index: object) -> Node | None:
+        self._charge(1)
+        return super().compose_node(parent, index)  # type: ignore[arg-type]  # PyYAML accepts key nodes and None.
+
+    def flatten_mapping(self, node: MappingNode) -> None:
+        if node in self._merged:
+            return
+        if node in self._merging:
+            raise RuntimeError("managed config contains a recursive YAML merge")
+        self._merging.add(node)
+        # Cap the expanded entries before SafeLoader copies the merge inputs.
+        for key, value in node.value:
+            if key.tag != _YAML_MERGE_TAG:
+                continue
+            for source in value.value if isinstance(value, SequenceNode) else (value,):
+                if isinstance(source, MappingNode):
+                    self.flatten_mapping(source)
+                    self._charge(len(source.value))
+        super().flatten_mapping(node)
+        self._merging.remove(node)
+        self._merged.add(node)
+
+
+def _count_leaf_keys(value: dict[object, object]) -> int:
+    """Count leaf paths, including each occurrence of a shared alias."""
+    remaining = _MANAGED_CONFIG_MAX_ITEMS
+    ancestors: set[int] = set()
+
+    def visit(mapping: dict[object, object], depth: int) -> int:
+        nonlocal remaining
+        identity = id(mapping)
+        if identity in ancestors:
+            raise RuntimeError("managed config contains a recursive YAML mapping")
+        remaining -= len(mapping)
+        if remaining < 0 or depth >= _MAX_LEAF_DEPTH:
+            raise RuntimeError("managed config exceeds the YAML traversal limit")
+        ancestors.add(identity)
+        total = 0
+        for child in mapping.values():
+            if isinstance(child, dict) and child:
+                total += visit(child, depth + 1)
+            elif child is not None:
+                total += 1
+        ancestors.remove(identity)
+        return total
+
+    return visit(value, 0)
 
 
 def _read_managed_config(path: Path | None) -> tuple[bool, int]:
@@ -59,27 +126,33 @@ def _read_managed_config(path: Path | None) -> tuple[bool, int]:
     if path is None:
         return False, 0
     try:
-        if path.is_symlink() or not _exists_strict(path) or not path.is_file():
-            return False, 0
         with _open_regular_file(path) as handle:
-            raw = handle.read(_MAX_TEXT_READ_BYTES).decode("utf-8-sig", errors="replace")
-    except OSError:
+            contents = handle.read(_MAX_TEXT_READ_BYTES + 1)
+    except FileNotFoundError:
         return False, 0
-    if not raw.strip():
-        return True, 0
+    except OSError:
+        raise RuntimeError("managed config is unreadable") from None
+    if len(contents) > _MAX_TEXT_READ_BYTES:
+        raise RuntimeError("managed config exceeds the byte limit")
     try:
-        parsed = yaml.safe_load(raw)
-    except (yaml.YAMLError, RecursionError):
+        loader = _ManagedConfigLoader(contents.decode("utf-8-sig"))
+        try:
+            parsed = loader.get_single_data()
+        finally:
+            loader.dispose()
+    except (yaml.YAMLError, RecursionError, ValueError):
+        raise RuntimeError("managed config is not valid YAML") from None
+    if parsed is None:
         return True, 0
     if not isinstance(parsed, dict):
-        return True, 0
+        raise RuntimeError("managed config must be a YAML mapping")
     return True, _count_leaf_keys(parsed)
 
 
 def _read_shell_hooks_allowlist(path: Path, profile_home: Path) -> tuple[bool, int, int]:
     """Parse PROFILE ``shell-hooks-allowlist.json`` for entry count and script mtime drift.
 
-    Command strings are never retained; script files are ``lstat``'d only (never read).
+    Command strings are never retained; only confined script metadata is examined.
     """
     if not _safe_child_path(path, profile_home) or not _exists_strict(path) or not path.is_file():
         return False, 0, 0
@@ -92,37 +165,88 @@ def _read_shell_hooks_allowlist(path: Path, profile_home: Path) -> tuple[bool, i
         data = json.loads(raw)
     except (json.JSONDecodeError, RecursionError):
         return True, 0, 0
-    entries: list[Any] = []
+    entries: Iterable[object] = ()
     if isinstance(data, dict):
-        raw_entries = data.get("entries") or data.get("hooks") or data.get("allowlist")
+        raw_entries = data.get("approvals")
+        if raw_entries is None:
+            raw_entries = data.get("entries") or data.get("hooks") or data.get("allowlist")
         if isinstance(raw_entries, list):
             entries = raw_entries
         elif isinstance(raw_entries, dict):
-            entries = list(raw_entries.values())
+            entries = raw_entries.values()
     elif isinstance(data, list):
         entries = data
     count = 0
     drift = 0
-    for item in entries[:_MAX_SCAN_ENTRIES]:
+    for item in islice(entries, _MAX_SCAN_ENTRIES):
         if not isinstance(item, dict):
             continue
         count += 1
         script_path_raw = item.get("script_path") or item.get("path")
-        recorded_mtime = _coerce_finite_float_or_none(
-            item.get("script_mtime") if "script_mtime" in item else item.get("mtime")
-        )
-        if not isinstance(script_path_raw, str) or not script_path_raw.strip():
-            continue
+        if "script_mtime_at_approval" in item:
+            raw_mtime = item["script_mtime_at_approval"]
+        else:
+            raw_mtime = item.get("script_mtime", item.get("mtime"))
+        recorded_mtime = _iso_to_epoch(raw_mtime)
+        if recorded_mtime is None:
+            recorded_mtime = _coerce_finite_float_or_none(raw_mtime)
         if recorded_mtime is None:
             continue
-        try:
-            st = os.lstat(script_path_raw)
-        except (OSError, ValueError):
-            drift += 1
-            continue
-        if abs(st.st_mtime - recorded_mtime) > 1e-3:
+        if not isinstance(script_path_raw, str):
+            script_path_raw = _shell_hook_script_token(item.get("command"))
+        live_mtime = _confined_hook_mtime(script_path_raw, profile_home)
+        if live_mtime is not None and abs(live_mtime - recorded_mtime) > 1e-3:
             drift += 1
     return True, count, drift
+
+
+def _shell_hook_script_token(command: object) -> str:
+    if not isinstance(command, str):
+        return ""
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return ""
+    if not tokens:
+        return ""
+    return (
+        next((part for part in tokens if part.lower().endswith(_HOOK_SCRIPT_SUFFIXES)), "")
+        or next((part for part in tokens if "/" in part or part.startswith("~")), "")
+        or tokens[0]
+    )
+
+
+def _confined_hook_mtime(raw_path: str, profile_home: Path) -> float | None:
+    if not raw_path or "\x00" in raw_path or os.name != "posix":
+        return None
+    profile_home = profile_home.absolute()
+    path = Path(raw_path)
+    if raw_path.startswith("~/"):
+        try:
+            path = path.expanduser()
+        except RuntimeError:
+            return None
+    if not path.is_absolute() or not path.is_relative_to(profile_home):
+        return None
+    parts = path.relative_to(profile_home).parts
+    if not parts or ".." in parts:
+        return None
+    # Walk each directory with a no-follow descriptor so swapping an ancestor
+    # after the scope check cannot redirect the mtime probe outside the profile.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        parent_fd = os.open(profile_home, flags)
+        try:
+            for part in parts[:-1]:
+                child_fd = os.open(part, flags, dir_fd=parent_fd)
+                os.close(parent_fd)
+                parent_fd = child_fd
+            metadata = os.stat(parts[-1], dir_fd=parent_fd, follow_symlinks=False)
+            return metadata.st_mtime if stat.S_ISREG(metadata.st_mode) else None
+        finally:
+            os.close(parent_fd)
+    except (OSError, ValueError):
+        return None
 
 
 def _read_vault_status(vault_dir: Path, profile_home: Path) -> tuple[bool, str, bool | None]:

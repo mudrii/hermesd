@@ -608,6 +608,7 @@ _SECURITY_INTEGRATIONS_FIELDS = (
     "telegram_flood_active_count",
     "telegram_flood_max_remaining_seconds",
 )
+_MANAGED_CONFIG_FIELDS = ("managed_config_present", "managed_locked_key_count")
 _CONFIG_PROFILE_POSTURE_FIELDS = (
     "security_advisory_banner_seen",
     "webapp_sign_in_registered",
@@ -1119,6 +1120,7 @@ class Collector:
         self._db_factory = db_factory
         self._db = db_factory(self._paths.profile_path("state.db"))
         self._env = env if env is not None else os.environ
+        self._env_is_injected = env is not None
         self._clock = clock
         # This host's name, as the cron fire-claim owner stamps it. Injected so
         # the claim parser is testable off a fixed host instead of the machine
@@ -1584,6 +1586,15 @@ class Collector:
             ),
             _SourceSpec("checkpoints", "checkpoints", self._collect_checkpoints, list),
             _SourceSpec("config", "config", self._collect_config, ConfigSummary),
+            _SourceSpec(
+                "config",
+                "managed_config",
+                lambda: self._with_managed_config(results["config"]),
+                lambda: results["config"],
+                fallback=lambda: self._last_source_fields(
+                    "managed_config", results["config"], _MANAGED_CONFIG_FIELDS
+                ),
+            ),
             # Second writer of the `config` field: backups/config/ is scanned and
             # grouped on its own source so a hostile directory (or a symlink
             # swap) degrades only the backup audit trail, not the settings read
@@ -2339,7 +2350,7 @@ class Collector:
         if self._managed_config_path is not None:
             return self._managed_config_path
         try:
-            if self._paths.root_home.resolve() != default_hermes_home().resolve():
+            if self._paths.shared_path().resolve() != default_hermes_home().resolve():
                 return None
         except (OSError, RuntimeError):
             return None
@@ -3414,7 +3425,12 @@ class Collector:
         path = self._paths.profile_path("cache", "prompt_cache_routes.json")
         if not _safe_or_absent_child_path(path, self._paths.profile_home):
             raise RuntimeError(f"unsafe prompt cache routes file: {path.name}")
-        if not _exists_strict(path):
+        last = self._last_good_by_source.get("prompt_cache_routes")
+        if not self._present_or_confirmed_absent(
+            path.name,
+            _exists_strict(path),
+            had_last_good=last is not None and last.prompt_cache_routes.present,
+        ):
             return analytics
         raw = self._read_json_reporting_stale(path)
         return analytics.model_copy(
@@ -3766,13 +3782,17 @@ class Collector:
         return self._available_tools_cache_value
 
     def _collect_config(self) -> ConfigSummary:
+        path = self._paths.shared_path("config.yaml")
         cfg = self._read_yaml_reporting_stale()
-        if self._file_cache.last_read_failed(self._paths.shared_path("config.yaml")):
+        if self._file_cache.last_read_failed(path):
             raise RuntimeError("config.yaml is unreadable")
-        managed_present, managed_locked = _read_managed_config(self._managed_config_file())
-        config_backend_remote = (
-            self._env.get("HERMES_CONFIG_BACKEND") or ""
-        ).strip().lower() == "remote"
+        if not self._present_or_confirmed_absent(
+            path.name,
+            bool(cfg) or _exists_strict(path),
+            had_last_good=self._config_yaml_had_content,
+        ):
+            self._config_yaml_had_content = False
+        config_backend_remote = self._config_backend_is_remote()
         if not cfg:
             # A config.yaml that parses to nothing after a good read is a
             # truncated or emptied write, not a real "no configuration": fail
@@ -3781,8 +3801,6 @@ class Collector:
             if self._config_yaml_had_content:
                 raise RuntimeError("config.yaml parsed empty")
             return ConfigSummary(
-                managed_config_present=managed_present,
-                managed_locked_key_count=managed_locked,
                 config_backend_remote=config_backend_remote,
             )
         model_cfg = _as_dict(cfg.get("model"))
@@ -3875,12 +3893,26 @@ class Collector:
             **_integration_flags(cfg),
             **_doctor_config_findings(cfg),
             **_security_and_webapp_config(cfg),
-            managed_config_present=managed_present,
-            managed_locked_key_count=managed_locked,
             config_backend_remote=config_backend_remote,
         )
         self._config_yaml_had_content = True
         return summary
+
+    def _config_backend_is_remote(self) -> bool:
+        if (self._env.get("HERMES_CONFIG_BACKEND") or "").strip().lower() != "remote":
+            return False
+        if self._env_is_injected:
+            return True
+        try:
+            return self._paths.shared_path().resolve() == default_hermes_home().resolve()
+        except (OSError, RuntimeError):
+            return False
+
+    def _with_managed_config(self, current: ConfigSummary) -> ConfigSummary:
+        present, locked = _read_managed_config(self._managed_config_file())
+        return current.model_copy(
+            update={"managed_config_present": present, "managed_locked_key_count": locked}
+        )
 
     def _with_config_profile_posture(self, current: ConfigSummary) -> ConfigSummary:
         """Profile-scoped security & developer-tooling markers (advisory banner, webapp sign-in, LSP bins)."""

@@ -3110,7 +3110,8 @@ def test_bdd_audit_hardening_markup_redaction_cache_hygiene_and_edge_coercions(
 
     assert "LLAMA_CACHE_SECRET_DO_NOT_RETAIN" not in cache_dump
     assert "CONN_CACHE_SECRET_DO_NOT_RETAIN" not in cache_dump
-    assert state.integrations.shell_hook_mtime_drift_count == 1
+    assert state.integrations.shell_hook_allowlist_count == 1
+    assert state.integrations.shell_hook_mtime_drift_count == 0
     assert state.skills_memory.plugin_auto_update_check_hours is None
     assert state.operations.state_db_fts_stale is False
     assert state.operations.state_db_fts_rebuild_progress is None
