@@ -5618,14 +5618,17 @@ class Collector:
     def _read_standalone_hosted_rooms(
         self, db_path: Path, *, now: float, include_standalone_ids: bool
     ) -> _StandaloneRoomsReadout | None:
+        had_last_good = self._hosted_rooms_shared is not None
         if not self._present_or_confirmed_absent(
             db_path.name,
             db_path.is_symlink() or _exists_strict(db_path),
-            had_last_good=self._hosted_rooms_shared is not None,
+            had_last_good=had_last_good,
         ):
             return None
         if db_path.is_symlink() or not _path_resolves_under(db_path, self._paths.root_home):
-            raise RuntimeError("shared-state.db replaced by unsafe path")
+            if had_last_good:
+                raise RuntimeError("shared-state.db replaced by unsafe path")
+            return None
         with _connect_readonly_sqlite(db_path, protected_home=self._paths.root_home) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
@@ -5641,15 +5644,18 @@ class Collector:
     def _read_imported_hosted_rooms(
         self, root_db: Path, room_ids: frozenset[str], *, now: float
     ) -> HostedRoomState | None:
+        prior = self._hosted_rooms_imported
+        had_last_good = prior is not None and prior[1] is not None
         if not self._present_or_confirmed_absent(
             "default hosted rooms state.db",
             root_db.is_symlink() or _exists_strict(root_db),
-            had_last_good=self._hosted_rooms_imported is not None
-            and self._hosted_rooms_imported[1] is not None,
+            had_last_good=had_last_good,
         ):
             return None
         if root_db.is_symlink() or not _path_resolves_under(root_db, self._paths.root_home):
-            raise RuntimeError("default hosted rooms state.db replaced by unsafe path")
+            if had_last_good:
+                raise RuntimeError("default hosted rooms state.db replaced by unsafe path")
+            return None
         with _connect_readonly_sqlite(root_db, protected_home=self._paths.root_home) as conn:
             conn.row_factory = sqlite3.Row
             return _read_hosted_rooms(conn, now=now, db_size_bytes=0, imported_room_ids=room_ids)
