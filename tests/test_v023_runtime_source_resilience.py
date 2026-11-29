@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -8,6 +9,48 @@ import pytest
 from hermesd.collector import Collector
 
 _NOW = 1_800_000_000.0
+
+
+def test_unreadable_runtime_artifacts_keep_advancing_identity_and_expiry(hermes_home: Path) -> None:
+    router = hermes_home / "runtimes" / "llamacpp" / "server.json"
+    router.parent.mkdir(parents=True)
+    router.write_text(json.dumps({"pid": 1456, "create_time": _NOW - 20, "port": 18434}))
+    pending = hermes_home / "pastes" / "pending.json"
+    pending.parent.mkdir()
+    pending.write_text(json.dumps([{"url": "https://example.test/paste", "expire_at": _NOW + 5}]))
+    now = _NOW
+    owner_live = True
+
+    with closing(
+        Collector(
+            hermes_home,
+            clock=lambda: now,
+            pid_exists=lambda pid: owner_live and pid == 1456,
+            process_start_times=lambda pids: dict.fromkeys(pids, _NOW - 20),
+        )
+    ) as collector:
+        initial = collector.collect().operations
+        assert initial.local_runtime.server_running
+        assert initial.package_manager.pastes_expired_pending_count == 0
+
+        router.write_text("{")
+        pending.write_text("{")
+        now += 10
+        owner_live = False
+        failed = collector.collect()
+        assert set(failed.health.failed_sources) == {"local_runtime_server", "pending_pastes"}
+        assert failed.operations.local_runtime.server_port == 18434
+        assert not failed.operations.local_runtime.server_running
+        assert failed.operations.package_manager.pastes_expired_pending_count == 1
+
+        router.unlink()
+        pending.unlink()
+        assert not collector.collect().health.failed_sources
+        router.write_text("{")
+        pending.write_text("{")
+        failed_after_removal = collector.collect().operations
+        assert failed_after_removal.local_runtime.server_port == 0
+        assert failed_after_removal.package_manager.pastes_pending_count == 0
 
 
 def test_bad_router_record_keeps_liveness_without_freezing_model_inventory(

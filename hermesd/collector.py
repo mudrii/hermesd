@@ -231,6 +231,8 @@ from hermesd.collect.local_runtime import (
     _INSTALL_SCAN_LIMIT,
     GGUFInventory,
     GGUFInventoryCache,
+    _LocalRuntimeServerRecord,
+    _PendingPastes,
     _read_local_runtime,
     _read_local_runtime_server,
     _read_package_facts,
@@ -642,16 +644,8 @@ _BOT_LIVE_DELIVERY_FIELDS = (
     "live_delivery_failed_count",
 )
 _LOCAL_RUNTIME_FIELDS = ("local_runtime",)
-_LOCAL_RUNTIME_SERVER_FIELDS = (
-    "server_pid",
-    "server_port",
-    "server_identity",
-    "server_running",
-    "server_base_url",
-)
 _PACKAGE_MANAGER_FIELDS = ("package_manager",)
 _PACKAGE_FACT_FIELDS = ("tools_facts_present", "tools_facts_count", "tools_facts_corrupt")
-_PENDING_PASTE_FIELDS = ("pastes_pending_count", "pastes_expired_pending_count")
 _INVENTORY_ENTRIES_PER_REFRESH = 12000
 _INSTALLED_GIT_RETRY_SECONDS = 15.0
 # skills/.hub — the fields the `skills_hub` source owns on SkillsMemory.
@@ -1289,6 +1283,8 @@ class Collector:
         # source cannot freeze every other source's last-good data (which a
         # whole-state snapshot taken only on fully clean passes did).
         self._last_good_by_source: dict[str, Any] = {}
+        self._last_local_runtime_server: _LocalRuntimeServerRecord | None = None
+        self._last_pending_pastes: _PendingPastes | None = None
         self._last_session_rows: list[dict[str, Any]] = []
         # conversation_generations is never pruned upstream, so its row count
         # must never shrink between refreshes; remembering the high-water count
@@ -2039,11 +2035,8 @@ class Collector:
                 "local_runtime_server",
                 lambda: self._with_local_runtime_server(results["operations"]),
                 lambda: results["operations"],
-                fallback=lambda: self._last_runtime_package_fields(
-                    "local_runtime_server",
-                    results["operations"],
-                    "local_runtime",
-                    _LOCAL_RUNTIME_SERVER_FIELDS,
+                fallback=lambda: self._with_local_runtime_server(
+                    results["operations"], use_last_good=True
                 ),
             ),
             _SourceSpec(
@@ -2072,11 +2065,8 @@ class Collector:
                 "pending_pastes",
                 lambda: self._with_pending_pastes(results["operations"]),
                 lambda: results["operations"],
-                fallback=lambda: self._last_runtime_package_fields(
-                    "pending_pastes",
-                    results["operations"],
-                    "package_manager",
-                    _PENDING_PASTE_FIELDS,
+                fallback=lambda: self._with_pending_pastes(
+                    results["operations"], use_last_good=True
                 ),
             ),
             # Eighth writer of `operations`: the live delegation manifests are a
@@ -5965,14 +5955,18 @@ class Collector:
             }
         )
 
-    def _with_local_runtime_server(self, operations: OperationsState) -> OperationsState:
-        root = self._paths.shared_path()
-        path = root / "runtimes" / "llamacpp" / "server.json"
-        if not _safe_child_path(path, root):
-            raise OSError("Local runtime server record path is unsafe")
-        record = self._signature_cached(
-            "local_runtime_server", path, lambda: _read_local_runtime_server(path, root)
-        )
+    def _with_local_runtime_server(
+        self, operations: OperationsState, *, use_last_good: bool = False
+    ) -> OperationsState:
+        if not use_last_good:
+            root = self._paths.shared_path()
+            path = root / "runtimes" / "llamacpp" / "server.json"
+            if not _safe_child_path(path, root):
+                raise OSError("Local runtime server record path is unsafe")
+            self._last_local_runtime_server = self._signature_cached(
+                "local_runtime_server", path, lambda: _read_local_runtime_server(path, root)
+            )
+        record = self._last_local_runtime_server
         if record is None:
             return operations
         fields = record.live_fields(self._pid_exists, self._process_start_times)
@@ -5999,14 +5993,18 @@ class Collector:
         fields = _read_package_facts(self._paths.shared_path())
         return self._overlay_runtime_package_fields(operations, "package_manager", fields)
 
-    def _with_pending_pastes(self, operations: OperationsState) -> OperationsState:
-        home = self._paths.profile_path()
-        path = home / "pastes" / "pending.json"
-        if not _safe_child_path(path, home):
-            raise OSError("Pending paste journal path is unsafe")
-        journal = self._signature_cached(
-            "pending_pastes", path, lambda: _read_pending_pastes(path, home)
-        )
+    def _with_pending_pastes(
+        self, operations: OperationsState, *, use_last_good: bool = False
+    ) -> OperationsState:
+        if not use_last_good:
+            home = self._paths.profile_path()
+            path = home / "pastes" / "pending.json"
+            if not _safe_child_path(path, home):
+                raise OSError("Pending paste journal path is unsafe")
+            self._last_pending_pastes = self._signature_cached(
+                "pending_pastes", path, lambda: _read_pending_pastes(path, home)
+            )
+        journal = self._last_pending_pastes
         if journal is None:
             return operations
         return self._overlay_runtime_package_fields(
