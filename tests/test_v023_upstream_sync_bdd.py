@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import time
@@ -37,20 +38,24 @@ def _init_checkpoints_v2_store(
     legacy_dirs: list[str] | None = None,
 ) -> Path:
     """Create a real v2 shared git checkpoint store at <hermes_home>/checkpoints/store."""
+    git = shutil.which("git")
+    assert git is not None, "Git is required for the checkpoint fixture"
+    git = str(Path(git).absolute())
     checkpoints_dir = hermes_home / "checkpoints"
     store = checkpoints_dir / "store"
     store.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "--bare", str(store)], check=True, capture_output=True)
     projects_dir = store / "projects"
-    projects_dir.mkdir(exist_ok=True)
 
     git_env = {
-        "PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin",
         "GIT_AUTHOR_NAME": "Hermes",
         "GIT_AUTHOR_EMAIL": "hermes@example.com",
         "GIT_COMMITTER_NAME": "Hermes",
         "GIT_COMMITTER_EMAIL": "hermes@example.com",
     }
+    subprocess.run(
+        [git, "init", "--bare", str(store)], check=True, capture_output=True, env=git_env
+    )
+    projects_dir.mkdir(exist_ok=True)
     for hash16, workdir, messages in projects:
         (projects_dir / f"{hash16}.json").write_text(
             json.dumps(
@@ -61,25 +66,25 @@ def _init_checkpoints_v2_store(
         parent: str | None = None
         for idx, msg in enumerate(messages):
             blob = subprocess.check_output(
-                ["git", "--git-dir", str(store), "hash-object", "-w", "--stdin"],
+                [git, "--git-dir", str(store), "hash-object", "-w", "--stdin"],
                 input=f"content-{hash16}-{idx}\n",
                 text=True,
                 env=git_env,
             ).strip()
             tree = subprocess.check_output(
-                ["git", "--git-dir", str(store), "mktree"],
+                [git, "--git-dir", str(store), "mktree"],
                 input=f"100644 blob {blob}\tfile.txt\n",
                 text=True,
                 env=git_env,
             ).strip()
-            cmd = ["git", "--git-dir", str(store), "commit-tree", tree, "-m", msg]
+            cmd = [git, "--git-dir", str(store), "commit-tree", tree, "-m", msg]
             if parent is not None:
                 cmd.extend(["-p", parent])
             parent = subprocess.check_output(cmd, text=True, env=git_env).strip()
         if parent is not None:
             subprocess.run(
                 [
-                    "git",
+                    git,
                     "--git-dir",
                     str(store),
                     "update-ref",
