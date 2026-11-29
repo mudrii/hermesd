@@ -10,8 +10,10 @@ import os
 import re
 import threading
 import time
+from collections.abc import Generator, Iterable, Iterator
+from copy import copy
 from datetime import UTC, datetime
-from itertools import islice
+from itertools import islice, tee
 from pathlib import Path
 from stat import S_ISREG
 from typing import Any, BinaryIO
@@ -41,6 +43,43 @@ _EXCERPT_MAX_CHARS = 80
 _MAX_YAML_ITEMS = 10_000
 _MAX_YAML_DEPTH = 64
 _YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
+_DirectoryEntries = Iterable[os.DirEntry[str]]
+
+
+@contextlib.contextmanager
+def _directory_entries(
+    path: Path, entries: _DirectoryEntries | None = None
+) -> Iterator[_DirectoryEntries]:
+    if entries is not None:
+        yield entries
+    else:
+        with os.scandir(path) as scanned:
+            yield scanned
+
+
+@contextlib.contextmanager
+def _shared_directory_entries(
+    path: Path, limit: int
+) -> Iterator[tuple[_DirectoryEntries, _DirectoryEntries]]:
+    """Replay one bounded scan to two consumers with independent stopping points."""
+
+    def scan() -> Generator[os.DirEntry[str] | OSError, None, None]:
+        try:
+            with os.scandir(path) as entries:
+                yield from islice(entries, limit)
+        except OSError as error:
+            # Replay errors to every consumer that reaches the failing entry.
+            yield error.with_traceback(None)
+
+    def read(entries: Iterator[os.DirEntry[str] | OSError]) -> Iterator[os.DirEntry[str]]:
+        for entry in entries:
+            if isinstance(entry, OSError):
+                raise copy(entry) from None
+            yield entry
+
+    with contextlib.closing(scan()) as source:
+        first, second = tee(source)
+        yield read(first), read(second)
 
 
 class _BoundedSafeLoader(yaml.SafeLoader):

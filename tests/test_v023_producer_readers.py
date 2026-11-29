@@ -155,6 +155,7 @@ def test_plugin_lock_counts_require_a_live_holder_stamp(hermes_home: Path) -> No
     try:
         state = collector.collect()
         assert state.skills_memory.plugin_update_lock_count == 1
+        assert "plugin_updates" not in state.health.failed_sources
         assert state.skills_memory.default_plugins_lock_present is False
         console = Console(record=True, width=160)
         console.print(render_overview(state, Theme(), detail=True))

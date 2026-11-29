@@ -26,6 +26,8 @@ from hermesd.collect.common import (
     _as_dict,
     _coerce_int,
     _coerce_pid,
+    _directory_entries,
+    _DirectoryEntries,
     _excerpt,
     _exists_strict,
     _open_regular_file,
@@ -368,6 +370,7 @@ def _read_package_manager(
     now: float,
     tree_cache: TreeSizeCache,
     budget: InventoryBudget,
+    install_entries: _DirectoryEntries | None = None,
 ) -> PackageManagerState:
     """Read root package and backup inventory, and profile sandbox, paste and scratch state."""
 
@@ -382,7 +385,10 @@ def _read_package_manager(
     inventory_truncated = False
     installs_dir = root_home / "installs"
     if _inventory_directory_present(installs_dir, root_home):
-        with contextlib.suppress(FileNotFoundError), os.scandir(installs_dir) as installs:
+        with (
+            contextlib.suppress(FileNotFoundError),
+            _directory_entries(installs_dir, install_entries) as installs,
+        ):
             for index, inst in enumerate(islice(installs, _INSTALL_SCAN_LIMIT + 1)):
                 if index >= _INSTALL_SCAN_LIMIT or not budget.visit():
                     inventory_truncated = True

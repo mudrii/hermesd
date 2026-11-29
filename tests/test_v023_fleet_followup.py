@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections import Counter
 from contextlib import closing, contextmanager
 from pathlib import Path
 
@@ -169,3 +170,61 @@ def test_bad_plugin_check_stamp_keeps_prior_age(hermes_home: Path) -> None:
         state = collector.collect()
         assert "plugin_updates" in state.health.failed_sources
         assert state.skills_memory.plugin_update_check_age_seconds == 60
+
+
+@pytest.mark.parametrize("unreadable", ["root", "installs"])
+def test_fleet_directory_listings_are_shared_for_one_refresh_only(
+    hermes_home: Path, monkeypatch: pytest.MonkeyPatch, unreadable: str
+) -> None:
+    profile = hermes_home / "profiles" / "fixture"
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").write_text("{}")
+    installs = hermes_home / "installs"
+    bootstrap = installs / "release" / "bootstrap"
+    bootstrap.mkdir(parents=True)
+    (bootstrap / "default.json").write_text('{"results":{"fixture":{"ok":false}}}')
+    (hermes_home / ".hermes-update-paused-gateways.fixture.json").write_text("{}")
+    (hermes_home / "gateway-connections.json.corrupt-fixture").touch()
+
+    scandir = os.scandir
+    counts: Counter[Path] = Counter()
+    denied: Path | None = None
+
+    def counted(path: Path):
+        if path in (hermes_home, installs):
+            counts[path] += 1
+        if path == denied:
+            raise PermissionError("fixture listing unavailable")
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", counted)
+    # PR monitors have their own root globs, outside the Fleet listings.
+    monkeypatch.setattr(Collector, "_collect_pr_monitors", lambda _self: [])
+    with closing(Collector(hermes_home, profile_name="fixture")) as collector:
+        initial = collector.collect()
+        assert initial.gateway.paused_gateways_record_count == 1
+        assert initial.gateway.bootstrap_failed_count == 1
+        assert initial.operations.fleet_relay.corrupt_connections_backup_count == 1
+        assert initial.operations.package_manager.install_count == 1
+        assert counts == {hermes_home: 1, installs: 1}
+
+        denied = hermes_home if unreadable == "root" else installs
+        failed = collector.collect()
+        affected = (
+            {"gateway_update_markers", "fleet_connections"}
+            if unreadable == "root"
+            else {"gateway_update_markers", "package_manager"}
+        )
+        assert set(failed.health.failed_sources) == affected
+        assert failed.gateway.bootstrap_failed_count == 1
+        assert failed.operations.fleet_relay.corrupt_connections_backup_count == 1
+        assert failed.operations.package_manager.install_count == 1
+        assert counts[denied] == 2
+
+        denied = None
+        (hermes_home / "gateway-connections.json.corrupt-new").touch()
+        (installs / "other").mkdir()
+        refreshed = collector.collect()
+        assert not refreshed.health.failed_sources
+        assert refreshed.operations.fleet_relay.corrupt_connections_backup_count == 2
+        assert refreshed.operations.package_manager.install_count == 2

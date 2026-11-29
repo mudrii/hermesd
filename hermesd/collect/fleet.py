@@ -31,6 +31,8 @@ from hermesd.collect.common import (
     _as_list,
     _coerce_float,
     _coerce_pid,
+    _directory_entries,
+    _DirectoryEntries,
     _excerpt,
     _mtime,
     _open_regular_file,
@@ -113,12 +115,14 @@ def _fleet_metadata(path: Path, root: Path, *, directory: bool = False) -> os.st
     return info
 
 
-def _matching_home_records(root: Path, prefix: str, suffix: str = "") -> list[Path]:
+def _matching_home_records(
+    root: Path, prefix: str, suffix: str = "", *, entries: _DirectoryEntries | None = None
+) -> list[Path]:
     try:
-        with os.scandir(root) as entries:
+        with _directory_entries(root, entries) as scanned:
             matches = (
                 Path(entry.path)
-                for entry in islice(entries, _HOME_ENTRY_SCAN_LIMIT)
+                for entry in islice(scanned, _HOME_ENTRY_SCAN_LIMIT)
                 if entry.name.startswith(prefix)
                 and entry.name.endswith(suffix)
                 and entry.is_file(follow_symlinks=False)
@@ -128,9 +132,13 @@ def _matching_home_records(root: Path, prefix: str, suffix: str = "") -> list[Pa
         return []
 
 
-def _read_fleet_connections(root_home: Path) -> dict[str, Any]:
+def _read_fleet_connections(
+    root_home: Path, *, home_entries: _DirectoryEntries | None = None
+) -> dict[str, Any]:
     """Public metadata from ROOT ``gateway-connections.json`` + ``.corrupt-*`` count."""
-    corrupt_count = len(_matching_home_records(root_home, "gateway-connections.json.corrupt-"))
+    corrupt_count = len(
+        _matching_home_records(root_home, "gateway-connections.json.corrupt-", entries=home_entries)
+    )
     path = root_home / "gateway-connections.json"
     try:
         data = _read_ephemeral_json_strict(path, root_home, description="Gateway connections store")
@@ -484,6 +492,8 @@ def _read_update_runtime_markers(
     now: float,
     pid_exists: Callable[[int], bool],
     process_start_times: Callable[[Sequence[int]], dict[int, float]],
+    home_entries: _DirectoryEntries | None = None,
+    install_entries: _DirectoryEntries | None = None,
 ) -> dict[str, Any]:
     """ROOT ``.hermes-update-in-progress``, ``.hermes-update-paused-gateways.*.json``,
     and ``installs/*/bootstrap/*.json``."""
@@ -509,7 +519,9 @@ def _read_update_runtime_markers(
 
     paused_total = 0
     owners: list[tuple[int, float | None]] = []
-    for path in _matching_home_records(root_home, ".hermes-update-paused-gateways.", ".json"):
+    for path in _matching_home_records(
+        root_home, ".hermes-update-paused-gateways.", ".json", entries=home_entries
+    ):
         try:
             data = _read_ephemeral_json_strict(path, root_home, description="Paused gateway record")
         except FileNotFoundError:
@@ -538,7 +550,10 @@ def _read_update_runtime_markers(
     boot_failed = 0
     installs_dir = root_home / "installs"
     if _fleet_metadata(installs_dir, root_home, directory=True) is not None:
-        with contextlib.suppress(FileNotFoundError), os.scandir(installs_dir) as installs:
+        with (
+            contextlib.suppress(FileNotFoundError),
+            _directory_entries(installs_dir, install_entries) as installs,
+        ):
             for inst in islice(installs, _BOOTSTRAP_INSTALL_LIMIT):
                 if inst.is_symlink() or not inst.is_dir(follow_symlinks=False):
                     continue
@@ -661,6 +676,7 @@ def _read_plugin_update_checks(
         with contextlib.suppress(FileNotFoundError), os.scandir(locks_dir) as entries:
             lock_count = sum(
                 entry.name.endswith(".lock")
+                and not entry.is_symlink()
                 and _plugin_lock_has_live_stamp(Path(entry.path), profile_home, pid_exists)
                 for entry in islice(entries, _SCAN_LIMIT)
             )

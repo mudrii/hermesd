@@ -43,6 +43,7 @@ from hermesd.collect.common import (
     _coerce_pid,
     _db_source_signature,
     _DbSourceSignature,
+    _DirectoryEntries,
     _excerpt,
     _exists_strict,
     _file_signature,
@@ -65,6 +66,7 @@ from hermesd.collect.common import (
     _safe_child_path,
     _safe_mtime,
     _safe_or_absent_child_path,
+    _shared_directory_entries,
     _today_epoch,
 )
 from hermesd.collect.config import (
@@ -145,6 +147,8 @@ from hermesd.collect.curator import (
 )
 from hermesd.collect.desktop_plugins import read_desktop_installed_app_count, read_desktop_plugins
 from hermesd.collect.fleet import (
+    _BOOTSTRAP_INSTALL_LIMIT,
+    _HOME_ENTRY_SCAN_LIMIT,
     _project_backend_migration,
     _read_bot_live_delivery,
     _read_default_plugins_preflight,
@@ -223,6 +227,7 @@ from hermesd.collect.kanban import (
     _read_kanban_state,
 )
 from hermesd.collect.local_runtime import (
+    _INSTALL_SCAN_LIMIT,
     GGUFInventory,
     GGUFInventoryCache,
     _read_local_runtime,
@@ -1411,7 +1416,18 @@ class Collector:
             self._inventory_budget.remaining = _INVENTORY_ENTRIES_PER_REFRESH
             health = _CollectionHealth()
             session_rows = self._collect_session_rows(health)
-            return self._build_dashboard_state(health, session_rows)
+            with (
+                _shared_directory_entries(
+                    self._paths.shared_path(), _HOME_ENTRY_SCAN_LIMIT
+                ) as home_entries,
+                _shared_directory_entries(
+                    self._paths.shared_path("installs"),
+                    max(_BOOTSTRAP_INSTALL_LIMIT, _INSTALL_SCAN_LIMIT + 1),
+                ) as install_entries,
+            ):
+                return self._build_dashboard_state(
+                    health, session_rows, home_entries=home_entries, install_entries=install_entries
+                )
 
     def _prune_stale_caches(self) -> None:
         """Evict path-keyed cache entries whose backing file or board is gone."""
@@ -1472,9 +1488,14 @@ class Collector:
         self,
         health: _CollectionHealth,
         session_rows: list[dict[str, Any]],
+        *,
+        home_entries: tuple[_DirectoryEntries, _DirectoryEntries],
+        install_entries: tuple[_DirectoryEntries, _DirectoryEntries],
     ) -> DashboardState:
         session_rows_stale = "sessions" in health.failed_sources
         results: dict[str, Any] = {}
+        gateway_home, fleet_home = home_entries
+        gateway_installs, package_installs = install_entries
 
         def derived(
             name: str,
@@ -1533,7 +1554,9 @@ class Collector:
             _SourceSpec(
                 "gateway",
                 "gateway_update_markers",
-                lambda: self._with_gateway_update_markers(results["gateway"]),
+                lambda: self._with_gateway_update_markers(
+                    results["gateway"], home_entries=gateway_home, install_entries=gateway_installs
+                ),
                 lambda: results["gateway"],
                 fallback=lambda: self._last_source_fields(
                     "gateway_update_markers", results["gateway"], _GATEWAY_UPDATE_MARKER_FIELDS
@@ -2001,7 +2024,7 @@ class Collector:
             _SourceSpec(
                 "operations",
                 "fleet_connections",
-                lambda: self._with_fleet_connections(results["operations"]),
+                lambda: self._with_fleet_connections(results["operations"], fleet_home),
                 lambda: results["operations"],
                 fallback=lambda: self._last_fleet_fields(
                     "fleet_connections", results["operations"], _FLEET_CONNECTION_FIELDS
@@ -2040,7 +2063,7 @@ class Collector:
             _SourceSpec(
                 "operations",
                 "package_manager",
-                lambda: self._with_package_manager(results["operations"]),
+                lambda: self._with_package_manager(results["operations"], package_installs),
                 lambda: results["operations"],
                 fallback=lambda: self._last_source_fields(
                     "package_manager", results["operations"], _PACKAGE_MANAGER_FIELDS
@@ -2778,13 +2801,21 @@ class Collector:
         observed = self._process_start_times((pid,)).get(pid)
         return None if observed is None else abs(observed - expected) <= 2.0
 
-    def _with_gateway_update_markers(self, current: GatewayState) -> GatewayState:
+    def _with_gateway_update_markers(
+        self,
+        current: GatewayState,
+        *,
+        home_entries: _DirectoryEntries,
+        install_entries: _DirectoryEntries,
+    ) -> GatewayState:
         return current.model_copy(
             update=_read_update_runtime_markers(
                 self._paths.shared_path(),
                 now=self._clock(),
                 pid_exists=self._pid_exists,
                 process_start_times=self._process_start_times,
+                home_entries=home_entries,
+                install_entries=install_entries,
             )
         )
 
@@ -5885,8 +5916,10 @@ class Collector:
             }
         )
 
-    def _with_fleet_connections(self, operations: OperationsState) -> OperationsState:
-        fields = _read_fleet_connections(self._paths.shared_path())
+    def _with_fleet_connections(
+        self, operations: OperationsState, home_entries: _DirectoryEntries
+    ) -> OperationsState:
+        fields = _read_fleet_connections(self._paths.shared_path(), home_entries=home_entries)
         return operations.model_copy(
             update={"fleet_relay": operations.fleet_relay.model_copy(update=fields)}
         )
@@ -5944,7 +5977,9 @@ class Collector:
         fields = record.live_fields(self._pid_exists, self._process_start_times)
         return self._overlay_runtime_package_fields(operations, "local_runtime", fields)
 
-    def _with_package_manager(self, operations: OperationsState) -> OperationsState:
+    def _with_package_manager(
+        self, operations: OperationsState, install_entries: _DirectoryEntries
+    ) -> OperationsState:
         """Read root package and backup inventory, and profile sandbox, paste and scratch state."""
         return operations.model_copy(
             update={
@@ -5954,6 +5989,7 @@ class Collector:
                     now=self._clock(),
                     tree_cache=self._tree_size_cache,
                     budget=self._inventory_budget,
+                    install_entries=install_entries,
                 )
             }
         )
