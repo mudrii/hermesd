@@ -379,7 +379,7 @@ def _read_telegram_flood_cooldowns(profile_home: Path, *, now: float) -> tuple[i
         until = data["until"]
         if not isinstance(until, dict):
             raise RuntimeError("Telegram flood cooldown has invalid deadlines")
-        for deadline in islice(until.values(), _MAX_SCAN_ENTRIES):
+        for deadline in until.values():
             epoch = _coerce_finite_float_or_none(deadline)
             if epoch is None or epoch <= now:
                 continue

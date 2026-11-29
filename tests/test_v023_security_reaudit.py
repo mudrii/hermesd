@@ -141,6 +141,20 @@ def test_telegram_matches_have_their_own_scan_budget(
     assert security._read_telegram_flood_cooldowns(hermes_home, now=100) == (1, 100)
 
 
+def test_telegram_counts_all_deadlines_in_a_bounded_journal(hermes_home: Path) -> None:
+    now = 1_800_000_000.0
+    deadlines = {str(chat): now + 10 for chat in range(200)}
+    deadlines["200"] = now + 299
+    (hermes_home / "telegram_flood_cooldown_123.json").write_text(json.dumps({"until": deadlines}))
+
+    with closing(Collector(hermes_home, clock=lambda: now)) as collector:
+        state = collector.collect()
+
+    assert "telegram_flood_cooldowns" not in state.health.failed_sources
+    assert state.integrations.telegram_flood_active_count == 201
+    assert state.integrations.telegram_flood_max_remaining_seconds == 299
+
+
 def test_vault_keeps_key_posture_when_its_directory_is_replaced(
     hermes_home: Path, tmp_path: Path
 ) -> None:
