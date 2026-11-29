@@ -30,7 +30,7 @@ from typing import Any, Literal, NamedTuple, Never, TypeVar
 
 from pydantic import BaseModel
 
-from hermesd.collect.api_runs import _read_api_runs
+from hermesd.collect.api_runs import _ApiRunReadout, _read_api_run_readout
 from hermesd.collect.common import (
     _MAX_TEXT_READ_BYTES,
     _age_seconds,
@@ -117,13 +117,14 @@ from hermesd.collect.cron import (
     _cron_ticker_last_error,
     _cron_ticker_status,
     _cron_usage_state,
+    _CronDeliveryReadout,
     _delivery_target_label,
     _latest_cron_output_excerpt,
     _latest_cron_output_file,
     _read_cron_admissions,
     _read_cron_bot_chat,
     _read_cron_cancels,
-    _read_cron_delivery_queue,
+    _read_cron_delivery_readout,
     _read_cron_dispatch_held,
     _read_cron_executions_state,
     _read_cron_notepad,
@@ -1346,6 +1347,10 @@ class Collector:
         # signature, so an idle store is not re-queried every refresh.
         self._shared_metrics_cache: tuple[_DbSourceSignature, dict[str, Any]] | None = None
         self._sqlite_summary_cache: dict[Path, tuple[_SqliteSummarySignature, dict[str, Any]]] = {}
+        self._api_run_cache: tuple[_SqliteSummarySignature, _ApiRunReadout] | None = None
+        self._cron_delivery_cache: tuple[_SqliteSummarySignature, _CronDeliveryReadout] | None = (
+            None
+        )
         self._process_receipt_cache: ProcessReceiptCache = {}
         self._plugin_catalog_cache: (
             tuple[
@@ -4760,12 +4765,21 @@ class Collector:
         """
         db_path = self._paths.shared_path("cron", "deliveries.db")
         if not _exists_strict(db_path):
+            self._cron_delivery_cache = None
             return CronDeliveryQueueState()
         if not _safe_child_path(db_path, self._paths.root_home) or not db_path.is_file():
             raise RuntimeError("cron/deliveries.db replaced by unsafe path")
-        return _read_cron_delivery_queue(
-            db_path, now=self._clock(), protected_home=self._paths.root_home
+        signature = _sqlite_summary_signature(db_path)
+        now = self._clock()
+        cached = self._cron_delivery_cache
+        if cached is not None and cached[0] == signature:
+            return cached[1].at(now)
+        readout = _read_cron_delivery_readout(
+            db_path, now=now, protected_home=self._paths.root_home
         )
+        if readout.failure_epochs is not None and _sqlite_summary_signature(db_path) == signature:
+            self._cron_delivery_cache = (signature, readout)
+        return readout.at(now)
 
     def _collect_cron_bot_chat(self) -> CronBotChatState:
         """Deferred Bot Chat receipts under ``cron/bot_chat_pending/``.
@@ -5740,6 +5754,7 @@ class Collector:
             _exists_strict(db_path),
             had_last_good=last is not None and last.api_runs.db_present,
         ):
+            self._api_run_cache = None
             return operations
         # Confined to profile_home, not root_home: a sibling profile's store is
         # still under the root, and this source is profile-scoped.
@@ -5747,16 +5762,18 @@ class Collector:
             if last is not None and last.api_runs.db_present:
                 raise RuntimeError("runs_idempotency.db replaced by unsafe path")
             return operations
+        signature = _sqlite_summary_signature(db_path)
+        now = self._clock()
+        cached = self._api_run_cache
+        if cached is not None and cached[0] == signature:
+            return operations.model_copy(update={"api_runs": cached[1].at(now, self._pid_exists)})
         with _connect_readonly_sqlite(db_path, protected_home=self._paths.root_home) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
-            api_runs = _read_api_runs(
-                conn,
-                now=self._clock(),
-                db_size_bytes=_file_size(db_path),
-                pid_exists=self._pid_exists,
-            )
-        return operations.model_copy(update={"api_runs": api_runs})
+            readout = _read_api_run_readout(conn, now=now, db_size_bytes=_file_size(db_path))
+        if readout.retention_epochs is not None and _sqlite_summary_signature(db_path) == signature:
+            self._api_run_cache = (signature, readout)
+        return operations.model_copy(update={"api_runs": readout.at(now, self._pid_exists)})
 
     def _with_delegation_live(self, operations: OperationsState) -> OperationsState:
         """Live delegation manifests from ``cache/delegation/live/``.

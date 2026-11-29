@@ -9,6 +9,7 @@ import json
 import math
 import os
 import sqlite3
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from itertools import islice
@@ -1302,11 +1303,48 @@ _DELIVERY_PENDING_STATUSES = ("pending", "delivering")
 _DELIVERY_FAILED_STATUSES = ("failed", "unknown")
 _DELIVERY_STATUS_KIND_LIMIT = 8
 _DELIVERY_FAILURES_LIMIT = 5
+# Agent retains at most 1,000 terminal deliveries. Larger stores can be read
+# exactly with SQL, without holding an unbounded list of timestamps in memory.
+_DELIVERY_TIMESTAMP_CACHE_LIMIT = 1000
+
+
+@dataclass(frozen=True, slots=True)
+class _CronDeliveryReadout:
+    summary: CronDeliveryQueueState
+    oldest_pending_epoch: float | None = None
+    failure_epochs: tuple[float, ...] | None = ()
+    recent_failure_epochs: tuple[float | None, ...] = ()
+
+    def at(self, now: float) -> CronDeliveryQueueState:
+        epochs = self.failure_epochs
+        failed_24h = self.summary.failed_24h
+        if epochs is not None:
+            failed_24h = bisect_right(epochs, now) - bisect_left(
+                epochs, now - _EXECUTIONS_WINDOW_SECONDS
+            )
+        return self.summary.model_copy(
+            update={
+                "oldest_pending_age_seconds": _age_seconds(self.oldest_pending_epoch, now),
+                "failed_24h": failed_24h,
+                "recent_failures": [
+                    failure.model_copy(update={"finished_age_seconds": _age_seconds(epoch, now)})
+                    for failure, epoch in zip(
+                        self.summary.recent_failures, self.recent_failure_epochs, strict=True
+                    )
+                ],
+            }
+        )
 
 
 def _read_cron_delivery_queue(
     db_path: Path, *, now: float, protected_home: Path | None = None
 ) -> CronDeliveryQueueState:
+    return _read_cron_delivery_readout(db_path, now=now, protected_home=protected_home).at(now)
+
+
+def _read_cron_delivery_readout(
+    db_path: Path, *, now: float, protected_home: Path | None = None
+) -> _CronDeliveryReadout:
     """Pending/failed counts, oldest pending age and the newest failures.
 
     ``content`` and ``job_json`` hold the message payload and are never read.
@@ -1316,7 +1354,7 @@ def _read_cron_delivery_queue(
     with _connect_readonly_sqlite(db_path, protected_home=protected_home) as conn:
         conn.row_factory = sqlite3.Row
         if not _table_exists(conn, "deliveries"):
-            return CronDeliveryQueueState(db_present=True)
+            return _CronDeliveryReadout(CronDeliveryQueueState(db_present=True))
         conn.create_function("hermes_epoch", 1, _memo_iso_to_epoch, deterministic=True)
         counts = {
             str(row.get("status") or ""): int(row.get("n") or 0)
@@ -1337,12 +1375,25 @@ def _read_cron_delivery_queue(
             f"SELECT MIN(hermes_epoch(created_at)) AS oldest FROM deliveries "
             f"WHERE status IN ({pending})",
         )[0].get("oldest")
-        failed_24h = _count_rows(
+        failure_rows = _query_rows(
             conn,
-            f"SELECT COUNT(*) FROM deliveries WHERE status IN ({failed}) "
-            "AND hermes_epoch(finished_at) >= ? AND hermes_epoch(finished_at) <= ?",
-            (now - _EXECUTIONS_WINDOW_SECONDS, now),
+            f"SELECT hermes_epoch(finished_at) AS epoch FROM deliveries WHERE status IN ({failed}) "
+            "LIMIT ?",
+            (_DELIVERY_TIMESTAMP_CACHE_LIMIT + 1,),
         )
+        failed_24h = 0
+        failure_epochs: tuple[float, ...] | None = None
+        if len(failure_rows) <= _DELIVERY_TIMESTAMP_CACHE_LIMIT:
+            failure_epochs = tuple(
+                sorted(float(row["epoch"]) for row in failure_rows if row["epoch"] is not None)
+            )
+        else:
+            failed_24h = _count_rows(
+                conn,
+                f"SELECT COUNT(*) FROM deliveries WHERE status IN ({failed}) "
+                "AND hermes_epoch(finished_at) >= ? AND hermes_epoch(finished_at) <= ?",
+                (now - _EXECUTIONS_WINDOW_SECONDS, now),
+            )
         for_failure = (
             "for_failure"
             if _column_exists(conn, "deliveries", "for_failure")
@@ -1350,20 +1401,20 @@ def _read_cron_delivery_queue(
         )
         rows = _query_rows(
             conn,
-            f"SELECT execution_id, status, {for_failure}, finished_at, error FROM deliveries "
+            f"SELECT execution_id, status, {for_failure}, hermes_epoch(finished_at) AS epoch, error "
+            "FROM deliveries "
             f"WHERE status IN ({failed}) "
-            "ORDER BY hermes_epoch(finished_at) DESC, execution_id DESC "
+            "ORDER BY epoch DESC, execution_id DESC "
             f"LIMIT {_DELIVERY_FAILURES_LIMIT}",
         )
         suppressed_count = _count_rows(
             conn, "SELECT COUNT(*) FROM deliveries WHERE status = 'suppressed'"
         )
         tombstone_count = _table_count_or_zero(conn, "delivery_tombstones")
-    return CronDeliveryQueueState(
+    summary = CronDeliveryQueueState(
         db_present=True,
         status_counts=dict(sorted(counts.items())),
         pending_count=pending_count,
-        oldest_pending_age_seconds=_age_seconds(oldest, now),
         failed_24h=failed_24h,
         suppressed_count=suppressed_count,
         tombstone_count=tombstone_count,
@@ -1372,13 +1423,13 @@ def _read_cron_delivery_queue(
                 execution_id=str(row.get("execution_id") or "")[:_EXCERPT_MAX_CHARS],
                 status=str(row.get("status") or ""),
                 for_failure=_coerce_bool(row.get("for_failure")),
-                finished_age_seconds=_age_seconds(
-                    _iso_to_epoch(str(row.get("finished_at") or "")), now
-                ),
                 error_excerpt=_cron_error_excerpt(str(row.get("error") or "")),
             )
             for row in rows
         ],
+    )
+    return _CronDeliveryReadout(
+        summary, oldest, failure_epochs, tuple(row.get("epoch") for row in rows)
     )
 
 

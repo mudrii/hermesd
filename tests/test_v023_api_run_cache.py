@@ -1,0 +1,130 @@
+from __future__ import annotations
+
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+import hermesd.collector as collector_module
+from hermesd.collector import Collector
+from tests.test_collector_api_runs import create_runs_db, insert_reservation
+
+_NOW = 1_800_000_000.0
+
+
+def test_api_run_cache_refreshes_ages_retention_and_pid_without_sqlite_reopen(
+    hermes_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = hermes_home / "runs_idempotency.db"
+    wal = path.with_name("runs_idempotency.db-wal")
+    original_connect = collector_module._connect_readonly_sqlite
+    lstat = Path.lstat
+    opens: list[Path] = []
+    live = {4242}
+    now = _NOW
+
+    def track_connect(db_path: Path, **options):
+        if db_path == path:
+            opens.append(db_path)
+        return original_connect(db_path, **options)
+
+    def deny_wal_stat(candidate: Path):
+        if candidate == wal:
+            raise PermissionError("fixture sidecar denied")
+        return lstat(candidate)
+
+    monkeypatch.setattr(collector_module, "_connect_readonly_sqlite", track_connect)
+    with (
+        closing(sqlite3.connect(path)) as writer,
+        closing(
+            Collector(hermes_home, clock=lambda: now, pid_exists=live.__contains__)
+        ) as collector,
+    ):
+        create_runs_db(writer)
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        insert_reservation(
+            writer,
+            "fixture",
+            created_at=now - 20,
+            updated_at=now - 10,
+            retention_until=now + 2,
+            owner_pid=4242,
+            owner_started=50,
+        )
+        insert_reservation(
+            writer, "closed", fingerprint="closed", idempotency_key="closed", retention_until=now
+        )
+        writer.commit()
+
+        first = collector.collect().operations.api_runs
+        assert first.reservation_count == 1
+        assert first.closed_tombstone_count == 1
+        assert first.retention_expired_count == 0
+        assert first.reservations[0].owner_alive
+        assert first.reservations[0].retention_remaining_seconds == 2
+
+        live.clear()
+        now += 2
+        current = collector.collect().operations.api_runs
+        assert current.retention_expired_count == 1
+        assert current.oldest_age_seconds == 22
+        assert current.newest_age_seconds == 12
+        assert current.reservations[0].retention_remaining_seconds == 0
+        assert not current.reservations[0].owner_alive
+        assert opens == [path]
+
+        with monkeypatch.context() as failed:
+            failed.setattr(Path, "lstat", deny_wal_stat)
+            stale = collector.collect()
+        assert stale.operations.api_runs == current
+        assert "api_runs" in stale.health.failed_sources
+        assert opens == [path]
+
+        main_mtime = path.stat().st_mtime_ns
+        writer.execute(
+            "UPDATE run_idempotency SET retention_until = ? WHERE run_id = 'fixture'", (now + 60,)
+        )
+        writer.commit()
+        assert path.stat().st_mtime_ns == main_mtime
+        refreshed = collector.collect()
+        assert "api_runs" not in refreshed.health.failed_sources
+        assert refreshed.operations.api_runs.retention_expired_count == 0
+        assert refreshed.operations.api_runs.reservations[0].retention_remaining_seconds == 60
+        assert opens == [path, path]
+
+
+def test_oversized_run_retention_set_counts_every_expired_row(hermes_home: Path) -> None:
+    path = hermes_home / "runs_idempotency.db"
+    with closing(sqlite3.connect(path)) as writer, writer:
+        writer.execute(
+            "CREATE TABLE run_idempotency (run_id TEXT, created_at REAL, updated_at REAL, retention_until REAL)"
+        )
+        writer.executemany(
+            "INSERT INTO run_idempotency VALUES (?, 1, 2, ?)",
+            [(f"run-{index}", _NOW + 1) for index in range(4097)],
+        )
+    now = _NOW
+    with closing(Collector(hermes_home, clock=lambda: now)) as collector:
+        assert collector.collect().operations.api_runs.retention_expired_count == 0
+        now += 1
+        assert collector.collect().operations.api_runs.retention_expired_count == 4097
+
+
+def test_legacy_text_retention_preserves_sqlite_comparison(hermes_home: Path) -> None:
+    path = hermes_home / "runs_idempotency.db"
+    with closing(sqlite3.connect(path)) as writer, writer:
+        writer.execute(
+            "CREATE TABLE run_idempotency (run_id TEXT, created_at REAL, updated_at REAL, retention_until TEXT)"
+        )
+        writer.execute("INSERT INTO run_idempotency VALUES ('first', 1, 2, '9')")
+        assert (
+            writer.execute(
+                "SELECT COUNT(*) FROM run_idempotency WHERE COALESCE(retention_until, 0) > 0 AND retention_until <= ?",
+                (_NOW,),
+            ).fetchone()[0]
+            == 0
+        )
+    with closing(Collector(hermes_home, clock=lambda: _NOW)) as collector:
+        assert collector.collect().operations.api_runs.retention_expired_count == 0

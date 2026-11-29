@@ -28,8 +28,11 @@ status … never request bodies or credentials" per the class docstring
 
 from __future__ import annotations
 
+import math
 import sqlite3
+from bisect import bisect_right
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from hermesd.collect.common import (
@@ -60,6 +63,7 @@ MAX_API_RUN_TEXT_CHARS = 128
 # status_json carries a fingerprint and public run status, so it is small. A row
 # over this cap is not parsed at all and its status reads as unknown.
 _STATUS_JSON_MAX_BYTES = 16 * 1024
+_RETENTION_CACHE_LIMIT = 4096
 
 # Selected by name and only when present: owner_pid, owner_started,
 # retention_until and acknowledged_at were all added by _MIGRATIONS
@@ -81,6 +85,50 @@ _RECOGNIZED_STATUSES = frozenset(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class _ReservationReadout:
+    reservation: ApiRunReservation
+    created_at: float | None
+    updated_at: float | None
+    retention_until: float | None
+
+    def at(self, now: float, pid_exists: Callable[[int], bool]) -> ApiRunReservation:
+        pid = self.reservation.owner_pid
+        return self.reservation.model_copy(
+            update={
+                "created_at_age_seconds": _age_seconds(self.created_at, now),
+                "updated_at_age_seconds": _age_seconds(self.updated_at, now),
+                "retention_remaining_seconds": (
+                    self.retention_until - now if self.retention_until is not None else None
+                ),
+                "owner_alive": pid > 0 and pid_exists(pid),
+            }
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _ApiRunReadout:
+    summary: ApiRunReservationsState
+    reservations: tuple[_ReservationReadout, ...] = ()
+    newest_epoch: float | None = None
+    oldest_epoch: float | None = None
+    retention_epochs: tuple[int | float, ...] | None = ()
+
+    def at(self, now: float, pid_exists: Callable[[int], bool]) -> ApiRunReservationsState:
+        return self.summary.model_copy(
+            update={
+                "reservations": [item.at(now, pid_exists) for item in self.reservations],
+                "retention_expired_count": (
+                    bisect_right(self.retention_epochs, now)
+                    if self.retention_epochs is not None
+                    else self.summary.retention_expired_count
+                ),
+                "newest_age_seconds": _age_seconds(self.newest_epoch, now),
+                "oldest_age_seconds": _age_seconds(self.oldest_epoch, now),
+            }
+        )
+
+
 def _read_api_runs(
     conn: sqlite3.Connection,
     *,
@@ -88,9 +136,15 @@ def _read_api_runs(
     db_size_bytes: int,
     pid_exists: Callable[[int], bool],
 ) -> ApiRunReservationsState:
-    """Every retained-reservation number hermesd is allowed to know."""
+    return _read_api_run_readout(conn, now=now, db_size_bytes=db_size_bytes).at(now, pid_exists)
+
+
+def _read_api_run_readout(
+    conn: sqlite3.Connection, *, now: float, db_size_bytes: int
+) -> _ApiRunReadout:
+    """Read content-derived aggregates and sanitize the bounded reservation list."""
     if not _table_exists(conn, "run_idempotency"):
-        return ApiRunReservationsState(db_present=True, db_size_bytes=db_size_bytes)
+        return _ApiRunReadout(ApiRunReservationsState(db_present=True, db_size_bytes=db_size_bytes))
     columns = _table_columns(conn, "run_idempotency")
     has_fp = "fingerprint" in columns
     # Synthetic tombstones (fingerprint = 'closed', written by find_or_close in
@@ -109,7 +163,8 @@ def _read_api_runs(
         else _table_count(conn, "run_idempotency")
     )
     rows = _reservation_rows(conn, columns, live_where=live_where)
-    return ApiRunReservationsState(
+    retention_epochs, expired_count = _retention_readout(conn, columns, live_and, now)
+    summary = ApiRunReservationsState(
         db_present=True,
         db_size_bytes=db_size_bytes,
         reservation_count=reservation_count,
@@ -120,9 +175,6 @@ def _read_api_runs(
             if "scope" in columns
             else 0
         ),
-        reservations=[
-            _reservation(row, now=now, pid_exists=pid_exists) for row in rows[:MAX_API_RUN_LIST]
-        ],
         reservations_truncated=len(rows) > MAX_API_RUN_LIST,
         acknowledged_count=_gated_count(
             conn,
@@ -136,28 +188,46 @@ def _read_api_runs(
             "owner_pid",
             f"SELECT COUNT(*) FROM run_idempotency WHERE COALESCE(owner_pid, 0) > 0{live_and}",
         ),
-        # Rows past retention_until can remain until a later request triggers
-        # upstream's opportunistic pruning.
-        retention_expired_count=_gated_count(
-            conn,
-            columns,
-            "retention_until",
-            "SELECT COUNT(*) FROM run_idempotency "
-            f"WHERE COALESCE(retention_until, 0) > 0 AND retention_until <= ?{live_and}",
-            (now,),
-        ),
-        newest_age_seconds=_age_seconds(
-            _scalar_epoch(conn, f"SELECT MAX(updated_at) FROM run_idempotency{live_where}"), now
-        ),
-        oldest_age_seconds=_age_seconds(
-            _scalar_epoch(
-                conn,
-                "SELECT MIN(created_at) FROM run_idempotency "
-                f"WHERE typeof(created_at) IN ('integer', 'real') AND created_at > 0{live_and}",
-            ),
-            now,
-        ),
+        retention_expired_count=expired_count,
     )
+    return _ApiRunReadout(
+        summary=summary,
+        reservations=tuple(_reservation_readout(row) for row in rows[:MAX_API_RUN_LIST]),
+        newest_epoch=_scalar_epoch(
+            conn, f"SELECT MAX(updated_at) FROM run_idempotency{live_where}"
+        ),
+        oldest_epoch=_scalar_epoch(
+            conn,
+            "SELECT MIN(created_at) FROM run_idempotency "
+            f"WHERE typeof(created_at) IN ('integer', 'real') AND created_at > 0{live_and}",
+        ),
+        retention_epochs=retention_epochs,
+    )
+
+
+def _retention_readout(
+    conn: sqlite3.Connection, columns: frozenset[str], live_and: str, now: float
+) -> tuple[tuple[int | float, ...] | None, int]:
+    if "retention_until" not in columns:
+        return (), 0
+    selected = f"FROM run_idempotency WHERE COALESCE(retention_until, 0) > 0{live_and}"
+    rows = conn.execute(
+        "SELECT CASE WHEN typeof(retention_until) IN ('integer', 'real') THEN retention_until END "
+        f"{selected} LIMIT ?",
+        (_RETENTION_CACHE_LIMIT + 1,),
+    ).fetchall()
+    if len(rows) <= _RETENTION_CACHE_LIMIT:
+        epochs: list[int | float] = []
+        for (epoch,) in rows:
+            if not isinstance(epoch, int | float):
+                break
+            if math.isfinite(epoch):
+                epochs.append(epoch)
+        else:
+            return tuple(sorted(epochs)), 0
+    # Legacy TEXT affinity and over-capacity stores keep the exact SQL
+    # comparison. A caller must compute it again on the next refresh.
+    return None, _count_rows(conn, f"SELECT COUNT(*) {selected} AND retention_until <= ?", (now,))
 
 
 def _reservation_rows(
@@ -175,27 +245,19 @@ def _reservation_rows(
     )
 
 
-def _reservation(
-    row: dict[str, Any],
-    *,
-    now: float,
-    pid_exists: Callable[[int], bool],
-) -> ApiRunReservation:
-    owner_pid = _coerce_pid(row.get("owner_pid"))
-    return ApiRunReservation(
-        run_id=_printable_capped(row.get("run_id"), MAX_API_RUN_TEXT_CHARS),
-        status=_allowlisted_status(row.get("status_json")),
-        created_at_age_seconds=_age_seconds(_optional_epoch(row.get("created_at")), now),
-        updated_at_age_seconds=_age_seconds(_optional_epoch(row.get("updated_at")), now),
-        retention_remaining_seconds=_retention_remaining(row.get("retention_until"), now),
-        acknowledged=_optional_epoch(row.get("acknowledged_at")) is not None,
-        owner_pid=owner_pid,
-        # owner_started is /proc ticks on Linux and psutil centiseconds
-        # elsewhere (gateway/status.get_process_start_time,
-        # api_server_runs.py:81-87), so it is reduced to "an identity was
-        # recorded" and never compared against a hermesd timestamp.
-        owner_started_recorded=_coerce_int(row.get("owner_started")) > 0,
-        owner_alive=owner_pid > 0 and pid_exists(owner_pid),
+def _reservation_readout(row: dict[str, Any]) -> _ReservationReadout:
+    return _ReservationReadout(
+        reservation=ApiRunReservation(
+            run_id=_printable_capped(row.get("run_id"), MAX_API_RUN_TEXT_CHARS),
+            status=_allowlisted_status(row.get("status_json")),
+            acknowledged=_optional_epoch(row.get("acknowledged_at")) is not None,
+            owner_pid=_coerce_pid(row.get("owner_pid")),
+            # owner_started has platform-specific units; expose only presence.
+            owner_started_recorded=_coerce_int(row.get("owner_started")) > 0,
+        ),
+        created_at=_optional_epoch(row.get("created_at")),
+        updated_at=_optional_epoch(row.get("updated_at")),
+        retention_until=_optional_epoch(row.get("retention_until")),
     )
 
 
@@ -213,18 +275,6 @@ def _allowlisted_status(raw: object) -> ApiRunStatus:
     if isinstance(status, str) and status in _RECOGNIZED_STATUSES:
         return ApiRunStatus(status)
     return ApiRunStatus.UNKNOWN
-
-
-def _retention_remaining(raw: object, now: float) -> float | None:
-    """Seconds until upstream may prune this row, negative when already past.
-
-    None means the row carries no explicit deadline, so upstream falls back to
-    ``updated_at + RETENTION_SECONDS``.
-    """
-    deadline = _optional_epoch(raw)
-    if deadline is None:
-        return None
-    return deadline - now
 
 
 def _gated_count(
