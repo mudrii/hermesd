@@ -250,7 +250,9 @@ Use `]` from Kanban or `--snapshot-panel 12` to expand. The Operations panel sum
 
 **Pause, disk and review.** While `hermes pause` is engaged, an **ESTOP** row (and the header banner) shows the recorded reason and how long ago it was engaged; the profile's `ESTOP` sentinel is checked first, then the root one, and an empty or unparseable sentinel still counts as engaged. **Disk & Retention** reports root `logs/` size with per-file growth and flags unrotated logs over 10 MiB, with known rotation policy shown per file, `sessions/`, `checkpoints/` against `checkpoints.max_total_size_mb`, `cache/scratch`, any `cache/*` directory of 1 GiB or more, the `state.db` WAL against the doctor's 10 MB / 50 MB thresholds, and each known database's journal mode from its header bytes; directory walks are bounded, cached for up to 10 minutes and limited to three per refresh. **Log Health** summarises the Logs panel's counters, and **Pending Review** counts staged writes under `pending/<subsystem>/` awaiting operator approval, with the oldest age per subsystem; the staged payload is never kept.
 
-**Compact alerts.** The dashboard header shows an active ESTOP. When Operations has space, it shows the highest-priority warning, additional-alert count, and completed emergency backups. A short row combines those signals, and a narrow row summarizes the counts. `Pre-update staging` flags abandoned files. Gateway keeps its status and priority warnings visible in short rows and summarizes warnings it cannot fit. Open the panel detail views for individual status and recovery fields.
+**Compact alerts.** The dashboard header shows an active ESTOP. When Operations has space, it shows the highest-priority warning, additional-alert count, and completed emergency backups. A short row combines those signals, and a narrow row summarizes the counts. `Pre-update staging` flags abandoned files. Short Gateway rows can reduce to a version and warning count. Open Gateway detail for the process state and individual warnings. Operations detail shows the underlying status and recovery fields.
+
+The **GGUF Models** row inventories files on disk and includes uppercase `.GGUF` names. The Agent's lowercase discovery pattern can exclude those names from its staged-model list.
 
 ![Operations Detail](https://raw.githubusercontent.com/mudrii/hermesd/v2026.9.26/images/panel-12-operations.png)
 
@@ -403,7 +405,7 @@ JSON snapshots contain `panel_num`, `panel_name`, and a `state` object. Dashboar
 
 Explicit `--hermes-home` and nonempty `--profile` arguments take precedence over their environment variables. Without a selected profile, hermesd reads root mode and does not follow the Agent’s `active_profile`.
 
-With a named profile selected, profile-scoped sources such as sessions and pending pastes come from that profile. Shared sources such as package tool facts stay rooted at the Hermes home. The Cron panel reports the root scheduler and its stores in either mode. [Source ownership](.codex/rules/source-ownership.md)
+With a named profile selected, profile-scoped sources such as sessions and pending pastes come from that profile. Shared sources such as package tool facts stay rooted at the Hermes home. The Cron panel reports the root scheduler and its stores in either mode. If you retarget a symlink used as the Hermes home while hermesd is running, restart hermesd to bind its open database readers to the replacement home. [Source ownership](.codex/rules/source-ownership.md)
 
 ## Keyboard Shortcuts
 

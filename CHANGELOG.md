@@ -86,7 +86,7 @@ and this project uses date-based versions in `YYYY.M.D` form.
 - Retain last-good JSON per reader byte limit and exercise FIFO and terminal-markup boundaries.
 - Reuse confined Hosted Rooms, llama.cpp, and pending-paste readouts while refreshing timestamps, ownership, and deadlines.
 - Use one SQLite change fingerprint for snapshots and summaries. Keep verified checkpoint refs visible during a temporary loss of `HEAD`.
-- Re-resolve home aliases, accept explicit empty config mappings, and retain results when a linked config target or Desktop sidecar becomes unreadable.
+- Re-resolve home aliases for path-confinement checks. Accept explicit empty config mappings and retain last-good results when a linked config target or Desktop sidecar becomes unreadable.
 - Reject malformed Fleet registry collections, refresh server liveness and paste expiry from last-good records, and count every deadline in a bounded Telegram journal.
 - Disclose capped package inventories and require distinct positions for split GGUF shards.
 - Reconcile the Gateway drain and update views with current boot and version evidence. Select the highest reachable stable Git release and sanitize Gateway JSON status text.
