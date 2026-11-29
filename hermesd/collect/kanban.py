@@ -16,7 +16,7 @@ from hermesd.collect.common import (
     _path_resolves_under,
     _safe_child_path,
 )
-from hermesd.collect.redaction import _redact_secret_text, _redact_secret_url
+from hermesd.collect.redaction import _redact_secret_text, _redact_secret_url, _redact_url_capped
 from hermesd.collect.sqlite_util import (
     _column_exists,
     _connect_readonly_sqlite,
@@ -42,6 +42,7 @@ from hermesd.paths import HermesPaths
 # Defaults from v0.23's hermes_cli/kanban_db.py.
 _DEFAULT_CLAIM_TTL_SECONDS = 900
 _CLAIM_HEARTBEAT_MAX_STALE_SECONDS = 3600
+_BLOCK_KIND_GROUP_LIMIT = 16
 
 # Failure circuit breaker: the trip threshold order is per-task max_retries >
 # the dispatcher's kanban.failure_limit config > DEFAULT_FAILURE_LIMIT = 2
@@ -216,13 +217,24 @@ def _read_kanban_board_block_kinds(
         db_path, resolved=resolved, protected_home=protected_home
     ) as conn:
         conn.row_factory = sqlite3.Row
-        if not _table_exists(conn, "tasks") or not _column_exists(conn, "tasks", "block_kind"):
-            return {}
-        return _count_by(
-            conn,
-            "SELECT block_kind, COUNT(*) FROM tasks "
-            "WHERE COALESCE(block_kind, '') != '' GROUP BY block_kind",
-        )
+        return _board_block_kind_counts(conn)
+
+
+def _board_block_kind_counts(conn: sqlite3.Connection) -> dict[str, int]:
+    if not _column_exists(conn, "tasks", "block_kind"):
+        return {}
+    groups = _count_by(
+        conn,
+        "SELECT block_kind, COUNT(*) FROM tasks WHERE COALESCE(block_kind, '') != '' "
+        "GROUP BY block_kind ORDER BY 2 DESC, 1 LIMIT ?",
+        (_BLOCK_KIND_GROUP_LIMIT,),
+    )
+    counts: dict[str, int] = {}
+    for raw, count in groups.items():
+        label = _redact_url_capped(raw, 48)
+        if label:
+            counts[label] = counts.get(label, 0) + count
+    return counts
 
 
 def _read_kanban_board_summary(
@@ -248,15 +260,7 @@ def _read_kanban_board_summary(
                 "SELECT COUNT(*) FROM tasks WHERE status IN ('blocked', 'failed', 'error')",
             ),
             **_claim_attention_counts(conn, now),
-            block_kind_counts=(
-                _count_by(
-                    conn,
-                    "SELECT block_kind, COUNT(*) FROM tasks "
-                    "WHERE COALESCE(block_kind, '') != '' GROUP BY block_kind",
-                )
-                if _column_exists(conn, "tasks", "block_kind")
-                else {}
-            ),
+            block_kind_counts=_board_block_kind_counts(conn),
         )
 
 
@@ -385,15 +389,15 @@ def _kanban_task_from_row(row: dict[str, Any], *, failure_limit: int = 0) -> Kan
         claim_expires=_coerce_int(row.get("claim_expires")),
         current_run_id=_coerce_int(row.get("current_run_id")),
         model_override=str(row.get("model_override") or ""),
-        provider_override=str(row.get("provider_override") or ""),
-        reasoning_effort=str(row.get("reasoning_effort") or ""),
+        provider_override=_redact_url_capped(row.get("provider_override"), 96),
+        reasoning_effort=_redact_url_capped(row.get("reasoning_effort"), 64),
         branch_name=str(row.get("branch_name") or ""),
         skills=str(row.get("skills") or ""),
         completed_at=_coerce_int(row.get("completed_at")),
         workspace_path=str(row.get("workspace_path") or ""),
         goal_mode=str(row.get("goal_mode") or ""),
         current_step_key=str(row.get("current_step_key") or ""),
-        block_kind=str(row.get("block_kind") or ""),
+        block_kind=_redact_url_capped(row.get("block_kind"), 48),
         block_recurrences=_coerce_int(row.get("block_recurrences")),
         # The contract may be a PR URL, so it goes through the same URL
         # redactor as every other URL hermesd surfaces; a plain ``OWNER/REPO``

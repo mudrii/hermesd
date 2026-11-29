@@ -300,6 +300,7 @@ from hermesd.collect.redaction import (
     _redact_secret_args,
     _redact_secret_text,
     _redact_secret_url,
+    _redact_url_capped,
     _safe_exception_text,
     clear_redaction_memo,
 )
@@ -3452,7 +3453,7 @@ class Collector:
                 # source falls back to last-good; only a missing column defaults.
                 session_id=r.get("id", ""),  # row-get-ok
                 source=str(r.get("source") or ""),
-                created_source=str(r.get("created_source") or ""),
+                created_source=_redact_url_capped(r.get("created_source"), 64),
                 model=str(r.get("model") or ""),
                 parent_session_id=str(r.get("parent_session_id") or ""),
                 billing_provider=str(r.get("billing_provider") or ""),

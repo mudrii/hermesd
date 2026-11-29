@@ -96,6 +96,29 @@ def test_collect_kanban_board_problem_and_block_kind_counts(hermes_home: Path):
     c.close()
 
 
+def test_kanban_block_kind_rollup_is_bounded_and_redacted(hermes_home: Path) -> None:
+    board_dir = hermes_home / "kanban" / "boards" / "alpha"
+    _create_board(board_dir)
+    with contextlib.closing(sqlite3.connect(board_dir / "kanban.db")) as conn:
+        create_kanban_db_tables(conn)
+        conn.execute("ALTER TABLE tasks ADD COLUMN block_kind TEXT")
+        rows = [(f"r{index}", f"kind-{index:02}") for index in range(20)]
+        rows.extend((f"s{index}", "password=FIXTURE_ONLY_SAMPLE") for index in range(3))
+        conn.executemany(
+            "INSERT INTO tasks (id, title, status, created_at, block_kind) "
+            "VALUES (?, 'Fixture', 'blocked', 1, ?)",
+            rows,
+        )
+        conn.commit()
+
+    with contextlib.closing(Collector(hermes_home)) as collector:
+        board = collector.collect().kanban.boards[0]
+
+    assert len(board.block_kind_counts) == 16
+    assert max(board.block_kind_counts.values()) == 3
+    assert "FIXTURE_ONLY_SAMPLE" not in board.model_dump_json()
+
+
 def test_collect_kanban_heartbeat_stays_fresh_after_configured_claim_ttl(hermes_home: Path):
     (hermes_home / "config.yaml").write_text(yaml.dump({"kanban": {"claim_ttl_seconds": 120}}))
     board_dir = hermes_home / "kanban" / "boards" / "beta"
