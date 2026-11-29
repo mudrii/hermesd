@@ -1,4 +1,4 @@
-"""mtime-keyed JSON/YAML last-good file cache."""
+"""Metadata-keyed JSON/YAML last-good file cache."""
 
 from __future__ import annotations
 
@@ -14,18 +14,14 @@ import hermesd.file_cache as file_cache
 from hermesd.file_cache import _MAX_PARSED_FILE_BYTES, LastGoodFileCache
 
 
-def test_cache_hit_reuses_value_until_mtime_changes(tmp_path):
-    """An unchanged mtime returns cached data; a newer mtime reloads it."""
+def test_cache_hit_reuses_value_while_signature_is_unchanged(tmp_path: Path) -> None:
     cache = LastGoodFileCache()
     path = tmp_path / "data.json"
     path.write_text(json.dumps({"v": 1}))
-    assert cache.read_json_mapping(path) == {"v": 1}
+    cached = cache.read_json_mapping(path)
+    assert cached == {"v": 1}
+    assert cache.read_json_mapping(path) is cached
     original = path.stat()
-
-    # Same size, same inode, same mtime: indistinguishable, so still cached.
-    path.write_text(json.dumps({"v": 9}))
-    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
-    assert cache.read_json_mapping(path) == {"v": 1}
 
     path.write_text(json.dumps({"v": 2}))
     os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns + 10_000_000_000))
@@ -260,12 +256,9 @@ def _clone_stat(
     st_mtime: float,
     st_mtime_ns: int,
     st_size: int | None = None,
+    st_ctime_ns: int | None = None,
 ) -> os.stat_result:
-    """Rebuild a stat result with a controlled mtime granularity.
-
-    Simulates a filesystem whose float st_mtime has 1-second granularity while
-    st_mtime_ns still distinguishes successive writes.
-    """
+    """Rebuild a stat result with selected fields overridden."""
     return os.stat_result(
         (
             result.st_mode,
@@ -282,9 +275,52 @@ def _clone_stat(
         {
             "st_atime_ns": result.st_atime_ns,
             "st_mtime_ns": st_mtime_ns,
-            "st_ctime_ns": result.st_ctime_ns,
+            "st_ctime_ns": result.st_ctime_ns if st_ctime_ns is None else st_ctime_ns,
         },
     )
+
+
+def test_ctime_only_access_changes_invalidate_warm_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = LastGoodFileCache()
+    path = tmp_path / "data.json"
+    path.write_text(json.dumps({"v": 1}))
+    assert cache.read_json_mapping(path) == {"v": 1}
+
+    # ACL changes can alter access and ctime without changing the mode bits.
+    original = path.lstat()
+    ctime_ns = original.st_ctime_ns + 1
+    readable = False
+    real_lstat = Path.lstat
+    real_load_json = file_cache._load_json
+
+    def fake_lstat(self: Path) -> os.stat_result:
+        if self != path:
+            return real_lstat(self)
+        return _clone_stat(
+            original,
+            st_mtime=original.st_mtime,
+            st_mtime_ns=original.st_mtime_ns,
+            st_ctime_ns=ctime_ns,
+        )
+
+    def load_json(source: Path) -> object:
+        if source == path and not readable:
+            raise PermissionError(source)
+        return real_load_json(source)
+
+    monkeypatch.setattr(Path, "lstat", fake_lstat)
+    monkeypatch.setattr(file_cache, "_load_json", load_json)
+
+    assert cache.read_json_mapping(path) == {"v": 1}
+    assert cache.last_read_failed(path)
+    assert cache.last_read_was_stale(path)
+
+    ctime_ns += 1
+    readable = True
+    assert cache.read_json_mapping(path) == {"v": 1}
+    assert not cache.last_read_failed(path)
 
 
 def _pin_coarse_mtime(monkeypatch, path: Path, reference: os.stat_result) -> None:
@@ -298,6 +334,7 @@ def _pin_coarse_mtime(monkeypatch, path: Path, reference: os.stat_result) -> Non
                 result,
                 st_mtime=reference.st_mtime,
                 st_mtime_ns=reference.st_mtime_ns + 1_000_000,
+                st_ctime_ns=reference.st_ctime_ns,
             )
         return result
 
