@@ -1077,6 +1077,7 @@ class Collector:
         self._root_home = hermes_home
         self._host_rendezvous_path = host_rendezvous_path
         self._managed_config_path = managed_config_path
+        self._config_yaml_had_content = False
         self._hosted_rooms_saw_shared = False
         self._hosted_rooms_saw_primary = False
         self._file_cache = file_cache if file_cache is not None else LastGoodFileCache()
@@ -1128,6 +1129,7 @@ class Collector:
             | None
         ) = None
         self._available_tools_cache_value: tuple[int, list[str]] = (0, [])
+        self._gateway_last_good_state_path: Path | None = None
         # Once a gateway_state.json writer is observed dead, the unchanged file
         # cannot become authoritative merely because that numeric PID reappears.
         self._invalidated_gateway_state_signature: tuple[str, int, int] | None = None
@@ -1162,6 +1164,7 @@ class Collector:
         # state and the gateway ledgers so a pass snapshots the (large, WAL)
         # db only once.
         self._state_db_cache: tuple[_DbSourceSignature, _StateDbReadout] | None = None
+        self._authority_had_state_db = False
         # Consecutive passes each previously-read file has been found absent,
         # keyed by its label — see _present_or_confirmed_absent.
         self._absent_passes: dict[str, int] = {}
@@ -2324,8 +2327,6 @@ class Collector:
         override = (self._env.get("HERMES_MANAGED_DIR") or "").strip()
         if override and "\x00" not in override and Path(override).is_absolute():
             return Path(override) / "config.yaml"
-        if self._env.get("PYTEST_CURRENT_TEST"):
-            return None
         return Path("/etc/hermes/config.yaml")
 
     def _gateway_launch_home(self) -> tuple[Path, str]:
@@ -2375,13 +2376,13 @@ class Collector:
     def _collect_gateway(self) -> GatewayState:
         launch_home, launch_profile = self._gateway_launch_home()
         path = launch_home / "gateway_state.json"
-        last_gw = self._last_good_by_source.get("gateway")
-        had_gw = bool(last_gw is not None and (last_gw.state or last_gw.pid or last_gw.platforms))
+        had_gw = self._gateway_last_good_state_path == path
         if not self._present_or_confirmed_absent(
             path.name,
             path.is_symlink() or _exists_strict(path),
             had_last_good=had_gw,
         ):
+            self._gateway_last_good_state_path = None
             return GatewayState()
         if not _safe_child_path(path, self._paths.root_home):
             if had_gw:
@@ -2389,6 +2390,7 @@ class Collector:
             return GatewayState()
         data = self._read_json_reporting_stale(path)
         if not data:
+            self._gateway_last_good_state_path = None
             return GatewayState()
         state_signature = _file_signature(path)
         if (
@@ -2499,7 +2501,7 @@ class Collector:
             pid_exists=self._pid_exists,
             read_json=self._read_json_cached,
         )
-        return GatewayState(
+        state = GatewayState(
             code_sha=str(data.get("code_sha") or ""),
             code_version=str(data.get("code_version") or ""),
             config_fingerprint=config_generation.fingerprint,
@@ -2553,6 +2555,8 @@ class Collector:
             api_p95_ms=api_p95_ms,
             **update_markers,
         )
+        self._gateway_last_good_state_path = path
+        return state
 
     def _config_stale(
         self, gateway_state: JsonMapping, now: float, *, launch_home: Path | None = None
@@ -3356,12 +3360,10 @@ class Collector:
     def _with_authority(self, coord: SessionCoordinationState) -> SessionCoordinationState:
         """Unified gateway authority, workers & durable subagents from PROFILE ``state.db``
         plus stat-only entry count of PROFILE ``worker-outboxes/``."""
-        last = self._last_good_by_source.get("authority")
-        had_last_good = bool(last is not None and last.authority.present)
         readout = self._state_db_for(
             "authority",
             "state.db unified authority",
-            had_last_good=had_last_good,
+            had_last_good=self._authority_had_state_db,
         )
         outbox_dir = self._paths.profile_path("worker-outboxes")
         outbox_count = 0
@@ -3376,16 +3378,17 @@ class Collector:
                         continue
                     outbox_count += 1
         rows = readout.coordination if readout is not None else _SessionCoordinationRows()
-        if not rows.authority_present and outbox_count == 0:
-            return coord
-        return coord.model_copy(
-            update=_authority_fields(
-                rows,
-                now=self._clock(),
-                pid_exists=self._pid_exists,
-                worker_outbox_count=outbox_count,
+        if rows.authority_present or outbox_count:
+            coord = coord.model_copy(
+                update=_authority_fields(
+                    rows,
+                    now=self._clock(),
+                    pid_exists=self._pid_exists,
+                    worker_outbox_count=outbox_count,
+                )
             )
-        )
+        self._authority_had_state_db = readout is not None
+        return coord
 
     def _with_prompt_cache_routes(self, analytics: TokenAnalytics) -> TokenAnalytics:
         """Learned prompt-cache routes from PROFILE ``cache/prompt_cache_routes.json``."""
@@ -3756,8 +3759,7 @@ class Collector:
             # truncated or emptied write, not a real "no configuration": fail
             # the source so the last-good summary survives instead of blanking
             # the config panel (same guard shape as the kanban.db readers).
-            last = self._last_good_by_source.get("config")
-            if last is not None and last != ConfigSummary():
+            if self._config_yaml_had_content:
                 raise RuntimeError("config.yaml parsed empty")
             return ConfigSummary(
                 managed_config_present=managed_present,
@@ -3790,7 +3792,7 @@ class Collector:
             or dashboard_cfg.get("auth")
             or self._env.get("HERMES_DASHBOARD_AUTH_PROVIDER", "")
         )
-        return ConfigSummary(
+        summary = ConfigSummary(
             # Raw YAML may hold null or a wrong type for any of these keys; a
             # bare .get(key, default) would fail the whole config source.
             model=str(model_cfg.get("default") or ""),
@@ -3858,6 +3860,8 @@ class Collector:
             managed_locked_key_count=managed_locked,
             config_backend_remote=config_backend_remote,
         )
+        self._config_yaml_had_content = True
+        return summary
 
     def _with_config_profile_posture(self, current: ConfigSummary) -> ConfigSummary:
         """Profile-scoped security & developer-tooling markers (advisory banner, webapp sign-in, LSP bins)."""
