@@ -28,6 +28,7 @@ from hermesd.collect.common import (
     _path_resolves_under,
     _printable_capped,
     _read_text_capped,
+    _read_text_capped_strict,
     _safe_capped_file,
     _safe_child_path,
 )
@@ -208,7 +209,11 @@ def _read_package_manager(
     ``sandboxes/``, ``pastes/``, ``cache/scratch/.prune_stuck.json``, ``backups/*.incomplete.zip``."""
     facts_path = root_home / "tools" / "facts.json"
     facts_present = _safe_capped_file(facts_path, root_home) and _exists_strict(facts_path)
-    facts_count = len(read_json(facts_path)) if facts_present else 0
+    facts = read_json(facts_path) if facts_present else {}
+    packages = (
+        _as_dict(facts.get("packages")) if "schema" in facts or "packages" in facts else facts
+    )
+    facts_count = len(packages)
     corrupt_path = root_home / "tools" / "facts.corrupt"
     facts_corrupt = _safe_child_path(corrupt_path, root_home) and _exists_strict(corrupt_path)
 
@@ -270,17 +275,34 @@ def _read_package_manager(
             for entry in islice(entries, _SCAN_LIMIT):
                 if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
                     continue
-                if entry.name == "pending.json":
+                if (
+                    entry.name == "pending.json"
+                    or entry.name.startswith(".")
+                    or entry.name.endswith(".lock")
+                ):
                     continue
                 with contextlib.suppress(OSError):
                     pastes_bytes += entry.stat(follow_symlinks=False).st_size
                     pastes_count += 1
         pending_path = pastes_dir / "pending.json"
         if _safe_capped_file(pending_path, profile_home) and _exists_strict(pending_path):
-            pdata = read_json(pending_path)
-            pastes_pending = len(pdata)
-            for item in pdata.values():
-                exp = _coerce_float(_as_dict(item).get("expires_at"))
+            # Pending records contain deletion URLs. Keep only the aggregate.
+            pdata = json.loads(
+                _read_text_capped_strict(pending_path, profile_home).lstrip("\ufeff")
+            )
+            if isinstance(pdata, list):
+                pending_entries = [
+                    entry
+                    for entry in pdata
+                    if isinstance(entry, dict) and {"url", "expire_at"} <= entry.keys()
+                ]
+            elif isinstance(pdata, dict):
+                pending_entries = [entry for entry in pdata.values() if isinstance(entry, dict)]
+            else:
+                raise ValueError("invalid pending paste journal")
+            pastes_pending = len(pending_entries)
+            for item in pending_entries:
+                exp = _coerce_float(item.get("expire_at", item.get("expires_at")))
                 if exp > 0 and exp <= now:
                     pastes_expired += 1
 

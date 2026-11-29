@@ -30,6 +30,7 @@ from hermesd.collect.common import (
     _excerpt,
     _exists_strict,
     _mtime,
+    _open_regular_file,
     _path_resolves_under,
     _printable_capped,
     _read_text_capped,
@@ -47,6 +48,7 @@ _BOOTSTRAP_INSTALL_LIMIT = 32
 _BOOTSTRAP_FILE_LIMIT = 32
 _UPDATE_AVAILABLE_LIMIT = 64
 _OWED_LIMIT = 32
+_PLUGIN_LOCK_STAMP_MAX_BYTES = 64
 _LIVE_PENDING_STATUSES = frozenset({"pending", "queued", "claimed"})
 _LIVE_FAILED_STATUSES = frozenset({"failed", "ambiguous"})
 
@@ -425,11 +427,27 @@ def _read_update_runtime_markers(
     }
 
 
+def _plugin_lock_has_live_stamp(path: Path, root: Path, pid_exists: Callable[[int], bool]) -> bool:
+    """Check Agent's holder hint without acquiring the lock."""
+    if not _safe_child_path(path, root):
+        return False
+    with contextlib.suppress(OSError, UnicodeError), _open_regular_file(path) as handle:
+        raw = handle.read(_PLUGIN_LOCK_STAMP_MAX_BYTES + 1)
+        if len(raw) > _PLUGIN_LOCK_STAMP_MAX_BYTES:
+            return False
+        fields = raw.decode("utf-8-sig").split(maxsplit=1)
+        if fields:
+            pid = _coerce_pid(fields[0])
+            return pid > 0 and pid_exists(pid)
+    return False
+
+
 def _read_plugin_update_checks(
     profile_home: Path,
     *,
     now: float,
     read_json_list: Callable[[Path], JsonObjectList],
+    pid_exists: Callable[[int], bool],
 ) -> dict[str, Any]:
     """PROFILE ``plugin-update-checks/{last-run,results.json}`` and ``cache/plugin-update-locks/``."""
     checks_dir = profile_home / "plugin-update-checks"
@@ -450,9 +468,15 @@ def _read_plugin_update_checks(
                     if len(available) >= _UPDATE_AVAILABLE_LIMIT:
                         break
 
-    lock_count, _ = _stat_dir_count_and_oldest(
-        profile_home / "cache" / "plugin-update-locks", profile_home, now=now
-    )
+    locks_dir = profile_home / "cache" / "plugin-update-locks"
+    lock_count = 0
+    if _safe_child_path(locks_dir, profile_home) and locks_dir.is_dir():
+        with contextlib.suppress(OSError), os.scandir(locks_dir) as entries:
+            lock_count = sum(
+                entry.name.endswith(".lock")
+                and _plugin_lock_has_live_stamp(Path(entry.path), profile_home, pid_exists)
+                for entry in islice(entries, _SCAN_LIMIT)
+            )
     return {
         "plugin_update_check_age_seconds": check_age,
         "plugin_update_available_names": sorted(available),
@@ -463,6 +487,8 @@ def _read_plugin_update_checks(
 def _read_default_plugins_preflight(
     root_home: Path,
     read_json: Callable[[Path], JsonMapping],
+    *,
+    pid_exists: Callable[[int], bool],
 ) -> dict[str, Any]:
     """ROOT ``cache/default-plugins.{settled,lock,rerun,result-*.json}``."""
     cache_dir = root_home / "cache"
@@ -476,9 +502,9 @@ def _read_default_plugins_preflight(
     settled = _safe_child_path(cache_dir / "default-plugins.settled", root_home) and _exists_strict(
         cache_dir / "default-plugins.settled"
     )
-    lock_present = _safe_child_path(
-        cache_dir / "default-plugins.lock", root_home
-    ) and _exists_strict(cache_dir / "default-plugins.lock")
+    lock_present = _plugin_lock_has_live_stamp(
+        cache_dir / "default-plugins.lock", root_home, pid_exists
+    )
     rerun = _safe_child_path(cache_dir / "default-plugins.rerun", root_home) and _exists_strict(
         cache_dir / "default-plugins.rerun"
     )

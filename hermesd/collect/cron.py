@@ -1579,6 +1579,7 @@ def _recovery_ledger(
 
 _CRON_NOTEPAD_JOB_CAP_BYTES = 64 * 1024
 _CRON_DEPTH_SCAN_LIMIT = 500
+_CRON_DISPATCH_HOLD_MAX_AGE_SECONDS = 120.0
 
 
 def _cron_job_last_failure(job: dict[str, Any], *, now: float) -> tuple[str, float | None]:
@@ -1698,7 +1699,11 @@ def _read_cron_admissions(cron_dir: Path, root: Path, *, now: float) -> dict[str
                 status = str(data.get("status") or "").strip().lower()
                 receipt = _as_dict(data.get("receipt"))
                 outcome = str(receipt.get("outcome") or "").strip().lower()
-                if status in {"refused", "rejected"} or outcome in {"refused", "rejected"}:
+                if (
+                    "refusal" in data
+                    or status in {"refused", "rejected"}
+                    or outcome in {"refused", "rejected"}
+                ):
                     refused += 1
     return {
         "admission_count": total,
@@ -1726,17 +1731,19 @@ def _read_cron_cancels(cron_dir: Path, root: Path) -> int:
 def _read_cron_dispatch_held(
     cron_dir: Path, root: Path, *, now: float
 ) -> tuple[bool, float | None]:
-    """Read ``cron/dispatch_held.json`` (written while a draining gateway holds dispatch)."""
+    """Report a recent held tick. Agent retains the marker after dispatch resumes."""
     path = cron_dir / "dispatch_held.json"
     if not _safe_child_path(path, root) or not _exists_strict(path) or not path.is_file():
         return False, None
     raw = _read_text_capped(path, root)
-    if not raw:
-        return True, _age_seconds(_mtime(path), now)
-    with contextlib.suppress(json.JSONDecodeError, RecursionError):
+    try:
         data = json.loads(raw)
-        if isinstance(data, dict):
-            since = _coerce_float(data.get("since"))
-            if since > 0:
-                return True, _age_seconds(since, now)
-    return True, _age_seconds(_mtime(path), now)
+    except (ValueError, RecursionError):
+        return False, None
+    if not isinstance(data, dict):
+        return False, None
+    since = _coerce_float(data.get("since"))
+    last = _coerce_float(data.get("last"))
+    if 0 < since <= last <= now and now - last <= _CRON_DISPATCH_HOLD_MAX_AGE_SECONDS:
+        return True, _age_seconds(since, now)
+    return False, None

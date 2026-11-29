@@ -348,7 +348,6 @@ from hermesd.collect.sqlite_util import (
     _count_rows,
     _snapshot_wal_if_present,
     _table_count_or_zero,
-    _table_exists,
     clear_snapshot_cache,
 )
 from hermesd.collect.system import (
@@ -4003,6 +4002,7 @@ class Collector:
                 fire_error, fire_error_age = _cron_job_fire_error(j, now=now)
                 last_failure_detail, last_failure_age = _cron_job_last_failure(j, now=now)
                 effective_model, model_source = _cron_job_model(j, cfg)
+                unverified_deliveries = j.get("last_delivery_unverified")
                 jobs.append(
                     CronJob(
                         job_id=str(j.get("id") or ""),
@@ -4045,7 +4045,8 @@ class Collector:
                         last_failure_detail=last_failure_detail,
                         last_failure_age_seconds=last_failure_age,
                         unreachable_retry_count=_cron_job_unreachable_retry(j),
-                        last_delivery_unverified=_coerce_bool(j.get("last_delivery_unverified")),
+                        last_delivery_unverified=bool(_as_list(unverified_deliveries))
+                        or _coerce_bool(unverified_deliveries),
                         effective_model=effective_model,
                         model_source=model_source,
                         quota_hold_until=_cron_job_quota_hold(j, now=now),
@@ -4678,23 +4679,36 @@ class Collector:
             return operations
         with _connect_readonly_sqlite(db_path, protected_home=self._paths.root_home) as conn:
             conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
-            if _table_exists(conn, "responses") and _column_exists(conn, "responses", "id"):
-                response_count = _count_rows(
-                    conn, "SELECT COUNT(*) FROM responses WHERE id NOT LIKE 'idem:%'"
-                )
-                response_idem_count = _count_rows(
-                    conn, "SELECT COUNT(*) FROM responses WHERE id LIKE 'idem:%'"
-                )
+            response_id_column = next(
+                (
+                    column
+                    for column in ("response_id", "id")
+                    if _column_exists(conn, "responses", column)
+                ),
+                None,
+            )
+            if response_id_column is not None:
+                counts = conn.execute(
+                    f"SELECT SUM({response_id_column} NOT GLOB 'idem:*'), "
+                    f"SUM({response_id_column} GLOB 'idem:*') FROM responses"
+                ).fetchone()
+                response_count, response_idem_count = (int(count or 0) for count in counts)
             else:
                 response_count = _table_count_or_zero(conn, "responses")
                 response_idem_count = 0
+            if _column_exists(conn, "response_keys", "settled_at"):
+                unsettled_key_count = _count_rows(
+                    conn, "SELECT COUNT(*) FROM response_keys WHERE settled_at IS NULL"
+                )
+            else:
+                unsettled_key_count = _table_count_or_zero(conn, "response_keys")
             return operations.model_copy(
                 update={
                     "response_store_present": True,
                     "conversation_count": _table_count_or_zero(conn, "conversations"),
                     "response_count": response_count,
                     "response_idem_count": response_idem_count,
-                    "response_unsettled_key_count": _table_count_or_zero(conn, "response_keys"),
+                    "response_unsettled_key_count": unsettled_key_count,
                     "response_store_size_bytes": _file_size(db_path),
                 }
             )
@@ -5715,6 +5729,7 @@ class Collector:
                 self._paths.profile_path(),
                 now=self._clock(),
                 read_json_list=self._read_json_list_cached,
+                pid_exists=self._pid_exists,
             )
         )
 
@@ -5724,6 +5739,7 @@ class Collector:
             update=_read_default_plugins_preflight(
                 self._paths.shared_path(),
                 self._read_json_cached,
+                pid_exists=self._pid_exists,
             )
         )
 

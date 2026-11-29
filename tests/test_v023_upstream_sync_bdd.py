@@ -2129,7 +2129,7 @@ def test_bdd_p1_5_plugin_auto_update_default_plugins_and_desktop_plugin_halves(
     )
     locks_dir = hermes_home / "cache" / "plugin-update-locks"
     locks_dir.mkdir(parents=True)
-    (locks_dir / "my-plug.lock").write_text("1234", encoding="utf-8")
+    (locks_dir / "my-plug.lock").write_text(str(os.getpid()), encoding="utf-8")
 
     # default-plugins preflight
     cache_dir = hermes_home / "cache"
