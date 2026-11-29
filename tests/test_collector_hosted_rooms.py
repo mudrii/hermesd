@@ -1070,6 +1070,18 @@ def test_hosted_rooms_members_json_as_a_mapping_is_counted(hermes_home: Path):
     assert _collect(hermes_home).operations.hosted_rooms.rooms[0].member_count == 3
 
 
+def test_hosted_room_readout_retains_only_member_counts() -> None:
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        create_shared_state_db(conn)
+        insert_hosted_room(conn, "fixture", member_count=3)
+        raw = hosted_rooms_module._read_hosted_rooms_raw(conn)
+
+    assert raw is not None
+    assert raw.room_rows[0]["member_count"] == 3
+    assert "members_json" not in raw.room_rows[0]
+
+
 def test_hosted_rooms_table_without_a_room_id_fails_the_source(
     hermes_home: Path, shared_state_db: Path
 ):

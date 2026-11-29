@@ -165,12 +165,7 @@ def _read_hosted_rooms_raw(conn: sqlite3.Connection) -> _HostedRoomsRaw | None:
         selected = _select_columns(columns, _ROOM_COLUMNS)
         if "room_id" not in selected:
             raise sqlite3.OperationalError("hosted_rooms has no room_id column")
-        rows = _query_rows(
-            conn,
-            f"SELECT {', '.join(selected)} FROM hosted_rooms "
-            "ORDER BY COALESCE(updated_at, 0) DESC, room_id ASC LIMIT ?",
-            (MAX_HOSTED_ROOM_LIST + 1,),
-        )
+        rows = _read_room_rows(conn, selected)
         active_room_count = _count_rows(
             conn,
             "SELECT COUNT(*) FROM hosted_rooms "
@@ -469,12 +464,7 @@ def _room_fields(
         raise RuntimeError("hosted_rooms has no room_id column")
     where_clause = f" WHERE {excluded_where}" if excluded_where else ""
     and_clause = f" AND {excluded_where}" if excluded_where else ""
-    rows = _query_rows(
-        conn,
-        f"SELECT {', '.join(selected)} FROM hosted_rooms{where_clause} "
-        "ORDER BY COALESCE(updated_at, 0) DESC, room_id ASC LIMIT ?",
-        (MAX_HOSTED_ROOM_LIST + 1,),
-    )
+    rows = _read_room_rows(conn, selected, where_clause)
     return {
         # Upstream's active-room predicate is `disbanded_at IS NULL`
         # (gateway/hosted_rooms.py:867). Guard against SQLite TEXT-in-numeric
@@ -503,11 +493,25 @@ def _room_fields(
     }
 
 
+def _read_room_rows(
+    conn: sqlite3.Connection, columns: tuple[str, ...], where: str = ""
+) -> list[dict[str, Any]]:
+    rows = _query_rows(
+        conn,
+        f"SELECT {', '.join(columns)} FROM hosted_rooms{where} "
+        "ORDER BY COALESCE(updated_at, 0) DESC, room_id ASC LIMIT ?",
+        (MAX_HOSTED_ROOM_LIST + 1,),
+    )
+    for row in rows:
+        row["member_count"] = _member_count(row.pop("members_json", None))
+    return rows
+
+
 def _room_summary(row: dict[str, Any], *, now: float) -> HostedRoomSummary:
     return HostedRoomSummary(
         room_id=_printable_capped(row.get("room_id"), MAX_HOSTED_ROOM_TEXT_CHARS),
         name=_excerpt(row.get("name") or "", MAX_HOSTED_ROOM_TEXT_CHARS),
-        member_count=_member_count(row.get("members_json")),
+        member_count=_coerce_int(row.get("member_count")),
         authority_epoch=_coerce_int(row.get("authority_epoch")),
         next_seq=_coerce_int(row.get("next_seq")),
         event_bytes=_coerce_int(row.get("event_bytes")),
