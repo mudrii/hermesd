@@ -18,13 +18,17 @@ import sys
 import tomllib
 import zipfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from packaging.requirements import InvalidRequirement, Requirement
 
+if TYPE_CHECKING or not __package__:
+    from _requirement_markers import requires_named_extra
+else:
+    from ._requirement_markers import requires_named_extra
+
 # Runtime dependency names from [project.dependencies] (PEP 503-normalized).
 RUNTIME_DEPS = ("pydantic", "pyyaml", "rich")
-_QUOTED_LITERAL_RE = re.compile(r'"[^"]*"|\'[^\']*\'')
-_EXTRA_TOKEN_RE = re.compile(r"\bextra\b")
 
 
 def normalize(name: str) -> str:
@@ -67,11 +71,6 @@ def wheel_requires_dist(wheel_path: Path) -> list[str]:
     return [value.strip() for value in headers.get_all("Requires-Dist", [])]
 
 
-def _has_extra_marker(marker: str) -> bool:
-    unquoted = _QUOTED_LITERAL_RE.sub('""', marker)
-    return _EXTRA_TOKEN_RE.search(unquoted) is not None
-
-
 def _parse_requirement(requirement: str) -> Requirement:
     try:
         return Requirement(requirement)
@@ -88,7 +87,7 @@ def split_requirement(requirement: str) -> tuple[str, str] | None:
     """
     parsed = _parse_requirement(requirement)
     marker = str(parsed.marker) if parsed.marker is not None else ""
-    if marker and _has_extra_marker(marker):
+    if marker and requires_named_extra(marker):
         return None
     return normalize(parsed.name), str(parsed.specifier)
 

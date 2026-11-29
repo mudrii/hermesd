@@ -29,9 +29,13 @@ import tempfile
 from collections.abc import Iterator
 from importlib import metadata
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-_QUOTED_LITERAL_RE = re.compile(r'"[^"]*"|\'[^\']*\'')
-_EXTRA_TOKEN_RE = re.compile(r"\bextra\b")
+if TYPE_CHECKING or not __package__:
+    from _requirement_markers import requires_named_extra
+else:
+    from ._requirement_markers import requires_named_extra
+
 _EXACT_PIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\s*==\s*[A-Za-z0-9._+-]+$")
 
 REQUIRED_DIST_FILES = (
@@ -125,11 +129,8 @@ def _populated_wal_db(home: Path, *, populated: bool) -> Iterator[None]:
 
 
 def _is_extra_requirement(requirement: str) -> bool:
-    if ";" not in requirement:
-        return False
-    marker = requirement.split(";", 1)[1]
-    unquoted = _QUOTED_LITERAL_RE.sub('""', marker)
-    return _EXTRA_TOKEN_RE.search(unquoted) is not None
+    _, _, marker = requirement.partition(";")
+    return requires_named_extra(marker)
 
 
 def _is_exact_pin(requirement: str) -> bool:

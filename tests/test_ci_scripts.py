@@ -241,6 +241,41 @@ def test_requirement_marker_value_named_extra_is_not_treated_as_an_optional_extr
     )
 
 
+@pytest.mark.parametrize(
+    "marker",
+    [
+        'extra != "dev"',
+        'extra == ""',
+        'extra == "dev" or sys_platform == "linux"',
+        'extra == "dev" or (python_version >= "3.14" and sys_platform == "win32")',
+        '(extra == "dev" and python_version < "3.13") or sys_platform == "darwin"',
+    ],
+)
+def test_marker_exemptions_exclude_requirements_that_can_apply_without_an_extra(
+    marker: str,
+) -> None:
+    requirement = f"sample==1; {marker}"
+
+    assert check_wheel_pins.split_requirement(requirement) == ("sample", "==1")
+    assert not installed_smoke._is_extra_requirement(requirement)
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        '(extra == "dev" and python_version < "3.13") or ("docs" == extra)',
+        '(python_version < "3.13" or sys_platform == "linux") and extra == "dev"',
+    ],
+)
+def test_marker_exemptions_accept_conditions_that_always_require_a_named_extra(
+    marker: str,
+) -> None:
+    requirement = f"sample==1; {marker}"
+
+    assert check_wheel_pins.split_requirement(requirement) is None
+    assert installed_smoke._is_extra_requirement(requirement)
+
+
 def test_wheel_pin_gate_ignores_requires_dist_lines_in_readme_body(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -279,6 +314,7 @@ def test_wheel_pin_gate_rejects_runtime_markers_extras_and_conflicting_lock_entr
             "pydantic[email]==2.13.4",
             "pyyaml==6.0.3",
             'rich==14.3.3; sys_platform == "linux"',
+            'platform-parser>=1; extra == "dev" or sys_platform == "linux"',
         ],
     )
     monkeypatch.chdir(tmp_path)
@@ -287,6 +323,7 @@ def test_wheel_pin_gate_rejects_runtime_markers_extras_and_conflicting_lock_entr
     err = capsys.readouterr().err
     assert "must not carry extras" in err
     assert "must not have an environment marker" in err
+    assert "undeclared runtime dependencies in wheel: platform-parser" in err
 
     conflict_lock = tmp_path / "conflict.lock"
     conflict_lock.write_text(
