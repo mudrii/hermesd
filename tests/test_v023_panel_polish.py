@@ -206,9 +206,9 @@ def test_short_gateway_keeps_status_when_version_is_known(
     assert f"{label} · ⚠ config changed, restart needed" in output.getvalue()
 
 
-@pytest.mark.parametrize(("height", "hidden"), [(24, 5), (66, 4)])
+@pytest.mark.parametrize(("height", "overflow"), [(24, "· +4"), (66, "  +4 warnings")])
 def test_gateway_fits_priority_warnings_and_overflow_at_80_columns(
-    hermes_home: Path, height: int, hidden: int
+    hermes_home: Path, height: int, overflow: str
 ) -> None:
     state = DashboardState(
         gateway=GatewayState(
@@ -232,7 +232,8 @@ def test_gateway_fits_priority_warnings_and_overflow_at_80_columns(
     assert "Running" in output.getvalue()
     warning_line = next(line for line in output.getvalue().splitlines() if "config changed" in line)
     assert "config changed, restart needed" in warning_line
-    assert f"+{hidden} warnings" in warning_line
+    assert "previous OOM kill" in warning_line
+    assert warning_line.rstrip().endswith(overflow)
 
 
 def test_stopped_short_gateway_keeps_watchdog_with_other_warnings(hermes_home: Path) -> None:
@@ -252,6 +253,38 @@ def test_stopped_short_gateway_keeps_watchdog_with_other_warnings(hermes_home: P
     assert "Stopped · ⚠ watchdog exit · ⚠ config changed, restart needed · +1 warning" in (
         output.getvalue()
     )
+
+
+@pytest.mark.parametrize(
+    ("width", "running", "expected"),
+    [
+        (40, False, "Stopped · ⚠ watchdog exit · +6"),
+        (52, True, "Running · ⚠ config changed, restart needed · +5"),
+    ],
+)
+def test_narrow_gateway_uses_a_shorter_overflow_count_to_keep_priority_warning(
+    hermes_home: Path, width: int, running: bool, expected: str
+) -> None:
+    state = DashboardState(
+        gateway=GatewayState(
+            running=running,
+            pid=123 if running else 0,
+            watchdog_exit_reason="" if running else "loop_liveness_watchdog",
+            config_stale=True,
+            prior_oom_kill_seen=True,
+            update_receipt_unfinished=True,
+            runtime_code_skew=True,
+            bootstrap_failed_count=1,
+            paused_gateways_orphaned_count=1,
+        )
+    )
+    output = StringIO()
+    console = Console(file=output, width=width, height=24, force_terminal=False)
+    with closing(DashboardApp(hermes_home)) as app:
+        app._set_state(state)
+        console.print(app._build_layout(console))
+
+    assert expected in output.getvalue()
 
 
 @pytest.mark.parametrize("width", [40, 80])

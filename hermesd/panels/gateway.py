@@ -133,7 +133,10 @@ class _CompactGatewayBody:
         for visible in range(min(limit, count), 0, -1):
             line = prefix + separator.join(self.warnings[:visible])
             if hidden := count - visible:
-                line += f"{separator}+{hidden} warning{'s' if hidden != 1 else ''}"
+                line += f"{separator}+{hidden}"
+                expanded = f"{line} warning{'s' if hidden != 1 else ''}"
+                if cell_len(expanded) <= width:
+                    return expanded
             if cell_len(line) <= width:
                 return line
         return f"{prefix}⚠{count}"
