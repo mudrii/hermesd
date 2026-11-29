@@ -192,6 +192,9 @@ def test_profile_model_cache_counts_match_each_producer_shape(hermes_home: Path)
     }
     for name, data in fixtures.items():
         (cache / name).write_text(json.dumps(data))
+    (hermes_home / "ollama_cloud_models_cache.json").write_text(
+        json.dumps({"models": ["model-a", "model-b", "model-c"], "cached_at": 1800000000})
+    )
 
     collector = Collector(hermes_home)
     try:
@@ -207,6 +210,7 @@ def test_profile_model_cache_counts_match_each_producer_shape(hermes_home: Path)
         "endpoint_model_metadata.json": (1, 2),
         "image_token_costs.json": (0, 2),
         "nous_recommended_cache.json": (1, 3),
+        "ollama_cloud_models_cache.json": (1, 3),
     }
     assert "sensitive-endpoint" not in state.model_dump_json()
     console = Console(record=True, width=160)

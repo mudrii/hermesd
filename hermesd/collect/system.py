@@ -57,6 +57,7 @@ _LSTART_FORMAT = "%a %b %d %H:%M:%S %Y"
 # as "unobserved" and falls back to ps.
 _KINFO_PROC_SIZE = 648
 _CTL_KERN, _KERN_PROC, _KERN_PROC_PID = 1, 14, 1
+_KERN_BOOTTIME = 21
 _TIMEVAL = struct.Struct("=qi")
 
 
@@ -170,6 +171,23 @@ def _darwin_libc() -> ctypes.CDLL | None:
         return libc
     except (OSError, AttributeError):
         return None
+
+
+def _darwin_boot_epoch() -> float | None:
+    """Current macOS boot time from the kernel, including clock adjustments."""
+    if sys.platform != "darwin" or (libc := _darwin_libc()) is None:
+        return None
+    mib = (ctypes.c_int * 2)(_CTL_KERN, _KERN_BOOTTIME)
+    buffer = ctypes.create_string_buffer(16)
+    size = ctypes.c_size_t(len(buffer))
+    if libc.sysctl(mib, 2, buffer, ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
+        return None
+    if size.value < _TIMEVAL.size:
+        return None
+    seconds, micros = _TIMEVAL.unpack_from(buffer.raw)
+    if seconds > 0 and 0 <= micros < 1_000_000:
+        return float(seconds) + float(micros) / 1_000_000
+    return None
 
 
 def _darwin_start_times(pids: Sequence[int]) -> dict[int, float | None]:

@@ -159,3 +159,30 @@ def test_torn_gateway_connection_registry_keeps_last_good_without_freezing_relay
         assert absent.operations.fleet_relay.connections_present is False
     finally:
         collector.close()
+
+
+def test_desktop_safe_storage_envelope_is_unset_for_agent(hermes_home: Path) -> None:
+    store = hermes_home / "gateway-connections.json"
+    store.write_text(
+        json.dumps(
+            {
+                "connections": [
+                    {"id": "desktop", "token": {"encoding": "safeStorage", "value": "sealed"}},
+                    {"id": "plain", "token": {"encoding": "plain", "value": "sample-secret"}},
+                    {"id": "legacy", "token": "sample-legacy"},
+                ]
+            }
+        )
+    )
+    collector = Collector(hermes_home)
+    try:
+        state = collector.collect()
+        connections = state.operations.fleet_relay.connections
+        assert {entry.id: entry.token_set for entry in connections} == {
+            "desktop": False,
+            "plain": True,
+            "legacy": True,
+        }
+        assert "sample-secret" not in state.model_dump_json()
+    finally:
+        collector.close()

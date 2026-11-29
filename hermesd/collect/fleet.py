@@ -73,7 +73,7 @@ _LIVE_KNOWN_STATUSES = _LIVE_PENDING_STATUSES | _LIVE_FAILED_STATUSES | {"settle
 def _token_is_set(raw: object) -> bool:
     if isinstance(raw, str):
         return bool(raw.strip())
-    if isinstance(raw, dict):
+    if isinstance(raw, dict) and raw.get("encoding") != "safeStorage":
         val = raw.get("value")
         return isinstance(val, str) and bool(val.strip())
     return False

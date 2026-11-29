@@ -23,6 +23,8 @@ _MACHINE = "host:fixture:boot:100"
     ("machine", "age", "observed", "exists", "held"),
     [
         (_MACHINE, 3601, _START, True, True),
+        (_MACHINE, 3601, _START - 1, True, True),
+        (_MACHINE, 10, _START - 3, True, False),
         (_MACHINE, 10, _START + 0.02, True, False),
         (_MACHINE, 10, None, False, False),
         (_MACHINE, 10, None, True, True),
@@ -75,3 +77,12 @@ def test_curator_claim_uses_process_identity_before_the_freshness_window(
     if machine != _MACHINE:
         assert _PID not in queried_pids
         assert _PID not in queried_starts
+
+
+def test_macos_curator_machine_rereads_the_boot_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    boot_times = iter((100.0, 102.0))
+    monkeypatch.setattr(curator, "_current_instantiation_epoch", lambda: "")
+    monkeypatch.setattr(curator, "_darwin_boot_epoch", lambda: next(boot_times))
+    monkeypatch.setattr(curator.socket, "gethostname", lambda: "fixture")
+    assert curator._curator_machine() == "host:fixture:boot:100"
+    assert curator._curator_machine() == "host:fixture:boot:102"

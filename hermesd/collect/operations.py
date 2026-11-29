@@ -1304,6 +1304,11 @@ def _model_cache_counts(data: dict[str, Any], *, cache_name: str) -> tuple[int, 
     if cache_name == "image_token_costs.json":
         # The keys are model@host measurements. There are no provider records.
         return 0, sum(isinstance(cost, int) and 64 <= cost <= 32_768 for cost in data.values())
+    if cache_name == "ollama_cloud_models_cache.json":
+        model_count = sum(
+            isinstance(model, str) and bool(model.strip()) for model in _as_list(data.get("models"))
+        )
+        return int(model_count > 0), model_count
     if cache_name == "model_catalog.json" and "providers" in data:
         data = _as_dict(data.get("providers"))
 
@@ -1333,7 +1338,6 @@ def _model_cache_counts(data: dict[str, Any], *, cache_name: str) -> tuple[int, 
     if cache_name in {
         "models_dev_cache.json",
         "provider_models_cache.json",
-        "ollama_cloud_models_cache.json",
     }:
         provider_count = len(data)
     return provider_count, model_count

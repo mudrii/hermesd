@@ -293,7 +293,7 @@ class DashboardApp:
         # is merely unwinding cannot be dropped.
         self._message_search_active = False
         self._closed = threading.Event()
-        self._console = Console(force_terminal=not no_color, no_color=no_color)
+        self._console = Console(force_terminal=None if no_color else True, no_color=no_color)
 
     def run(self) -> None:
         self._stop_requested.clear()

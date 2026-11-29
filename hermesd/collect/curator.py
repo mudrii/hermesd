@@ -16,12 +16,8 @@ from __future__ import annotations
 import contextlib
 import json
 import math
-import re
 import socket
-import subprocess
-import sys
 from collections.abc import Callable, Sequence
-from functools import cache
 from typing import Any
 
 from hermesd.collect.common import (
@@ -34,7 +30,12 @@ from hermesd.collect.common import (
     _printable_capped,
 )
 from hermesd.collect.gateway import _current_instantiation_epoch
-from hermesd.collect.system import _EPOCH_CENTISECONDS_FLOOR, _fingerprint_start_epoch
+from hermesd.collect.system import (
+    _EPOCH_CENTISECONDS_FLOOR,
+    _PROCESS_START_TOLERANCE_SECONDS,
+    _darwin_boot_epoch,
+    _fingerprint_start_epoch,
+)
 from hermesd.models import CuratorLedgerAction, CuratorRun, SkillCurationWindow
 
 
@@ -124,24 +125,13 @@ def _claim_pid(text: str) -> int | None:
     return _claim_owner(text)[0]
 
 
-@cache
 def _curator_machine() -> str:
     """Reproduce Agent's machine and boot identity without depending on psutil."""
     epoch = _current_instantiation_epoch()
-    if epoch or sys.platform != "darwin":
+    if epoch:
         return epoch
-    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-        boot = subprocess.run(
-            ["/usr/sbin/sysctl", "-n", "kern.boottime"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=0.5,
-        )
-        match = re.search(r"\bsec\s*=\s*(\d+)", boot.stdout)
-        if boot.returncode == 0 and match:
-            return f"host:{socket.gethostname()}:boot:{match[1]}"
+    if (boot := _darwin_boot_epoch()) is not None:
+        return f"host:{socket.gethostname()}:boot:{int(boot)}"
     return ""
 
 
@@ -168,8 +158,12 @@ def _read_run_claim(
     if not pid_exists(pid):
         return pid, False
     observed = process_start_times((pid,)).get(pid)
-    if observed is None:
+    if observed is None or not math.isfinite(observed):
         return pid, fresh
+    # The ps fallback reports whole seconds, so it cannot support the same
+    # centisecond comparison as a native start-time sample.
+    if observed % 1 == 0:
+        return pid, abs(observed - expected) <= _PROCESS_START_TOLERANCE_SECONDS
     if start >= _EPOCH_CENTISECONDS_FLOOR:
         return pid, round(observed * 100) == start
     return pid, observed == expected
