@@ -117,6 +117,61 @@ def test_oversized_run_retention_set_counts_every_expired_row(hermes_home: Path)
         assert collector.collect().operations.api_runs.retention_expired_count == 4097
 
 
+@pytest.mark.parametrize("oversized", [False, True])
+def test_failed_api_run_read_refreshes_last_good_deadlines_and_owners(
+    hermes_home: Path, oversized: bool
+) -> None:
+    path = hermes_home / "runs_idempotency.db"
+    with closing(sqlite3.connect(path)) as writer, writer:
+        create_runs_db(writer)
+        insert_reservation(
+            writer,
+            "owned",
+            owner_pid=42,
+            owner_started=int(_NOW - 10) * 100,
+            retention_until=_NOW + 30,
+        )
+        if oversized:
+            for index in range(4096):
+                insert_reservation(
+                    writer,
+                    f"older-{index}",
+                    idempotency_key=str(index),
+                    updated_at=_NOW - 121,
+                    retention_until=_NOW + 300,
+                )
+
+    now = _NOW
+    live = {42}
+    with closing(
+        Collector(
+            hermes_home,
+            clock=lambda: now,
+            pid_exists=live.__contains__,
+            process_start_times=lambda pids: dict.fromkeys(pids, _NOW - 10),
+        )
+    ) as collector:
+        first = collector.collect().operations.api_runs
+        assert first.reservations[0].owner_alive
+        assert first.reservations[0].retention_remaining_seconds == 30
+        assert first.retention_expired_count == 0
+
+        path.write_bytes(b"invalid database")
+        now += 90
+        live.clear()
+        state = collector.collect()
+
+    assert "api_runs" in state.health.failed_sources
+    runs = state.operations.api_runs
+    assert runs.reservation_count == first.reservation_count
+    assert runs.reservations[0].run_id == "owned"
+    assert not runs.reservations[0].owner_alive
+    assert runs.reservations[0].retention_remaining_seconds == -60
+    assert runs.newest_age_seconds == first.newest_age_seconds + 90
+    # An oversized retention set preserves its last exact aggregate.
+    assert runs.retention_expired_count == (0 if oversized else 1)
+
+
 def test_legacy_text_retention_preserves_sqlite_comparison(hermes_home: Path) -> None:
     path = hermes_home / "runs_idempotency.db"
     with closing(sqlite3.connect(path)) as writer, writer:

@@ -746,7 +746,6 @@ _DB_RECOVERY_FIELDS = ("db_recovery",)
 # Same shape for the two coordination databases: each source owns one nested
 # field, so a corrupt shared-state.db or runs_idempotency.db degrades only itself.
 _HOSTED_ROOM_FIELDS = ("hosted_rooms",)
-_API_RUN_FIELDS = ("api_runs",)
 _KANBAN_ARTIFACT_FIELDS = ("task_log_count", "task_log_bytes", "dispatcher_lock_present")
 # Fields the kanban_notify source owns on KanbanState, used to restore just
 # that source's values from the last good state when it fails.
@@ -1365,7 +1364,7 @@ class Collector:
         # signature, so an idle store is not re-queried every refresh.
         self._shared_metrics_cache: tuple[_DbSourceSignature, dict[str, Any]] | None = None
         self._sqlite_summary_cache: dict[Path, tuple[_DbSourceSignature, dict[str, Any]]] = {}
-        self._api_run_cache: tuple[_DbSourceSignature, _ApiRunReadout] | None = None
+        self._api_run_cache: tuple[_DbSourceSignature | None, _ApiRunReadout] | None = None
         self._cron_delivery_cache: tuple[_DbSourceSignature, _CronDeliveryReadout] | None = None
         self._process_receipt_cache: ProcessReceiptCache = {}
         self._plugin_catalog_cache: (
@@ -1979,9 +1978,7 @@ class Collector:
                 "api_runs",
                 lambda: self._with_api_runs(results["operations"]),
                 lambda: results["operations"],
-                fallback=lambda: self._last_source_fields(
-                    "api_runs", results["operations"], _API_RUN_FIELDS
-                ),
+                fallback=lambda: self._last_api_runs(results["operations"]),
             ),
             # Seventh writer of `operations`: process receipts live under the
             # profile's logs/, upstream's own location, so a vanished receipt
@@ -5842,15 +5839,30 @@ class Collector:
         now = self._clock()
         cached = self._api_run_cache
         if cached is not None and cached[0] == signature:
-            return operations.model_copy(
-                update={"api_runs": cached[1].at(now, self._pid_exists, self._process_start_times)}
+            readout = cached[1]
+        else:
+            with _connect_readonly_sqlite(db_path, protected_home=self._paths.root_home) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+                readout = _read_api_run_readout(conn, now=now, db_size_bytes=_file_size(db_path))
+            # Even when a fresh read is required next time, preserve this bounded
+            # readout so ages and process liveness can advance during a read error.
+            reusable = (
+                readout.retention_epochs is not None
+                and _read_db_source_signature(db_path) == signature
             )
-        with _connect_readonly_sqlite(db_path, protected_home=self._paths.root_home) as conn:
-            conn.row_factory = sqlite3.Row
-            conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
-            readout = _read_api_run_readout(conn, now=now, db_size_bytes=_file_size(db_path))
-        if readout.retention_epochs is not None and _read_db_source_signature(db_path) == signature:
-            self._api_run_cache = (signature, readout)
+            self._api_run_cache = (signature if reusable else None, readout)
+        return self._project_api_runs(operations, readout, now)
+
+    def _last_api_runs(self, operations: OperationsState) -> OperationsState:
+        cached = self._api_run_cache
+        if cached is None:
+            return operations
+        return self._project_api_runs(operations, cached[1], self._clock())
+
+    def _project_api_runs(
+        self, operations: OperationsState, readout: _ApiRunReadout, now: float
+    ) -> OperationsState:
         return operations.model_copy(
             update={"api_runs": readout.at(now, self._pid_exists, self._process_start_times)}
         )
