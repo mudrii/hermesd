@@ -200,6 +200,7 @@ from hermesd.collect.hosted_rooms import (
     _read_handoff_room_ids,
     _read_hosted_rooms,
     _read_hosted_rooms_raw,
+    _read_standalone_room_ids,
 )
 from hermesd.collect.integrations import (
     PAIRING_SUFFIXES,
@@ -926,6 +927,13 @@ class _ActiveSurfaceReadout:
     total_count: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class _StandaloneRoomsReadout:
+    rooms: HostedRoomState
+    handed_off: frozenset[str]
+    standalone: frozenset[str] | None
+
+
 _EMPTY_ACTIVE_SURFACE_READOUT = _ActiveSurfaceReadout()
 
 
@@ -1160,9 +1168,10 @@ class Collector:
         self._installed_git_probe: tuple[tuple[str, int, int], float, tuple[str, str]] | None = None
         self._managed_config_path = managed_config_path
         self._config_yaml_had_content = False
-        self._hosted_rooms_saw_shared = False
-        self._hosted_rooms_saw_primary = False
-        self._hosted_rooms_saw_imported = False
+        self._hosted_rooms_primary: _HostedRoomsRaw | None = None
+        self._hosted_rooms_shared: _StandaloneRoomsReadout | None = None
+        self._hosted_rooms_imported: tuple[frozenset[str], HostedRoomState | None] | None = None
+        self._hosted_rooms_default_projection: HostedRoomState | None = None
         self._file_cache = file_cache if file_cache is not None else LastGoodFileCache()
         self._log_cache: dict[str, list[LogLine]] = {}
         self._pid_exists = pid_exists or _pid_exists
@@ -1849,13 +1858,11 @@ class Collector:
                     "db_recovery", results["operations"], _DB_RECOVERY_FIELDS
                 ),
             ),
-            # Fifth writer of `operations`: hosted-room coordination lives in its
-            # own ROOT-scoped database, so a corrupt shared-state.db must not take
-            # the rest of the panel's last-good values with it.
+            # Fifth writer of `operations`: the room stores refresh independently.
             _SourceSpec(
                 "operations",
                 "hosted_rooms",
-                lambda: self._with_hosted_rooms(results["operations"]),
+                lambda: self._with_hosted_rooms(results["operations"], health),
                 lambda: results["operations"],
                 fallback=lambda: self._last_source_fields(
                     "hosted_rooms", results["operations"], _HOSTED_ROOM_FIELDS
@@ -5533,72 +5540,116 @@ class Collector:
             }
         )
 
-    def _with_hosted_rooms(self, operations: OperationsState) -> OperationsState:
+    def _with_hosted_rooms(
+        self, operations: OperationsState, health: _CollectionHealth
+    ) -> OperationsState:
         """Read selected-profile, shared standalone, and default-imported rooms."""
         now = self._clock()
         profile_db = self._paths.profile_path("state.db")
         root_db = self._paths.shared_path("state.db")
-        readout = self._state_db_for(
-            "hosted_rooms_state_db",
-            profile_db.name,
-            had_last_good=self._hosted_rooms_saw_primary,
-        )
+        errors: list[str] = []
+        primary_fresh = True
+        try:
+            readout = self._state_db_for(
+                "hosted_rooms_state_db",
+                "profile hosted rooms state.db",
+                had_last_good=self._hosted_rooms_primary is not None,
+            )
+            self._hosted_rooms_primary = readout.hosted_rooms if readout is not None else None
+        except (OSError, sqlite3.Error, RuntimeError) as exc:
+            primary_fresh = False
+            errors.append(f"profile state.db: {_safe_exception_text(exc)}")
         primary = (
-            _hosted_rooms_from_raw(readout.hosted_rooms, now=now)
-            if readout is not None and readout.hosted_rooms is not None
+            _hosted_rooms_from_raw(self._hosted_rooms_primary, now=now)
+            if self._hosted_rooms_primary is not None
             else None
         )
 
-        shared_db = self._paths.shared_path("shared-state.db")
-        shared_present = _exists_strict(shared_db)
-        standalone = None
-        handed_off = frozenset[str]()
-        if self._present_or_confirmed_absent(
-            shared_db.name,
-            shared_present,
-            had_last_good=self._hosted_rooms_saw_shared,
-        ):
-            if shared_db.is_symlink() or not _path_resolves_under(shared_db, self._paths.root_home):
-                if self._hosted_rooms_saw_shared:
-                    raise RuntimeError("shared-state.db replaced by unsafe path")
-            else:
-                with _connect_readonly_sqlite(
-                    shared_db, protected_home=self._paths.root_home
-                ) as conn:
-                    conn.row_factory = sqlite3.Row
-                    conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
-                    standalone = _read_hosted_rooms(
-                        conn,
-                        now=now,
-                        db_size_bytes=_file_size(shared_db),
-                        exclude_handoffs=True,
-                    )
-                    if profile_db != root_db:
-                        handed_off = _read_handoff_room_ids(conn)
+        shared_fresh = True
+        try:
+            self._hosted_rooms_shared = self._read_standalone_hosted_rooms(
+                self._paths.shared_path("shared-state.db"),
+                now=now,
+                include_standalone_ids=profile_db == root_db,
+            )
+        except (OSError, sqlite3.Error, RuntimeError) as exc:
+            shared_fresh = False
+            errors.append(f"shared-state.db: {_safe_exception_text(exc)}")
+        shared = self._hosted_rooms_shared
+        standalone = shared.rooms if shared is not None else None
 
-        imported = (
-            self._read_imported_hosted_rooms(root_db, handed_off, now=now) if handed_off else None
-        )
-        self._hosted_rooms_saw_primary = primary is not None
-        self._hosted_rooms_saw_shared = standalone is not None
-        self._hosted_rooms_saw_imported = imported is not None
+        imported = None
+        if profile_db == root_db:
+            if not shared_fresh and shared is not None and shared.standalone is None:
+                primary = self._hosted_rooms_default_projection
+            elif not shared_fresh and shared is not None and (standalone_ids := shared.standalone):
+                # Keep counting the cached standalone copy of a moving room
+                # until we can read the shared DB's new handoff evidence.
+                if primary_fresh and primary is not None:
+                    try:
+                        self._hosted_rooms_default_projection = self._db.run_readout(
+                            lambda conn: _read_hosted_rooms(
+                                conn, now=now, db_size_bytes=0, exclude_room_ids=standalone_ids
+                            )
+                        )
+                    except (OSError, sqlite3.Error, RuntimeError) as exc:
+                        errors.append(f"handoff projection: {_safe_exception_text(exc)}")
+                if primary is not None:
+                    primary = self._hosted_rooms_default_projection
+            self._hosted_rooms_default_projection = primary
+        elif shared is not None and shared.handed_off:
+            handed_off = shared.handed_off
+            try:
+                imported = self._read_imported_hosted_rooms(root_db, handed_off, now=now)
+                self._hosted_rooms_imported = (handed_off, imported)
+            except (OSError, sqlite3.Error, RuntimeError) as exc:
+                errors.append(f"default state.db: {_safe_exception_text(exc)}")
+                prior = self._hosted_rooms_imported
+                if prior is not None and prior[0] <= handed_off:
+                    imported = prior[1]
+        else:
+            self._hosted_rooms_imported = None
 
+        if errors:
+            health.mark_failed("hosted_rooms", "; ".join(errors))
         rooms = _merge_hosted_rooms(primary, standalone)
         return operations.model_copy(update={"hosted_rooms": _merge_hosted_rooms(rooms, imported)})
+
+    def _read_standalone_hosted_rooms(
+        self, db_path: Path, *, now: float, include_standalone_ids: bool
+    ) -> _StandaloneRoomsReadout | None:
+        if not self._present_or_confirmed_absent(
+            db_path.name,
+            db_path.is_symlink() or _exists_strict(db_path),
+            had_last_good=self._hosted_rooms_shared is not None,
+        ):
+            return None
+        if db_path.is_symlink() or not _path_resolves_under(db_path, self._paths.root_home):
+            raise RuntimeError("shared-state.db replaced by unsafe path")
+        with _connect_readonly_sqlite(db_path, protected_home=self._paths.root_home) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+            rooms = _read_hosted_rooms(
+                conn, now=now, db_size_bytes=_file_size(db_path), exclude_handoffs=True
+            )
+            return _StandaloneRoomsReadout(
+                rooms,
+                frozenset() if include_standalone_ids else _read_handoff_room_ids(conn),
+                _read_standalone_room_ids(conn) if include_standalone_ids else frozenset(),
+            )
 
     def _read_imported_hosted_rooms(
         self, root_db: Path, room_ids: frozenset[str], *, now: float
     ) -> HostedRoomState | None:
         if not self._present_or_confirmed_absent(
             "default hosted rooms state.db",
-            _exists_strict(root_db),
-            had_last_good=self._hosted_rooms_saw_imported,
+            root_db.is_symlink() or _exists_strict(root_db),
+            had_last_good=self._hosted_rooms_imported is not None
+            and self._hosted_rooms_imported[1] is not None,
         ):
             return None
         if root_db.is_symlink() or not _path_resolves_under(root_db, self._paths.root_home):
-            if self._hosted_rooms_saw_imported:
-                raise RuntimeError("default hosted rooms state.db replaced by unsafe path")
-            return None
+            raise RuntimeError("default hosted rooms state.db replaced by unsafe path")
         with _connect_readonly_sqlite(root_db, protected_home=self._paths.root_home) as conn:
             conn.row_factory = sqlite3.Row
             return _read_hosted_rooms(conn, now=now, db_size_bytes=0, imported_room_ids=room_ids)

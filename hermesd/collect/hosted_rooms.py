@@ -14,9 +14,8 @@ does leave the file: counts, ``room_id``, ``name``, timestamps, epochs,
 revisions, ``event_bytes``, the length of ``members_json`` (never its contents),
 and a histogram over the closed ``kind`` vocabulary.
 
-Every list here is bounded, every count is a whole-table aggregate, and read
-errors propagate so the ``hosted_rooms`` source falls back to its last-good
-value instead of reporting a false zero.
+Display lists are bounded, counts are whole-table aggregates, and read errors
+propagate so a failed store keeps its last-good metadata.
 """
 
 from __future__ import annotations
@@ -81,6 +80,9 @@ _ROOM_COLUMNS = (
 
 _PEER_EXPIRY_ROW_LIMIT = 10_000
 _WORK_RECORD_TYPES = ("source", "target", "pending", "invalid")
+# Upstream allows 256 active rooms, 512 tombstones, and 128 characters per ID.
+_STANDALONE_ROOM_ID_LIMIT = 1024
+_STANDALONE_ROOM_ID_BYTES_LIMIT = 512
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,6 +308,7 @@ def _read_hosted_rooms(
     db_size_bytes: int,
     exclude_handoffs: bool = False,
     imported_room_ids: frozenset[str] | None = None,
+    exclude_room_ids: frozenset[str] = frozenset(),
 ) -> HostedRoomState:
     """Every hosted-room number hermesd is allowed to know, from one open."""
     room_filter = _RoomFilter()
@@ -318,6 +321,11 @@ def _read_hosted_rooms(
         room_filter = _RoomFilter("is_imported_room(room_id)", imported_only=True)
     elif exclude_handoffs and (handoffs := _handoff_room_selection(conn)):
         room_filter = _RoomFilter(f"(room_id IS NULL OR room_id NOT IN ({handoffs}))")
+    elif exclude_room_ids:
+        conn.create_function(
+            "is_standalone_room", 1, exclude_room_ids.__contains__, deterministic=True
+        )
+        room_filter = _RoomFilter("NOT is_standalone_room(room_id)")
     return HostedRoomState(
         db_present=True,
         db_size_bytes=db_size_bytes,
@@ -455,6 +463,22 @@ def _read_handoff_room_ids(conn: sqlite3.Connection) -> frozenset[str]:
     if not sql:
         return frozenset()
     return frozenset(room_id for (room_id,) in conn.execute(sql) if isinstance(room_id, str))
+
+
+def _read_standalone_room_ids(conn: sqlite3.Connection) -> frozenset[str] | None:
+    """Return all standalone IDs or None when their projection cannot be bounded."""
+    if not _table_exists(conn, "hosted_rooms"):
+        return frozenset()
+    handoffs = _handoff_room_selection(conn)
+    where = _room_where(f"(room_id IS NULL OR room_id NOT IN ({handoffs}))" if handoffs else "")
+    rows = conn.execute(
+        "SELECT CASE WHEN typeof(room_id) = 'text' AND length(CAST(room_id AS BLOB)) <= ? "
+        f"THEN room_id END FROM hosted_rooms{where} LIMIT ?",
+        (_STANDALONE_ROOM_ID_BYTES_LIMIT, _STANDALONE_ROOM_ID_LIMIT + 1),
+    ).fetchall()
+    if len(rows) > _STANDALONE_ROOM_ID_LIMIT or any(row[0] is None for row in rows):
+        return None
+    return frozenset(room_id for (room_id,) in rows)
 
 
 def _room_fields(
