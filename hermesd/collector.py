@@ -1223,6 +1223,7 @@ class Collector:
     ):
         # File readers and open databases must share the same home for this
         # Collector's lifetime, even if the caller later retargets an alias.
+        self._configured_home = hermes_home.absolute()
         with contextlib.suppress(OSError):
             hermes_home = _resolve_path_or_oserror(hermes_home)
         self._host_rendezvous_path = host_rendezvous_path
@@ -6842,8 +6843,13 @@ class Collector:
         return current.model_copy(update={"rate_limit_holds": holds})
 
     def _with_shell_hook_allowlist(self, current: IntegrationsState) -> IntegrationsState:
+        profile_alias = self._configured_home
+        if self._paths.profile_name is not None:
+            profile_alias = profile_alias / "profiles" / self._paths.profile_name
         allow_present, allow_count, allow_drift = _read_shell_hooks_allowlist(
-            self._paths.profile_path("shell-hooks-allowlist.json"), self._paths.profile_home
+            self._paths.profile_path("shell-hooks-allowlist.json"),
+            self._paths.profile_home,
+            profile_alias=profile_alias,
         )
         return current.model_copy(
             update={

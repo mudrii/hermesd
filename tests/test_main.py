@@ -407,7 +407,7 @@ def test_main_closes_snapshot_app_when_file_write_fails(
 
     class FakeApp:
         def __init__(self, **kwargs):
-            pass
+            self.root_home = kwargs["hermes_home"].resolve()
 
         def render_snapshot_text(self, panel_num=None):
             return "snapshot"
@@ -1131,7 +1131,7 @@ def test_main_rechecks_snapshot_path_after_render(
 
     class FakeApp:
         def __init__(self, **kwargs):
-            pass
+            self.root_home = kwargs["hermes_home"].resolve()
 
         def render_snapshot_text(self, panel_num=None):
             tunnel.rmdir()

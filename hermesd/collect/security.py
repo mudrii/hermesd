@@ -150,7 +150,9 @@ def _read_security_json(
     return data
 
 
-def _read_shell_hooks_allowlist(path: Path, profile_home: Path) -> tuple[bool, int, int]:
+def _read_shell_hooks_allowlist(
+    path: Path, profile_home: Path, *, profile_alias: Path | None = None
+) -> tuple[bool, int, int]:
     """Parse PROFILE ``shell-hooks-allowlist.json`` for entry count and script mtime drift.
 
     Command strings are never retained; only confined script metadata is examined.
@@ -171,7 +173,7 @@ def _read_shell_hooks_allowlist(path: Path, profile_home: Path) -> tuple[bool, i
             raise RuntimeError("Shell hook allowlist has invalid approvals")
     else:
         entries = data
-    profile_home = profile_home.absolute()
+    approval_home = (profile_alias or profile_home).absolute()
     try:
         canonical_home = profile_home.resolve(strict=True)
     except (OSError, RuntimeError):
@@ -194,7 +196,7 @@ def _read_shell_hooks_allowlist(path: Path, profile_home: Path) -> tuple[bool, i
             continue
         if not isinstance(script_path_raw, str):
             script_path_raw = _shell_hook_script_token(item.get("command"))
-        if _confined_hook_changed(script_path_raw, profile_home, canonical_home, recorded_mtime):
+        if _confined_hook_changed(script_path_raw, approval_home, canonical_home, recorded_mtime):
             drift += 1
     return True, count, drift
 
@@ -216,7 +218,7 @@ def _shell_hook_script_token(command: object) -> str:
 
 
 def _confined_hook_changed(
-    raw_path: str, profile_home: Path, canonical_home: Path, recorded_mtime: float
+    raw_path: str, approval_home: Path, canonical_home: Path, recorded_mtime: float
 ) -> bool:
     if not raw_path or "\x00" in raw_path or os.name != "posix":
         return False
@@ -228,8 +230,8 @@ def _confined_hook_changed(
             return False
     if not path.is_absolute():
         return False
-    if path.is_relative_to(profile_home):
-        parts = path.relative_to(profile_home).parts
+    if path.is_relative_to(approval_home):
+        parts = path.relative_to(approval_home).parts
     elif path.is_relative_to(canonical_home):
         parts = path.relative_to(canonical_home).parts
     else:

@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from hermesd.__main__ import main
 from hermesd.collect import common, security
 from hermesd.collect.skills import _skill_frontmatter
 from hermesd.collector import Collector
@@ -59,8 +60,42 @@ def test_approved_hook_reports_changes_and_deletion_under_a_symlinked_home(
         assert collector.collect().integrations.shell_hook_mtime_drift_count == 0
         os.utime(script, (110, 110))
         assert collector.collect().integrations.shell_hook_mtime_drift_count == 1
+        if command_uses_alias:
+            replacement = tmp_path / "replacement"
+            replacement_script = replacement / "hooks" / script.name
+            replacement_script.parent.mkdir(parents=True)
+            replacement_script.touch()
+            os.utime(replacement_script, (100, 100))
+            alias.unlink()
+            alias.symlink_to(replacement, target_is_directory=True)
+            assert collector.collect().integrations.shell_hook_mtime_drift_count == 1
         script.unlink()
         assert collector.collect().integrations.shell_hook_mtime_drift_count == 1
+
+
+@pytest.mark.parametrize("profile_name", [None, "coding"])
+def test_cli_reads_approved_hook_drift_when_the_command_names_the_home_alias(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], profile_name: str | None
+) -> None:
+    root = tmp_path / "real"
+    alias = tmp_path / "alias"
+    profile_parts = ("profiles", profile_name) if profile_name is not None else ()
+    profile_home = root.joinpath(*profile_parts)
+    script = profile_home / "hooks" / "sample.sh"
+    script.parent.mkdir(parents=True)
+    script.touch()
+    os.utime(script, (110, 110))
+    alias.symlink_to(root, target_is_directory=True)
+    command = alias.joinpath(*profile_parts) / "hooks" / script.name
+    (profile_home / "shell-hooks-allowlist.json").write_text(
+        json.dumps({"approvals": [{"command": str(command), "script_mtime_at_approval": 100}]})
+    )
+
+    profile_args = ["--profile", profile_name] if profile_name is not None else []
+    main(["--hermes-home", str(alias), "--snapshot-format", "json", *profile_args])
+
+    integrations = json.loads(capsys.readouterr().out)["state"]["integrations"]
+    assert integrations["shell_hook_mtime_drift_count"] == 1
 
 
 @pytest.mark.parametrize("kind", ["symlink", "fifo", "directory"])

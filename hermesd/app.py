@@ -395,6 +395,11 @@ class DashboardApp:
             console.print(self._build_footer(state, theme, view, input_error))
         return capture.get()
 
+    @property
+    def root_home(self) -> Path:
+        """Return the bound Hermes home for this run."""
+        return self._home
+
     def render_snapshot_text(self, panel_num: int | None = None) -> str:
         return self._capture_layout_text(panel_num=panel_num, refresh=True)
 
