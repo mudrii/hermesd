@@ -446,13 +446,16 @@ def _usage_windows_line(analytics: TokenAnalytics, theme: Theme) -> Text:
         ("24h", analytics.model_usage_24h, analytics.model_usage_24h_totals),
         ("7d", analytics.model_usage_7d, analytics.model_usage_7d_totals),
     ):
+        line.append(f"{label} ", style=theme.ui_label)
+        if totals is None and not rows:
+            line.append("unavailable   ", style=theme.banner_dim)
+            continue
         if totals is None:
             model_count = len({row.model for row in rows})
             tokens = sum(row.input_tokens + row.output_tokens for row in rows)
         else:
             model_count = totals.model_count
             tokens = totals.token_count
-        line.append(f"{label} ", style=theme.ui_label)
         line.append(f"{model_count} models  {fmt_tokens(tokens)} tok   ", style=theme.banner_text)
     return line
 

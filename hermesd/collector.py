@@ -1024,7 +1024,9 @@ def _model_usage_from_rows(rows: list[dict[str, Any]]) -> tuple[ModelUsage, ...]
     )
 
 
-def _model_usage_totals(rows: list[dict[str, Any]]) -> ModelUsageTotals | None:
+def _model_usage_totals(rows: list[dict[str, Any]] | None) -> ModelUsageTotals | None:
+    if rows is None:
+        return None
     if not rows:
         return ModelUsageTotals()
     first = rows[0]
@@ -3818,13 +3820,15 @@ class Collector:
             raise RuntimeError("model usage rows are stale")
         if not any(usage.values()):
             return _EMPTY_MODEL_USAGE_BUNDLE
+        last_24h = usage.get("24h")
+        last_7d = usage.get("7d")
         return _ModelUsageBundle(
             usage_source="session_model_usage",
             all_time=_model_usage_from_rows(usage["all"]),
-            last_24h=_model_usage_from_rows(usage["24h"]),
-            last_7d=_model_usage_from_rows(usage["7d"]),
-            totals_24h=_model_usage_totals(usage["24h"]),
-            totals_7d=_model_usage_totals(usage["7d"]),
+            last_24h=_model_usage_from_rows(last_24h or []),
+            last_7d=_model_usage_from_rows(last_7d or []),
+            totals_24h=_model_usage_totals(last_24h),
+            totals_7d=_model_usage_totals(last_7d),
         )
 
     def _collect_active_surfaces(self) -> _ActiveSurfaceReadout:

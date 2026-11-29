@@ -450,8 +450,9 @@ class HermesDB:
     def read_model_usage(self, now: float) -> dict[str, list[dict[str, Any]]]:
         """Aggregated `session_model_usage` rows for the all-time, 24h and 7d windows.
 
-        Returns empty windows when the table is absent (older hermes-agent), and
-        the last-good result after a SQLite error.
+        Returns empty windows when the table is absent. A table without
+        last_seen yields only the all-time window. SQLite errors keep the
+        last-good result.
         """
         with self._lock:
             cutoffs = _model_usage_cutoffs(now)
@@ -483,6 +484,11 @@ class HermesDB:
     ) -> dict[str, list[dict[str, Any]]]:
         if not self._model_usage_table_present(conn):
             return _empty_model_usage()
+        columns = self._model_usage_columns(conn)
+        if "model" not in columns:
+            return _empty_model_usage()
+        if "last_seen" not in columns:
+            return {"all": self._aggregate_model_usage(conn, None)}
         return {
             window[0]: self._aggregate_model_usage(conn, cutoff)
             for window, cutoff in zip(_MODEL_USAGE_WINDOWS, cutoffs, strict=True)
@@ -508,11 +514,9 @@ class HermesDB:
         cutoff: float | None,
     ) -> list[dict[str, Any]]:
         cols = self._model_usage_columns(conn)
-        if "model" not in cols:
-            return []
         has_last_seen = "last_seen" in cols
-        where_clause = "" if cutoff is None or not has_last_seen else "WHERE last_seen >= ? "
-        parameters: tuple[Any, ...] = () if not where_clause else (cutoff,)
+        where_clause = "" if cutoff is None else "WHERE last_seen >= ? "
+        parameters: tuple[Any, ...] = () if cutoff is None else (cutoff,)
         provider_col = "billing_provider" if "billing_provider" in cols else "''"
         task_col = "task" if "task" in cols else "''"
         api_calls_col = "api_call_count" if "api_call_count" in cols else "0"

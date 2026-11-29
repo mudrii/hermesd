@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from contextlib import closing
@@ -61,8 +62,6 @@ def test_collected_cost_estimates_are_labelled_consistently(tmp_path: Path, monk
 
 def test_usage_window_totals_include_models_outside_the_display_limit(tmp_path: Path, monkeypatch):
     """Given 51 models and a repeated model, token windows count input+output tokens and serialize."""
-    import json
-
     now = time.time()
     with closing(sqlite3.connect(tmp_path / "state.db")) as writer:
         writer.executescript("""
@@ -92,6 +91,30 @@ def test_usage_window_totals_include_models_outside_the_display_limit(tmp_path: 
     analytics = payload["state"]["token_analytics"]
     assert analytics["model_usage_24h_totals"] == {"model_count": 51, "token_count": 76500}
     assert analytics["model_usage_7d_totals"] == {"model_count": 51, "token_count": 79000}
+
+
+def test_model_usage_without_timestamps_reports_only_lifetime_usage(
+    tmp_path: Path, monkeypatch
+) -> None:
+    with closing(sqlite3.connect(tmp_path / "state.db")) as writer:
+        writer.executescript("""
+            CREATE TABLE sessions (id TEXT, started_at REAL);
+            CREATE TABLE messages (session_id TEXT, content TEXT, tool_name TEXT);
+            CREATE TABLE session_model_usage (model TEXT, input_tokens INTEGER);
+            INSERT INTO session_model_usage VALUES ('fixture-model', 250);
+        """)
+    monkeypatch.setenv("COLUMNS", "160")
+    with closing(DashboardApp(tmp_path, no_color=True)) as app:
+        rendered = app.render_snapshot_text(3)
+        analytics = json.loads(app.render_snapshot_json(3))["state"]["token_analytics"]
+
+    assert "fixture-model" in rendered
+    assert "24h unavailable" in rendered
+    assert "7d unavailable" in rendered
+    assert analytics["model_usage_all"][0]["input_tokens"] == 250
+    for window in ("24h", "7d"):
+        assert analytics[f"model_usage_{window}"] == []
+        assert analytics[f"model_usage_{window}_totals"] is None
 
 
 def test_session_info_has_authoritative_cost_truth_table() -> None:
