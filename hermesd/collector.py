@@ -66,6 +66,7 @@ from hermesd.collect.common import (
 )
 from hermesd.collect.config import (
     _CONFIG_BACKUP_ENTRY_LIMIT,
+    SESSION_RESET_POLICY_PLUGIN,
     _active_model_cooldowns,
     _active_personality_name,
     _channel_capabilities,
@@ -616,6 +617,7 @@ _SECURITY_INTEGRATIONS_FIELDS = (
     "vault_key_mode_safe",
     "mcp_event_subscription_count",
     "mcp_event_subscription_expired_count",
+    "mcp_event_subscription_renewal_due_count",
     "telegram_flood_active_count",
     "telegram_flood_max_remaining_seconds",
 )
@@ -2162,6 +2164,14 @@ class Collector:
                 "model_usage_7d_totals": model_usage.totals_7d,
             }
         )
+        config: ConfigSummary = results["config"]
+        skills: SkillsMemory = results["skills_memory"]
+        if (
+            config.retired_session_reset_warning
+            and "skills" not in health.failed_sources
+            and any(p.name == SESSION_RESET_POLICY_PLUGIN and p.enabled for p in skills.plugins)
+        ):
+            results["config"] = config.model_copy(update={"retired_session_reset_warning": ""})
         health_summary = HealthSummary(
             total_sources=health.total_sources,
             ok_sources=health.total_sources - len(health.failed_sources),
@@ -2723,7 +2733,7 @@ class Collector:
                 data, record_current=recorded_writer_live
             ),
             scale_to_zero_idle_timeout_minutes=_coerce_int(scale_cfg.get("idle_timeout_minutes")),
-            scale_to_zero_relay_only=_scale_to_zero_relay_only(scale_cfg, platforms),
+            scale_to_zero_relay_only=_scale_to_zero_relay_only(platforms),
             parked_profiles=parked_profiles,
             active_work_count=len(raw_active_work),
             active_work_kinds=active_work_kinds,
@@ -6260,7 +6270,7 @@ class Collector:
         vault_present, vault_storage, vault_safe = _read_vault_status(
             self._paths.profile_path("vault"), profile_home
         )
-        sub_count, sub_expired = _read_mcp_event_subscriptions(
+        sub_count, sub_expired, sub_renewal_due = _read_mcp_event_subscriptions(
             self._paths.profile_path("mcp_event_subscriptions.json"), profile_home, now=now
         )
         tg_active, tg_max_rem = _read_telegram_flood_cooldowns(profile_home, now=now)
@@ -6274,6 +6284,7 @@ class Collector:
                 "vault_key_mode_safe": vault_safe,
                 "mcp_event_subscription_count": sub_count,
                 "mcp_event_subscription_expired_count": sub_expired,
+                "mcp_event_subscription_renewal_due_count": sub_renewal_due,
                 "telegram_flood_active_count": tg_active,
                 "telegram_flood_max_remaining_seconds": tg_max_rem,
             }

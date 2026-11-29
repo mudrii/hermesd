@@ -279,29 +279,32 @@ def _read_vault_status(vault_dir: Path, profile_home: Path) -> tuple[bool, str, 
     return True, "", None
 
 
-def _read_mcp_event_subscriptions(path: Path, profile_home: Path, *, now: float) -> tuple[int, int]:
-    """Count total and expired entries in PROFILE ``mcp_event_subscriptions.json``.
+def _read_mcp_event_subscriptions(
+    path: Path, profile_home: Path, *, now: float
+) -> tuple[int, int, int]:
+    """Count persisted subscriptions, explicit expirations, and renewal deadlines.
 
     Secrets and raw callback URLs are never retained.
     """
     if not _safe_child_path(path, profile_home) or not _exists_strict(path) or not path.is_file():
-        return 0, 0
+        return 0, 0, 0
     if not _safe_capped_file(path, profile_home):
-        return 0, 0
+        return 0, 0, 0
     raw = _read_text_capped(path, profile_home)
     if not raw:
-        return 0, 0
+        return 0, 0, 0
     try:
         data = json.loads(raw)
     except (json.JSONDecodeError, RecursionError):
-        return 0, 0
+        return 0, 0, 0
     if not isinstance(data, dict):
-        return 0, 0
+        return 0, 0, 0
     items = data.get("subscriptions") if isinstance(data.get("subscriptions"), dict) else data
     if not isinstance(items, dict):
-        return 0, 0
+        return 0, 0, 0
     total = 0
     expired = 0
+    renewal_due = 0
     for entry in islice(items.values(), _MAX_SCAN_ENTRIES):
         if not isinstance(entry, dict):
             continue
@@ -312,7 +315,19 @@ def _read_mcp_event_subscriptions(path: Path, profile_home: Path, *, now: float)
             exp_epoch = _iso_to_epoch(raw_exp)
         if exp_epoch is not None and exp_epoch <= now:
             expired += 1
-    return total, expired
+            continue
+        refresh_before = _iso_to_epoch(entry.get("refresh_before"))
+        if refresh_before is None:
+            continue
+        granted_at = _coerce_finite_float_or_none(entry.get("granted_at"))
+        # tools/mcp_tool_events.py renews at 80% of the grant's lifetime,
+        # or one minute before refresh_before, whichever is sooner.
+        due_at = refresh_before
+        if granted_at is not None:
+            due_at = min(granted_at + 0.8 * (refresh_before - granted_at), refresh_before - 60)
+        if due_at <= now:
+            renewal_due += 1
+    return total, expired, renewal_due
 
 
 def _read_telegram_flood_cooldowns(profile_home: Path, *, now: float) -> tuple[int, float | None]:
@@ -373,7 +388,7 @@ def _read_lsp_installed_servers(lsp_bin_dir: Path, profile_home: Path) -> list[s
 
 
 def _read_webapp_sign_in_registered(path: Path, profile_home: Path) -> bool:
-    """True when PROFILE ``webapp/sign-in-registration.json`` is a readable registration object.
+    """True when the profile has its own registered Web Access portal client.
 
     Never touches ``webapp/session-token`` or any native sign-in token file.
     """
@@ -386,8 +401,15 @@ def _read_webapp_sign_in_registered(path: Path, profile_home: Path) -> bool:
         return False
     with contextlib.suppress(json.JSONDecodeError, RecursionError):
         data = json.loads(raw)
-        if isinstance(data, dict) and bool(data.get("client_id") or data.get("portal")):
-            return True
+        if isinstance(data, dict):
+            client_id, portal = data.get("client_id"), data.get("portal")
+            return (
+                data.get("own_client") is True
+                and isinstance(client_id, str)
+                and client_id.startswith("agent:")
+                and isinstance(portal, str)
+                and bool(portal)
+            )
     return False
 
 

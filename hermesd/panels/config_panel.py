@@ -174,18 +174,19 @@ def _security_posture_rows(c: ConfigSummary) -> list[tuple[str, str]]:
         banner = "banner seen" if c.security_advisory_banner_seen else "banner unseen"
         rows.append(("Advisories", f"{c.security_acked_advisory_count} acked · {banner}"))
     if c.outbound_webhook_count:
-        rows.append(
-            (
-                "Outbound Webhooks",
-                f"{c.outbound_webhook_count} configured ({c.outbound_webhook_signed_count} signed)",
-            )
-        )
-    if c.webapp_enabled or c.webapp_sign_in_registered:
+        webhook_status = [f"{c.outbound_webhook_count} configured"]
+        if c.outbound_webhook_signed_count:
+            webhook_status.append(f"{c.outbound_webhook_signed_count} with inline signing")
+        if c.outbound_webhook_signing_ref_count:
+            webhook_status.append(f"{c.outbound_webhook_signing_ref_count} with a secret reference")
+        rows.append(("Outbound Webhooks", " · ".join(webhook_status)))
+    if c.webapp_enabled or c.webapp_public_url_configured or c.webapp_sign_in_registered:
         bind = c.webapp_host or "127.0.0.1"
         warn = " ⚠ public bind" if c.webapp_public_bind else ""
+        public_url = " · public URL configured" if c.webapp_public_url_configured else ""
         reg = " · sign-in registered" if c.webapp_sign_in_registered else ""
         state = "on" if c.webapp_enabled else "off"
-        rows.append(("Webapp", f"{state} ({bind}{warn}){reg}"))
+        rows.append(("Webapp", f"{state} ({bind}{warn}){public_url}{reg}"))
     if c.mcp_paid_server_count or c.mcp_spend_limit_configured:
         limit = "spend limit set" if c.mcp_spend_limit_configured else "no spend limit"
         rows.append(("Paid MCP", f"{c.mcp_paid_server_count} server(s) · {limit}"))

@@ -6,9 +6,11 @@ import math
 import re
 from collections.abc import Iterable
 from datetime import datetime
+from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
 from itertools import islice
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from hermesd.collect.common import (
     _MAX_TEXT_READ_BYTES,
@@ -265,7 +267,63 @@ _BUILTIN_PROVIDER_NAMES = frozenset(
         "qwen",
     }
 )
-_LOOPBACK_WEBAPP_HOSTS = frozenset({"", "127.0.0.1", "::1", "localhost"})
+_LOOPBACK_WEBAPP_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_WEBAPP_DECIMAL_PORT = re.compile(r"0*[1-9][0-9]{0,4}", re.ASCII)
+_WEBAPP_THIS_NETWORK = ip_network("0.0.0.0/8")
+SESSION_RESET_POLICY_PLUGIN = "hermes-session-reset-policy"
+_RETIRED_RESET_MODES = frozenset({"idle", "daily", "both"})
+
+
+def _webapp_bind_host(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    host = value.strip().lower()
+    if host.startswith("[") and host.endswith("]") and ":" in host[1:-1]:
+        host = host[1:-1]
+    if host == "localhost":
+        return host
+    try:
+        address = ip_address(host)
+    except ValueError:
+        return None
+    normalized = address.compressed
+    if normalized in _LOOPBACK_WEBAPP_HOSTS or normalized in {"0.0.0.0", "::"}:
+        return normalized
+    if address.is_loopback or address.is_unspecified or address.is_multicast or address.is_reserved:
+        return None
+    if isinstance(address, IPv4Address) and address in _WEBAPP_THIS_NETWORK:
+        return None
+    if isinstance(address, IPv6Address) and (
+        address.scope_id or address.ipv4_mapped or address.is_link_local
+    ):
+        return None
+    return normalized
+
+
+def _webapp_public_url_configured(value: object) -> bool | None:
+    if value is None or value == "":
+        return False
+    if not isinstance(value, str) or any(char in value for char in "\"'<> \t\r\n?#@\\"):
+        return None
+    try:
+        parts = urlsplit(value.rstrip("/"))
+        port = parts.port
+    except ValueError:
+        return None
+    return True if parts.scheme in {"http", "https"} and parts.hostname and port != 0 else None
+
+
+def _mcp_declared_cost(value: object) -> float | None:
+    if isinstance(value, dict):
+        if set(value) - {"credits", "note"} or not isinstance(value.get("note", ""), str):
+            return None
+        value = value.get("credits")
+    if isinstance(value, list | tuple) and len(value) == 2:
+        low = _coerce_finite_float_or_none(value[0])
+        high = _coerce_finite_float_or_none(value[1])
+        return high if low is not None and high is not None and 0 <= low <= high else None
+    cost = _coerce_finite_float_or_none(value)
+    return cost if cost is not None and cost >= 0 else None
 
 
 def _security_and_webapp_config(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -274,31 +332,47 @@ def _security_and_webapp_config(cfg: dict[str, Any]) -> dict[str, Any]:
     security = _as_dict(cfg.get("security"))
     hooks_cfg = _as_dict(cfg.get("hooks"))
     outbound = [item for item in _as_list(hooks_cfg.get("outbound")) if isinstance(item, dict)]
-    outbound_secret_count = sum(
-        1 for item in outbound if bool(str(item.get("secret") or "").strip())
-    )
+    outbound_secret_count = signing_ref_count = 0
+    for item in outbound:
+        secret_env = item.get("secret_env")
+        secret = item.get("secret")
+        if isinstance(secret_env, str) and secret_env.strip():
+            signing_ref_count += 1
+        elif isinstance(secret, str) and secret:
+            outbound_secret_count += 1
     outbound_urls = [
         _redact_url_capped(item.get("url"), 160)
         for item in outbound
         if str(item.get("url") or "").strip()
     ][:_MAX_LISTED_NAMES]
     webapp = _as_dict(cfg.get("webapp"))
-    webapp_enabled = _coerce_bool(webapp.get("enabled"))
-    webapp_host = _plain_str(webapp.get("host")).strip()[:120]
-    webapp_public = webapp_enabled and webapp_host.lower() not in _LOOPBACK_WEBAPP_HOSTS
+    webapp_host = _webapp_bind_host(webapp.get("host", "127.0.0.1"))
+    public_url = _webapp_public_url_configured(webapp.get("public_url"))
+    port = webapp.get("port", 9120)
+    if isinstance(port, str) and _WEBAPP_DECIMAL_PORT.fullmatch(port):
+        port = int(port.lstrip("0"))
+    webapp_enabled = (
+        webapp.get("enabled") is True
+        and webapp_host is not None
+        and isinstance(port, int)
+        and not isinstance(port, bool)
+        and 1 <= port <= 65535
+        and public_url is not None
+    )
     mcp_servers = _as_dict(cfg.get("mcp_servers"))
     paid_count = 0
     spend_limit_configured = False
     for raw_srv in mcp_servers.values():
         srv = _as_dict(raw_srv)
-        has_costs = bool(_as_dict(srv.get("tool_costs")))
-        has_limit = srv.get("spend_limit") is not None and not isinstance(
-            srv.get("spend_limit"), bool
-        )
-        if has_costs or has_limit:
-            paid_count += 1
-        if has_limit:
-            spend_limit_configured = True
+        costs = _as_dict(srv.get("tool_costs"))
+        cost_table = [_mcp_declared_cost(value) for value in costs.values()]
+        if None in cost_table or not any(cost_table):
+            continue
+        limit = _coerce_finite_float_or_none(srv.get("spend_limit"))
+        if srv.get("spend_limit") is not None and (limit is None or limit < 0):
+            continue
+        paid_count += 1
+        spend_limit_configured = spend_limit_configured or bool(limit)
     acked = security.get("acked_advisories")
     acked_count = len(acked) if isinstance(acked, list | dict) else 0
     deny = approvals.get("deny")
@@ -310,13 +384,15 @@ def _security_and_webapp_config(cfg: dict[str, Any]) -> dict[str, Any]:
         "security_acked_advisory_count": acked_count,
         "outbound_webhook_count": len(outbound),
         "outbound_webhook_signed_count": outbound_secret_count,
+        "outbound_webhook_signing_ref_count": signing_ref_count,
         "outbound_webhook_urls": outbound_urls,
         "webapp_enabled": webapp_enabled,
-        "webapp_host": webapp_host,
-        "webapp_public_bind": webapp_public,
+        "webapp_host": webapp_host or "",
+        "webapp_public_bind": webapp_enabled and webapp_host not in _LOOPBACK_WEBAPP_HOSTS,
+        "webapp_public_url_configured": public_url is True,
         "mcp_paid_server_count": paid_count,
         "mcp_spend_limit_configured": spend_limit_configured,
-        "lsp_enabled": _coerce_bool(lsp_cfg.get("enabled")),
+        "lsp_enabled": bool(lsp_cfg.get("enabled", True)),
     }
 
 
@@ -326,9 +402,9 @@ def _doctor_config_findings(cfg: dict[str, Any]) -> dict[str, Any]:
     ``_drift_stale_root_keys`` (``hermes_cli/doctor_config.py:341-361``): string
     root ``provider``/``base_url``. ``_drift_legacy_custom_providers``
     (``:405-430``): ``custom_providers`` list entries whose endpoint has no
-    ``providers:`` twin. v0.23 additions: shadowed ``providers.<builtin>.base_url``,
-    retired ``session_reset.mode`` without the plugin enabled, and stale
-    ``update.installs.<sha16>`` records pointing to absent paths.
+    ``providers:`` twin. v0.23 additions cover enabled built-in-name overrides,
+    timed ``session_reset.mode`` declarations, and stale ``update.installs``
+    records. The collector checks the reset warning against discovered plugins.
     """
     stale = [key for key in ("provider", "base_url") if isinstance(cfg.get(key), str)]
     legacy = cfg.get("custom_providers")
@@ -357,23 +433,18 @@ def _doctor_config_findings(cfg: dict[str, Any]) -> dict[str, Any]:
         for name, entry in providers_dict.items()
         if str(name).strip().lower() in _BUILTIN_PROVIDER_NAMES
         and isinstance(entry, dict)
+        and _doctor_provider_enabled(entry.get("enabled", True))
         and bool(_endpoint_url(entry))
     )[:_MAX_LISTED_NAMES]
-    reset_mode = (
-        str(
-            _as_dict(cfg.get("session_reset")).get("mode")
-            or _as_dict(_as_dict(cfg.get("gateway")).get("session_reset")).get("mode")
-            or ""
-        )
-        .strip()
-        .lower()
-    )
-    plugins_enabled = plugin_name_set(_as_dict(cfg.get("plugins")).get("enabled"))
     retired_reset = ""
-    if reset_mode in {"idle", "daily", "both"} and not (
-        {"session_reset", "hermes-session-reset-policy"} & plugins_enabled
+    for path, block in (
+        ("session_reset", cfg.get("session_reset")),
+        ("gateway.session_reset", _as_dict(cfg.get("gateway")).get("session_reset")),
     ):
-        retired_reset = f"session_reset.mode={reset_mode} is retired without session_reset plugin"
+        mode = str(_as_dict(block).get("mode") or "").strip().lower()
+        if mode in _RETIRED_RESET_MODES:
+            retired_reset = f"{path}.mode={mode} requires the {SESSION_RESET_POLICY_PLUGIN} plugin"
+            break
     stale_installs = 0
     update_installs = _as_dict(_as_dict(cfg.get("update")).get("installs"))
     for entry in islice(update_installs.values(), _MAX_LISTED_NAMES):
@@ -395,12 +466,18 @@ def _doctor_config_findings(cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _doctor_provider_enabled(value: object) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() not in {"false", "0", "no", "off"}
+    return bool(value)
+
+
 # Built-in platform credential env keys and the platform each makes an adapter
 # connect as: ``credential_env_keys`` (``hermes_cli/profile_channels.py:
 # 167-193``) over ``_ENV_ENABLE_CREDENTIALS`` and the ``_Cred`` steps in
-# ``gateway/config_env.py:38-58,507-640``, filtered to the credential suffixes.
-# Plugin-registered platforms are not included (their keys live in a runtime
-# registry hermesd cannot import).
+# ``gateway/config_env.py:38-58,507-640``, plus names in the shipped adapter
+# manifests under ``plugins/platforms/``. User plugin credential keys live in
+# a runtime registry hermesd cannot import.
 _PLATFORM_CREDENTIAL_KEYS: dict[str, str] = {
     "TELEGRAM_BOT_TOKEN": "telegram",
     "DISCORD_BOT_TOKEN": "discord",
@@ -429,17 +506,22 @@ _PLATFORM_CREDENTIAL_KEYS: dict[str, str] = {
     "YUANBAO_APP_KEY": "yuanbao",
     "YUANBAO_APP_SECRET": "yuanbao",
     "BUZZ_PRIVATE_KEY": "buzz",
+    "BUZZ_CREDENTIALS_FILE": "buzz",
     "GOOGLE_CHAT_SERVICE_ACCOUNT_JSON": "google_chat",
     "LINE_CHANNEL_ACCESS_TOKEN": "line",
     "LINE_CHANNEL_SECRET": "line",
     "PHOTON_PROJECT_ID": "photon",
     "PHOTON_PROJECT_SECRET": "photon",
+    "PHOTON_SIDECAR_TOKEN": "photon",
     "TEAMS_CLIENT_ID": "teams",
     "TEAMS_CLIENT_SECRET": "teams",
-    "IRC_PASSWORD": "irc",
-    "IRC_SASL_PASSWORD": "irc",
+    "TEAMS_GRAPH_ACCESS_TOKEN": "teams",
+    "IRC_SERVER_PASSWORD": "irc",
+    "IRC_NICKSERV_PASSWORD": "irc",
     "NTFY_TOKEN": "ntfy",
-    "A2A_AUTH_TOKEN": "a2a",
+    "A2A_BEARER_TOKEN": "a2a",
+    "A2A_PEER_TOKENS": "a2a",
+    "A2A_PUSH_SECRET": "a2a",
 }
 _ENV_ASSIGNMENT_RE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
 
@@ -725,19 +807,18 @@ def _moa_config_summary(cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _scale_to_zero_relay_only(
-    cfg: dict[str, Any],
-    platforms: list[PlatformStatus],
-) -> bool:
-    if "relay_only" in cfg or "relay_only_when_idle" in cfg:
-        return bool(cfg.get("relay_only") or cfg.get("relay_only_when_idle"))
-    connected = [platform.name for platform in platforms if platform.state == "connected"]
-    return not connected or all(_platform_is_relay_only(name) for name in connected)
+def _scale_to_zero_relay_only(platforms: list[PlatformStatus]) -> bool:
+    """Whether observed messaging connections consist only of Relay, if any."""
+    return all(
+        _platform_is_relay_only(platform.name)
+        for platform in platforms
+        if platform.state == "connected"
+        and platform.name.strip().lower() not in {"local", "api_server", "webhook"}
+    )
 
 
 def _platform_is_relay_only(name: str) -> bool:
-    normalized = name.lower().replace("-", "_")
-    return normalized in {"relay", "raft", "photon", "imessage"}
+    return name.strip().lower() == "relay"
 
 
 def _provider_routing_summary(cfg: dict[str, Any]) -> str:

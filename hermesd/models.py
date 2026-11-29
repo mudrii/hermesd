@@ -1868,10 +1868,12 @@ class ConfigSummary(BaseModel):
     security_advisory_banner_seen: bool = False
     outbound_webhook_count: int = 0
     outbound_webhook_signed_count: int = 0
+    outbound_webhook_signing_ref_count: int = 0
     outbound_webhook_urls: list[str] = Field(default_factory=list)
     webapp_enabled: bool = False
     webapp_host: str = ""
     webapp_public_bind: bool = False
+    webapp_public_url_configured: bool = False
     webapp_sign_in_registered: bool = False
     mcp_paid_server_count: int = 0
     mcp_spend_limit_configured: bool = False
@@ -2190,6 +2192,7 @@ class IntegrationsState(BaseModel):
     vault_key_mode_safe: bool | None = None
     mcp_event_subscription_count: int = 0
     mcp_event_subscription_expired_count: int = 0
+    mcp_event_subscription_renewal_due_count: int = 0
     telegram_flood_active_count: int = 0
     telegram_flood_max_remaining_seconds: float | None = None
 

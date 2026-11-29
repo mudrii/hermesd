@@ -748,12 +748,16 @@ def _integrations_section(state: DashboardState, theme: Theme) -> list[Renderabl
         )
         table.add_row("Vault", f"{storage}{mode_note}")
     if integrations.mcp_event_subscription_count:
-        exp = (
-            f" · {integrations.mcp_event_subscription_expired_count} expired"
-            if integrations.mcp_event_subscription_expired_count
-            else ""
-        )
-        table.add_row("MCP events", f"{integrations.mcp_event_subscription_count} sub(s){exp}")
+        subscription_status = [f"{integrations.mcp_event_subscription_count} sub(s)"]
+        if integrations.mcp_event_subscription_expired_count:
+            subscription_status.append(
+                f"{integrations.mcp_event_subscription_expired_count} expired"
+            )
+        if integrations.mcp_event_subscription_renewal_due_count:
+            subscription_status.append(
+                f"{integrations.mcp_event_subscription_renewal_due_count} renewal due"
+            )
+        table.add_row("MCP events", " · ".join(subscription_status))
     if integrations.telegram_flood_active_count:
         rem = fmt_age_seconds(integrations.telegram_flood_max_remaining_seconds)
         table.add_row(

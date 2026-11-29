@@ -2504,7 +2504,13 @@ def test_bdd_p2_3_security_posture_managed_scope_shell_hooks_vault_yolo_webapp_a
     webapp_dir = hermes_home / "webapp"
     webapp_dir.mkdir(exist_ok=True)
     (webapp_dir / "sign-in-registration.json").write_text(
-        json.dumps({"client_id": "pub-client", "portal": "https://portal.nousresearch.com"}),
+        json.dumps(
+            {
+                "client_id": "agent:pub-client",
+                "portal": "https://portal.nousresearch.com",
+                "own_client": True,
+            }
+        ),
         encoding="utf-8",
     )
     (webapp_dir / "session-token").write_text("WEBAPP_SESSION_TOKEN_NEVER_READ", encoding="utf-8")
