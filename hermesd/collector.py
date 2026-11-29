@@ -628,16 +628,18 @@ _SHARED_METRICS_FIELDS = (
     "shared_metrics_open_consent_windows",
 )
 _RATE_LIMIT_FIELDS = ("rate_limit_holds",)
-_SECURITY_INTEGRATIONS_FIELDS = (
+_SHELL_HOOK_ALLOWLIST_FIELDS = (
     "shell_hook_allowlist_present",
     "shell_hook_allowlist_count",
     "shell_hook_mtime_drift_count",
-    "vault_present",
-    "vault_key_storage",
-    "vault_key_mode_safe",
+)
+_VAULT_FIELDS = ("vault_present", "vault_key_storage", "vault_key_mode_safe")
+_MCP_EVENT_SUBSCRIPTION_FIELDS = (
     "mcp_event_subscription_count",
     "mcp_event_subscription_expired_count",
     "mcp_event_subscription_renewal_due_count",
+)
+_TELEGRAM_FLOOD_FIELDS = (
     "telegram_flood_active_count",
     "telegram_flood_max_remaining_seconds",
 )
@@ -2028,11 +2030,40 @@ class Collector:
             ),
             _SourceSpec(
                 "integrations",
-                "security_integrations",
-                lambda: self._with_security_integrations(results["integrations"]),
+                "shell_hook_allowlist",
+                lambda: self._with_shell_hook_allowlist(results["integrations"]),
                 lambda: results["integrations"],
                 fallback=lambda: self._last_source_fields(
-                    "security_integrations", results["integrations"], _SECURITY_INTEGRATIONS_FIELDS
+                    "shell_hook_allowlist", results["integrations"], _SHELL_HOOK_ALLOWLIST_FIELDS
+                ),
+            ),
+            _SourceSpec(
+                "integrations",
+                "vault",
+                lambda: self._with_vault_status(results["integrations"]),
+                lambda: results["integrations"],
+                fallback=lambda: self._last_source_fields(
+                    "vault", results["integrations"], _VAULT_FIELDS
+                ),
+            ),
+            _SourceSpec(
+                "integrations",
+                "mcp_event_subscriptions",
+                lambda: self._with_mcp_event_subscriptions(results["integrations"]),
+                lambda: results["integrations"],
+                fallback=lambda: self._last_source_fields(
+                    "mcp_event_subscriptions",
+                    results["integrations"],
+                    _MCP_EVENT_SUBSCRIPTION_FIELDS,
+                ),
+            ),
+            _SourceSpec(
+                "integrations",
+                "telegram_flood_cooldowns",
+                lambda: self._with_telegram_flood_cooldowns(results["integrations"]),
+                lambda: results["integrations"],
+                fallback=lambda: self._last_source_fields(
+                    "telegram_flood_cooldowns", results["integrations"], _TELEGRAM_FLOOD_FIELDS
                 ),
             ),
             _SourceSpec("mcp_cache", "mcp_cache", self._collect_mcp_cache, MCPSchemaCache),
@@ -6389,31 +6420,50 @@ class Collector:
                 holds.append(hold)
         return current.model_copy(update={"rate_limit_holds": holds})
 
-    def _with_security_integrations(self, current: IntegrationsState) -> IntegrationsState:
-        """PROFILE-scoped shell-hooks allowlist, vault stat posture, MCP event subs & Telegram 429 cooldowns."""
-        now = self._clock()
-        profile_home = self._paths.profile_home
+    def _with_shell_hook_allowlist(self, current: IntegrationsState) -> IntegrationsState:
         allow_present, allow_count, allow_drift = _read_shell_hooks_allowlist(
-            self._paths.profile_path("shell-hooks-allowlist.json"), profile_home
+            self._paths.profile_path("shell-hooks-allowlist.json"), self._paths.profile_home
         )
-        vault_present, vault_storage, vault_safe = _read_vault_status(
-            self._paths.profile_path("vault"), profile_home
-        )
-        sub_count, sub_expired, sub_renewal_due = _read_mcp_event_subscriptions(
-            self._paths.profile_path("mcp_event_subscriptions.json"), profile_home, now=now
-        )
-        tg_active, tg_max_rem = _read_telegram_flood_cooldowns(profile_home, now=now)
         return current.model_copy(
             update={
                 "shell_hook_allowlist_present": allow_present,
                 "shell_hook_allowlist_count": allow_count,
                 "shell_hook_mtime_drift_count": allow_drift,
+            }
+        )
+
+    def _with_vault_status(self, current: IntegrationsState) -> IntegrationsState:
+        vault_present, vault_storage, vault_safe = _read_vault_status(
+            self._paths.profile_path("vault"), self._paths.profile_home
+        )
+        return current.model_copy(
+            update={
                 "vault_present": vault_present,
                 "vault_key_storage": vault_storage,
                 "vault_key_mode_safe": vault_safe,
+            }
+        )
+
+    def _with_mcp_event_subscriptions(self, current: IntegrationsState) -> IntegrationsState:
+        sub_count, sub_expired, sub_renewal_due = _read_mcp_event_subscriptions(
+            self._paths.profile_path("mcp_event_subscriptions.json"),
+            self._paths.profile_home,
+            now=self._clock(),
+        )
+        return current.model_copy(
+            update={
                 "mcp_event_subscription_count": sub_count,
                 "mcp_event_subscription_expired_count": sub_expired,
                 "mcp_event_subscription_renewal_due_count": sub_renewal_due,
+            }
+        )
+
+    def _with_telegram_flood_cooldowns(self, current: IntegrationsState) -> IntegrationsState:
+        tg_active, tg_max_rem = _read_telegram_flood_cooldowns(
+            self._paths.profile_path(), now=self._clock()
+        )
+        return current.model_copy(
+            update={
                 "telegram_flood_active_count": tg_active,
                 "telegram_flood_max_remaining_seconds": tg_max_rem,
             }

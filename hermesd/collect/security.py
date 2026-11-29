@@ -11,6 +11,7 @@ Strict safety invariants:
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import shlex
@@ -24,11 +25,11 @@ from yaml.nodes import MappingNode, Node, SequenceNode
 
 from hermesd.collect.common import (
     _MAX_TEXT_READ_BYTES,
-    _as_dict,
     _coerce_finite_float_or_none,
     _exists_strict,
     _iso_to_epoch,
     _open_regular_file,
+    _path_is_within,
     _path_resolves_under,
     _printable_capped,
     _read_text_capped,
@@ -149,22 +150,53 @@ def _read_managed_config(path: Path | None) -> tuple[bool, int]:
     return True, _count_leaf_keys(parsed)
 
 
+def _security_metadata(path: Path, root: Path, description: str) -> os.stat_result | None:
+    """Inspect a confined entry without following its last component."""
+    try:
+        if path.parent == root or _path_is_within(path.parent, root):
+            return path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError:
+        raise RuntimeError(f"{description} metadata is unreadable") from None
+    return None
+
+
+def _read_security_json(
+    path: Path, root: Path, description: str
+) -> dict[str, object] | list[object] | None:
+    """Parse a bounded document for immediate projection, with sanitized failures."""
+    metadata = _security_metadata(path, root, description)
+    if metadata is None or not stat.S_ISREG(metadata.st_mode):
+        return None
+    if metadata.st_size > _MAX_TEXT_READ_BYTES:
+        raise RuntimeError(f"{description} exceeds the byte limit")
+    try:
+        with _open_regular_file(path) as handle:
+            raw = handle.read(_MAX_TEXT_READ_BYTES + 1)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise RuntimeError(f"{description} is unreadable") from None
+    if len(raw) > _MAX_TEXT_READ_BYTES:
+        raise RuntimeError(f"{description} exceeds the byte limit")
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (ValueError, RecursionError):
+        raise RuntimeError(f"{description} is malformed") from None
+    if not isinstance(data, dict | list):
+        raise RuntimeError(f"{description} has an invalid JSON shape")
+    return data
+
+
 def _read_shell_hooks_allowlist(path: Path, profile_home: Path) -> tuple[bool, int, int]:
     """Parse PROFILE ``shell-hooks-allowlist.json`` for entry count and script mtime drift.
 
     Command strings are never retained; only confined script metadata is examined.
     """
-    if not _safe_child_path(path, profile_home) or not _exists_strict(path) or not path.is_file():
+    data = _read_security_json(path, profile_home, "Shell hook allowlist")
+    if data is None:
         return False, 0, 0
-    if not _safe_capped_file(path, profile_home):
-        return True, 0, 0
-    raw = _read_text_capped(path, profile_home)
-    if not raw:
-        return True, 0, 0
-    try:
-        data = json.loads(raw)
-    except (json.JSONDecodeError, RecursionError):
-        return True, 0, 0
     entries: Iterable[object] = ()
     if isinstance(data, dict):
         raw_entries = data.get("approvals")
@@ -174,7 +206,9 @@ def _read_shell_hooks_allowlist(path: Path, profile_home: Path) -> tuple[bool, i
             entries = raw_entries
         elif isinstance(raw_entries, dict):
             entries = raw_entries.values()
-    elif isinstance(data, list):
+        elif raw_entries is not None:
+            raise RuntimeError("Shell hook allowlist has invalid approvals")
+    else:
         entries = data
     count = 0
     drift = 0
@@ -245,38 +279,42 @@ def _confined_hook_mtime(raw_path: str, profile_home: Path) -> float | None:
             return metadata.st_mtime if stat.S_ISREG(metadata.st_mode) else None
         finally:
             os.close(parent_fd)
-    except (OSError, ValueError):
+    except (FileNotFoundError, NotADirectoryError, ValueError):
         return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None
+        raise RuntimeError("Approved shell hook metadata is unreadable") from None
 
 
 def _read_vault_status(vault_dir: Path, profile_home: Path) -> tuple[bool, str, bool | None]:
-    """Stat-only posture of PROFILE ``vault/`` — NEVER reads ``vault.key`` or ``vault.json.enc``."""
-    if not _safe_child_path(vault_dir, profile_home) or not vault_dir.is_dir():
+    """Reports key-file or keychain pointer posture without reading key or ciphertext."""
+    directory = _security_metadata(vault_dir, profile_home, "Vault directory")
+    if directory is None or not stat.S_ISDIR(directory.st_mode):
         return False, "", None
-    key_path = vault_dir / "vault.key"
-    keyref_path = vault_dir / "vault.keyref"
-    enc_path = vault_dir / "vault.json.enc"
+    # A legacy key file takes precedence over a keychain reference upstream.
+    key = _security_metadata(vault_dir / "vault.key", profile_home, "Vault key")
+    if key is not None and stat.S_ISREG(key.st_mode):
+        return True, "file", key.st_mode & 0o077 == 0
 
-    def _safe_lstat(candidate: Path) -> os.stat_result | None:
-        if candidate.is_symlink() or not _path_resolves_under(candidate, vault_dir):
-            return None
-        try:
-            st = os.lstat(candidate)
-        except OSError:
-            return None
-        return st if stat.S_ISREG(st.st_mode) else None
+    path = vault_dir / "vault.keyref"
+    pointer = _security_metadata(path, profile_home, "Vault keychain reference")
+    if pointer is not None and stat.S_ISREG(pointer.st_mode):
+        data = _read_security_json(path, profile_home, "Vault keychain reference")
+        if data is not None:
+            if not isinstance(data, dict) or data.get("storage") != "keychain":
+                raise RuntimeError("Vault keychain reference has invalid storage")
+            account, owner = data.get("account"), data.get("vault_dir")
+            if (
+                not isinstance(account, str)
+                or not account.strip()
+                or (owner is not None and (not isinstance(owner, str) or not owner.strip()))
+            ):
+                raise RuntimeError("Vault keychain reference has invalid coordinates")
+            return True, "keychain", pointer.st_mode & 0o077 == 0
 
-    key_st = _safe_lstat(key_path)
-    keyref_st = _safe_lstat(keyref_path)
-    enc_st = _safe_lstat(enc_path)
-    if key_st is None and keyref_st is None and enc_st is None:
-        return False, "", None
-    if key_st is not None:
-        mode_safe = (stat.S_IMODE(key_st.st_mode) & 0o077) == 0
-        return True, "file", mode_safe
-    if keyref_st is not None:
-        return True, "keychain", True
-    return True, "", None
+    encrypted = _security_metadata(vault_dir / "vault.json.enc", profile_home, "Vault ciphertext")
+    return encrypted is not None and stat.S_ISREG(encrypted.st_mode), "", None
 
 
 def _read_mcp_event_subscriptions(
@@ -286,22 +324,16 @@ def _read_mcp_event_subscriptions(
 
     Secrets and raw callback URLs are never retained.
     """
-    if not _safe_child_path(path, profile_home) or not _exists_strict(path) or not path.is_file():
-        return 0, 0, 0
-    if not _safe_capped_file(path, profile_home):
-        return 0, 0, 0
-    raw = _read_text_capped(path, profile_home)
-    if not raw:
-        return 0, 0, 0
-    try:
-        data = json.loads(raw)
-    except (json.JSONDecodeError, RecursionError):
+    data = _read_security_json(path, profile_home, "MCP event subscriptions")
+    if data is None:
         return 0, 0, 0
     if not isinstance(data, dict):
-        return 0, 0, 0
-    items = data.get("subscriptions") if isinstance(data.get("subscriptions"), dict) else data
+        raise RuntimeError("MCP event subscriptions have an invalid JSON shape")
+    items = data.get("subscriptions")
+    if items is None and "subscriptions" not in data:
+        items = data
     if not isinstance(items, dict):
-        return 0, 0, 0
+        raise RuntimeError("MCP event subscriptions have an invalid JSON shape")
     total = 0
     expired = 0
     renewal_due = 0
@@ -335,33 +367,39 @@ def _read_telegram_flood_cooldowns(profile_home: Path, *, now: float) -> tuple[i
 
     Returns ``(active_chat_count, max_remaining_seconds)``. Raw chat IDs are never retained.
     """
-    if not _exists_strict(profile_home) or not profile_home.is_dir():
-        return 0, None
     active_count = 0
     max_remaining: float | None = None
-    with contextlib.suppress(OSError):
-        for entry in islice(profile_home.iterdir(), _MAX_SCAN_ENTRIES):
-            name = entry.name
-            if not (name.startswith("telegram_flood_cooldown_") and name.endswith(".json")):
+    try:
+        with os.scandir(profile_home) as entries:
+            files = [
+                Path(entry.path)
+                for entry in islice(entries, _MAX_SCAN_ENTRIES)
+                if entry.name.startswith("telegram_flood_cooldown_")
+                and entry.name.endswith(".json")
+            ]
+    except FileNotFoundError:
+        return 0, None
+    except OSError:
+        raise RuntimeError("Telegram flood cooldown directory is unreadable") from None
+    for path in files:
+        data = _read_security_json(path, profile_home, "Telegram flood cooldown")
+        if data is None:
+            continue
+        if not isinstance(data, dict):
+            raise RuntimeError("Telegram flood cooldown has an invalid JSON shape")
+        if "until" not in data:
+            continue
+        until = data["until"]
+        if not isinstance(until, dict):
+            raise RuntimeError("Telegram flood cooldown has invalid deadlines")
+        for deadline in islice(until.values(), _MAX_SCAN_ENTRIES):
+            epoch = _coerce_finite_float_or_none(deadline)
+            if epoch is None or epoch <= now:
                 continue
-            if entry.is_symlink() or not _path_resolves_under(entry, profile_home):
-                continue
-            if not _safe_capped_file(entry, profile_home):
-                continue
-            raw = _read_text_capped(entry, profile_home)
-            if not raw:
-                continue
-            with contextlib.suppress(json.JSONDecodeError, RecursionError):
-                data = json.loads(raw)
-                until_map = _as_dict(data.get("until")) if isinstance(data, dict) else {}
-                for deadline in islice(until_map.values(), _MAX_SCAN_ENTRIES):
-                    epoch = _coerce_finite_float_or_none(deadline)
-                    if epoch is None or epoch <= now:
-                        continue
-                    remaining = min(epoch - now, _TELEGRAM_MAX_WINDOW_SECONDS)
-                    active_count += 1
-                    if max_remaining is None or remaining > max_remaining:
-                        max_remaining = remaining
+            remaining = min(epoch - now, _TELEGRAM_MAX_WINDOW_SECONDS)
+            active_count += 1
+            if max_remaining is None or remaining > max_remaining:
+                max_remaining = remaining
     return active_count, max_remaining
 
 
