@@ -12,6 +12,9 @@ import pytest
 
 from hermesd.collect import curator, system
 from hermesd.collector import Collector
+from hermesd.panels.curator_panel import render_curator
+from hermesd.theme import Theme
+from tests.conftest import render_to_str
 
 _NOW = 1_800_000_000.0
 _START = _NOW - 120
@@ -86,6 +89,37 @@ def test_macos_curator_machine_rereads_the_boot_identity(monkeypatch: pytest.Mon
     monkeypatch.setattr(curator.socket, "gethostname", lambda: "fixture")
     assert curator._curator_machine() == "host:fixture:boot:100"
     assert curator._curator_machine() == "host:fixture:boot:102"
+
+
+@pytest.mark.parametrize("contents", ["", '{"pid":', "{}"], ids=["empty", "partial", "no-pid"])
+def test_unreadable_curator_claim_owner_holds_through_the_age_grace(
+    hermes_home: Path, contents: str
+) -> None:
+    claim = hermes_home / "skills" / ".locks" / "curator-run"
+    claim.parent.mkdir(parents=True)
+    claim.write_text(contents, encoding="utf-8")
+    os.utime(claim, (_NOW - 10, _NOW - 10))
+    now = _NOW
+
+    with closing(Collector(hermes_home, clock=lambda: now)) as collector:
+        fresh = collector.collect()
+        assert fresh.curator.run_claim_present
+        assert fresh.curator.run_claim_pid is None
+        assert fresh.curator.run_claim_live
+        assert "curator_activity" not in fresh.health.failed_sources
+        assert "Claim held: pid ? (10s)" in render_to_str(render_curator(fresh, Theme()))
+
+        now += 3590
+        assert collector.collect().curator.run_claim_live
+        now += 1
+        stale = collector.collect().curator
+        assert stale.run_claim_present
+        assert not stale.run_claim_live
+
+        claim.unlink()
+        absent = collector.collect().curator
+        assert not absent.run_claim_present
+        assert not absent.run_claim_live
 
 
 @pytest.mark.parametrize("native", [True, False], ids=["native", "ps-fallback"])

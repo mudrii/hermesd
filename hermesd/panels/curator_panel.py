@@ -60,8 +60,9 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
             lines.append("  ⚠ error", style=theme.ui_warn)
     if cur.run_claim_live:
         lines.append("\n  Claim held: ", style=theme.ui_label)
+        pid = cur.run_claim_pid if cur.run_claim_pid is not None else "?"
         lines.append(
-            f"pid {cur.run_claim_pid} ({fmt_age_seconds(cur.run_claim_age_seconds)})",
+            f"pid {pid} ({fmt_age_seconds(cur.run_claim_age_seconds)})",
             style=theme.ui_accent,
         )
     _append_hygiene_compact(cur, lines, theme)

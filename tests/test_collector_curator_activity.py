@@ -176,6 +176,7 @@ def test_legacy_curator_run_claim_uses_age_without_a_verified_owner(hermes_home:
     assert unknown.curator.run_claim_live is True
 
     claim.write_text("not-a-pid")
+    os.utime(claim, (_NOW - 3601, _NOW - 3601))
     garbage = _collect(hermes_home)
     assert garbage.curator.run_claim_pid is None
     assert garbage.curator.run_claim_live is False

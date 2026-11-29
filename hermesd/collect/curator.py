@@ -145,10 +145,9 @@ def _read_run_claim(
 ) -> tuple[int | None, bool]:
     """Return the recorded PID and whether the run claim is still held."""
     pid, owner = _claim_owner(text)
-    if pid is None:
-        return None, False
     fresh = age is not None and age <= _CURATOR_CLAIM_STALE_SECONDS
-    if owner is None:
+    # Exclusive creation can be observed before the owner record is written.
+    if pid is None or owner is None:
         return pid, fresh
     start, machine = owner.get("start"), owner.get("machine")
     if type(start) is not int or not machine or machine != _curator_machine():
