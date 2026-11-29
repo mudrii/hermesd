@@ -497,8 +497,6 @@ class GitCheckpointRef(NamedTuple):
 
 def _git_v2_project_refs(store_dir: Path) -> dict[str, GitCheckpointRef]:
     """Read loose and packed v2 tips and their latest checkpoint metadata in one command."""
-    if not (store_dir / "HEAD").is_file():
-        return {}
     output = _read_confined_git(
         store_dir,
         "for-each-ref",

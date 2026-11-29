@@ -7201,7 +7201,11 @@ class Collector:
                         project_meta[entry.stem] = data
         signature = _confined_git_signature(store_dir)
         cached_refs = self._checkpoint_v2_refs_cache
-        if cached_refs is not None and cached_refs[0] == signature:
+        if not any(entry[0] == "HEAD" for entry in signature):
+            if cached_refs is not None:
+                raise OSError("Checkpoint store HEAD is missing")
+            refs = {}
+        elif cached_refs is not None and cached_refs[0] == signature:
             refs = cached_refs[1]
         else:
             refs = _git_v2_project_refs(store_dir)

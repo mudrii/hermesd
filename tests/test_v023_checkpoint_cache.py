@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -107,6 +108,50 @@ def test_checkpoint_counts_reuse_tips_across_project_edits_and_ref_packing(
         assert calls == ["for-each-ref", "rev-list"]
     finally:
         collector.close()
+
+
+def test_incomplete_checkpoint_store_retains_last_good_until_head_returns(
+    hermes_home: Path, checkpoint_store: tuple[Path, str, str, str]
+) -> None:
+    store, *_ = checkpoint_store
+    projects = store / "projects"
+    projects.mkdir()
+    (projects / f"{_ALPHA}.json").write_text(json.dumps({"workdir": "/projects/alpha"}))
+    head = store / "HEAD"
+    parked_head = store / ".parked-head"
+
+    with closing(Collector(hermes_home)) as collector:
+        good = collector.collect()
+        assert len(good.checkpoints) == 2
+        assert all(row.commit_count == 1 for row in good.checkpoints)
+
+        head.rename(parked_head)
+        incomplete = collector.collect()
+        assert "checkpoints" in incomplete.health.failed_sources
+        assert incomplete.checkpoints == good.checkpoints
+
+        parked_head.rename(head)
+        restored = collector.collect()
+        assert "checkpoints" not in restored.health.failed_sources
+        assert restored.checkpoints == good.checkpoints
+
+        store.rename(store.with_name(".retired-store"))
+        removed = collector.collect()
+        assert "checkpoints" not in removed.health.failed_sources
+        assert removed.checkpoints == []
+
+
+def test_uninitialized_checkpoint_store_can_read_project_metadata(hermes_home: Path) -> None:
+    projects = hermes_home / "checkpoints" / "store" / "projects"
+    projects.mkdir(parents=True)
+    (projects / f"{_ALPHA}.json").write_text(json.dumps({"workdir": "/projects/alpha"}))
+
+    with closing(Collector(hermes_home)) as collector:
+        for _ in range(2):
+            state = collector.collect()
+            assert "checkpoints" not in state.health.failed_sources
+            assert [row.repo_id for row in state.checkpoints] == [_ALPHA]
+            assert state.checkpoints[0].commit_count == 0
 
 
 @pytest.mark.parametrize(
