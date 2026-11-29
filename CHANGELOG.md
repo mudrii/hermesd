@@ -30,7 +30,7 @@ and this project uses date-based versions in `YYYY.M.D` form.
 ### Fixed
 
 - Keep cold Kanban refreshes healthy and absent when the root database path is rejected, while preserving last-good data after a warm replacement.
-- Report incomplete PR monitor and MoA trace scans. Preserve the last-good MoA readout while its directory is unreadable.
+- Report incomplete PR monitor and MoA trace scans. Give MoA traces their own health source so a read failure preserves the last-good trace readout and leaves other Operations data free to refresh.
 - Treat nonfinite Hosted Rooms peer expiries as expired in both cached and exact counts.
 - Apply collector directory visit limits before filtering or sorting entries.
 - Report exact Hosted Rooms peer-reservation counts when the expiry inventory exceeds the cache limit.

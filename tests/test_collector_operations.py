@@ -440,7 +440,8 @@ def test_collect_moa_permission_failure_preserves_traces_and_updates_unrelated_o
                 assert stale.operations.moa_trace_latest_record_summary == "ok"
                 assert stale.operations.moa_trace_scan_status == "unreadable"
                 assert stale.operations.desktop_build_stamp == "new"
-                assert "operations" in stale.health.failed_sources
+                assert "moa_traces" in stale.health.failed_sources
+                assert "operations" not in stale.health.failed_sources
 
         for detail in (False, True):
             rendered = render_to_str(render_panel(12, stale, Theme(), detail=detail), no_color=True)
@@ -451,7 +452,109 @@ def test_collect_moa_permission_failure_preserves_traces_and_updates_unrelated_o
         assert recovered.operations.moa_trace_count == 0
         assert recovered.operations.moa_trace_scan_status == "complete"
         assert recovered.operations.desktop_build_stamp == "new"
-        assert "operations" not in recovered.health.failed_sources
+        assert "moa_traces" not in recovered.health.failed_sources
+
+
+def test_collect_moa_and_operations_keep_independent_last_good_state(
+    hermes_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace_dir = hermes_home / "moa-traces"
+    trace_dir.mkdir()
+    trace = trace_dir / "session.jsonl"
+    trace.write_text('{"status": "first"}\n')
+    db_path = hermes_home / "projects.db"
+    project_sql = "INSERT INTO projects (id, slug, name, created_at) VALUES (?, ?, ?, ?)"
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        create_projects_db_tables(conn, optional=False)
+        conn.execute(project_sql, ("p1", "old", "Old", "2026-07-10T00:00:00Z"))
+
+    scandir = os.scandir
+
+    def deny_trace_listing(path: Path):
+        if path == trace_dir:
+            raise PermissionError("fixture trace directory unavailable")
+        return scandir(path)
+
+    with closing(Collector(hermes_home)) as collector:
+        first = collector.collect()
+        assert first.operations.project_count == 1
+        assert first.operations.moa_trace_latest_record_summary == "first"
+
+        with closing(sqlite3.connect(db_path)) as conn, conn:
+            conn.execute(project_sql, ("p2", "new", "New", "2026-07-11T00:00:00Z"))
+        with monkeypatch.context() as context:
+            context.setattr(os, "scandir", deny_trace_listing)
+            trace_failed = collector.collect()
+        assert trace_failed.operations.project_count == 2
+        assert trace_failed.operations.moa_trace_latest_record_summary == "first"
+        assert trace_failed.operations.moa_trace_scan_status == "unreadable"
+        assert "moa_traces" in trace_failed.health.failed_sources
+        assert "operations" not in trace_failed.health.failed_sources
+
+        db_path.unlink()
+        trace.write_text('{"status": "recovered"}\n')
+        projects_failed = collector.collect()
+        assert projects_failed.operations.project_count == 2
+        assert projects_failed.operations.moa_trace_latest_record_summary == "recovered"
+        assert projects_failed.operations.moa_trace_scan_status == "complete"
+        assert "operations" in projects_failed.health.failed_sources
+        assert "moa_traces" not in projects_failed.health.failed_sources
+
+        db_path.write_bytes(b"not a sqlite database")
+        with monkeypatch.context() as context:
+            context.setattr(os, "scandir", deny_trace_listing)
+            both_failed = collector.collect()
+        assert both_failed.operations.project_count == 2
+        assert both_failed.operations.moa_trace_latest_record_summary == "recovered"
+        assert both_failed.operations.moa_trace_scan_status == "unreadable"
+        assert "operations" in both_failed.health.failed_sources
+        assert "moa_traces" in both_failed.health.failed_sources
+
+
+def test_operations_discloses_unreadable_metadata_in_listable_directories(
+    hermes_home: Path,
+) -> None:
+    trace_dir = hermes_home / "moa-traces"
+    trace_dir.mkdir()
+    (trace_dir / "session.jsonl").write_text('{"status": "ok"}\n')
+    monitor_dir = hermes_home / "pr-monitor"
+    monitor_dir.mkdir()
+    (monitor_dir / "state.json").write_text('{"repo": "acme/widget"}')
+    (hermes_home / "pr_monitor_root.json").write_text('{"repo": "acme/root"}')
+
+    with closing(Collector(hermes_home)) as collector:
+        first = collector.collect()
+        assert first.operations.moa_trace_count == 1
+        assert {monitor.repo for monitor in first.operations.pr_monitors} == {
+            "acme/widget",
+            "acme/root",
+        }
+
+        trace_dir.chmod(0o400)
+        monitor_dir.chmod(0o400)
+        try:
+            if os.access(trace_dir, os.X_OK):
+                pytest.skip("cannot enforce directory search permissions")
+            with os.scandir(trace_dir) as entries:
+                assert {entry.name for entry in entries} == {"session.jsonl"}
+            degraded = collector.collect()
+        finally:
+            trace_dir.chmod(0o700)
+            monitor_dir.chmod(0o700)
+
+        assert degraded.operations.moa_trace_count == 1
+        assert degraded.operations.moa_trace_latest_record_summary == "ok"
+        assert degraded.operations.moa_trace_scan_status == "unreadable"
+        assert degraded.operations.pr_monitor_scan_incomplete
+        assert [monitor.repo for monitor in degraded.operations.pr_monitors] == ["acme/root"]
+        assert "moa_traces" in degraded.health.failed_sources
+        assert "operations" not in degraded.health.failed_sources
+
+        recovered = collector.collect()
+        assert recovered.operations.moa_trace_scan_status == "complete"
+        assert not recovered.operations.pr_monitor_scan_incomplete
+        assert len(recovered.operations.pr_monitors) == 2
+        assert "moa_traces" not in recovered.health.failed_sources
 
 
 def test_collect_projects_db_summary(hermes_home: Path):
@@ -553,8 +656,11 @@ def test_collect_moa_traces_preserves_last_good_when_trace_dir_disappears(
     shutil.rmtree(trace_dir)
     second = c.collect()
 
-    assert second.operations == first.operations
-    assert "operations" in second.health.failed_sources
+    assert second.operations.moa_trace_count == first.operations.moa_trace_count
+    assert second.operations.moa_trace_latest_record_summary == "ok"
+    assert second.operations.moa_trace_scan_status == "unreadable"
+    assert "moa_traces" in second.health.failed_sources
+    assert "operations" not in second.health.failed_sources
     c.close()
 
 
@@ -576,8 +682,11 @@ def test_collect_moa_traces_preserves_last_good_when_trace_dir_becomes_unsafe_sy
     trace_dir.symlink_to(outside_trace_dir)
     second = c.collect()
 
-    assert second.operations == first.operations
-    assert "operations" in second.health.failed_sources
+    assert second.operations.moa_trace_count == first.operations.moa_trace_count
+    assert second.operations.moa_trace_latest_record_summary == "ok"
+    assert second.operations.moa_trace_scan_status == "unreadable"
+    assert "moa_traces" in second.health.failed_sources
+    assert "operations" not in second.health.failed_sources
     c.close()
 
 

@@ -90,7 +90,7 @@ See the Hermes Agent v0.23.5 sync and follow-up fixes in the [2026.11.29 changel
 
 ### Overview — The Full Picture
 
-The main dashboard shows all 13 panels at a glance. The header starts with the installed `hermesd` version, then shows the current profile mode and time on the right. Gateway status with PID and Hermes Agent version sits at the top (note the `discord ⚠` connection-error marker), sessions and token costs side by side, tools and config, cron and skills, logs plus profile metadata, and dedicated memory, kanban, operations, and curator panels at the bottom. The footer shows keyboard shortcuts and a polling indicator.
+The main dashboard shows all 13 panels at a glance. The header shows the installed `hermesd` version, profile mode, and time. Gateway status sits at the top and shows the PID and Hermes Agent version when available. This demo shows a stopped gateway and a red Discord status dot. Sessions and token costs sit side by side, and the footer shows keyboard shortcuts and refresh status.
 
 ![Overview](https://raw.githubusercontent.com/mudrii/hermesd/v2026.11.29/images/overview.png)
 

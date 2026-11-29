@@ -296,6 +296,14 @@ def _exists_strict(path: Path) -> bool:
     return True
 
 
+def _is_regular_file_strict(path: Path) -> bool:
+    """Check for a regular file without following symlinks or hiding I/O errors."""
+    try:
+        return S_ISREG(path.lstat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
 def _read_tail_text(path: Path, max_bytes: int) -> str:
     """Read at most the last max_bytes of path, decoded with replacement.
 

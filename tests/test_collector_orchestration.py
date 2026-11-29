@@ -304,30 +304,29 @@ def test_moa_trace_scan_is_bounded(hermes_home: Path) -> None:
     assert state.operations.moa_trace_count == _BOUNDED_SCAN_LIMIT
 
 
-def test_moa_trace_vanishing_mid_scan_does_not_fail_operations(
+def test_moa_trace_vanishing_mid_scan_does_not_fail_trace_collection(
     hermes_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A trace deleted between the listing and the newest-file stat is skipped."""
+    """A trace deleted between the listing and its metadata read is skipped."""
     traces = hermes_home / "moa-traces"
     traces.mkdir()
     (traces / "sess_real.jsonl").write_text('{"event": "aggregate"}\n')
     (traces / "sess_ghost.jsonl").write_text("{}\n")
-    real_is_file = Path.is_file
+    real_lstat = Path.lstat
 
-    def racing_is_file(self: Path) -> bool:
-        present = real_is_file(self)
-        if self.name == "sess_ghost.jsonl" and present:
-            self.unlink()
-        return present
+    def racing_lstat(self: Path) -> os.stat_result:
+        if self.name == "sess_ghost.jsonl":
+            self.unlink(missing_ok=True)
+        return real_lstat(self)
 
-    monkeypatch.setattr(Path, "is_file", racing_is_file)
+    monkeypatch.setattr(Path, "lstat", racing_lstat)
     c = Collector(hermes_home)
     try:
         state = c.collect()
     finally:
         c.close()
 
-    assert "operations" not in state.health.failed_sources
+    assert "moa_traces" not in state.health.failed_sources
     assert state.operations.moa_trace_newest_session_id == "sess_real"
 
 

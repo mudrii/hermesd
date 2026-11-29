@@ -847,7 +847,7 @@ _GUARDED_FILES = [
         _setup_api_runs,
         lambda s: s.operations.api_runs.db_present,
     ),
-    _GuardedFile("operations", "moa-traces", _setup_moa, lambda s: s.operations.moa_trace_count),
+    _GuardedFile("moa_traces", "moa-traces", _setup_moa, lambda s: s.operations.moa_trace_count),
     _GuardedFile(
         "gateway_routes", "state.db", _no_setup, lambda s: s.session_coordination.route_total
     ),
@@ -1073,7 +1073,7 @@ def test_file_replaced_by_an_escaping_symlink_keeps_failing_with_last_good(
         (
             "moa-traces",
             _setup_moa,
-            "operations",
+            "moa_traces",
             lambda s: s.operations.moa_trace_count,
             0,
         ),

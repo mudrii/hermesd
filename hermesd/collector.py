@@ -51,6 +51,7 @@ from hermesd.collect.common import (
     _file_size,
     _FileSignature,
     _int_mapping,
+    _is_regular_file_strict,
     _iso_to_epoch,
     _len_if_sized,
     _local_date,
@@ -1935,7 +1936,7 @@ class Collector:
             _SourceSpec(
                 "operations",
                 "operations",
-                lambda: self._collect_operations(results["background_processes"], health),
+                lambda: self._collect_operations(results["background_processes"]),
                 OperationsState,
             ),
             # Second writer of the `operations` field: state-snapshots/ can hold
@@ -2018,6 +2019,13 @@ class Collector:
                 fallback=lambda: self._last_source_fields(
                     "process_receipts", results["operations"], _PROCESS_RECEIPT_FIELDS
                 ),
+            ),
+            _SourceSpec(
+                "operations",
+                "moa_traces",
+                lambda: self._with_moa_traces(results["operations"]),
+                lambda: results["operations"],
+                fallback=lambda: self._last_moa_traces(results["operations"]),
             ),
             _SourceSpec(
                 "operations",
@@ -5242,7 +5250,6 @@ class Collector:
     def _collect_operations(
         self,
         background_processes: list[BackgroundProcessInfo],
-        health: _CollectionHealth,
     ) -> OperationsState:
         dashboard_process_count = sum(
             1 for process in background_processes if _is_dashboard_process(process.command)
@@ -5288,12 +5295,6 @@ class Collector:
         operations = self._with_response_store(operations)
         operations = self._with_verification_evidence(operations)
         operations = self._with_goals(operations)
-        try:
-            operations = self._with_moa_traces(operations)
-        except PermissionError as exc:
-            operations = self._last_source_fields("operations", operations, _MOA_TRACE_FIELDS)
-            operations = operations.model_copy(update={"moa_trace_scan_status": "unreadable"})
-            health.mark_failed("operations", f"MoA traces: {_safe_exception_text(exc)}")
         operations = self._with_projects(operations)
         # Two small marker stats that belong with the panel's forensics rows:
         # the PROFILE checkpoint auto-prune marker and the ROOT corrupt
@@ -5401,6 +5402,10 @@ class Collector:
             conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
             return _read_verification_evidence(conn, operations)
 
+    def _last_moa_traces(self, operations: OperationsState) -> OperationsState:
+        retained = self._last_source_fields("moa_traces", operations, _MOA_TRACE_FIELDS)
+        return retained.model_copy(update={"moa_trace_scan_status": "unreadable"})
+
     def _with_moa_traces(self, operations: OperationsState) -> OperationsState:
         cfg = self._read_yaml_reporting_stale()
         moa_cfg = _as_dict(cfg.get("moa"))
@@ -5412,7 +5417,7 @@ class Collector:
         )
         if not trace_dir.is_absolute():
             trace_dir = self._paths.shared_path(trace_dir_value)
-        last = self._last_good_by_source.get("operations")
+        last = self._last_good_by_source.get("moa_traces")
         had_last_good = last is not None and bool(last.moa_trace_count)
         if not self._present_or_confirmed_absent(
             "MoA trace directory",
@@ -5437,8 +5442,7 @@ class Collector:
             path
             for path in entries
             if path.name.endswith(".jsonl")
-            and path.is_file()
-            and not path.is_symlink()
+            and _is_regular_file_strict(path)
             and _path_resolves_under(path, self._paths.root_home)
         ]
         if not traces:
@@ -6394,21 +6398,19 @@ class Collector:
                 continue
             try:
                 entries = _bounded_directory_paths(directory, _BOUNDED_SCAN_LIMIT)
+                incomplete |= len(entries) == _BOUNDED_SCAN_LIMIT
+                paths.extend(
+                    path
+                    for path in entries
+                    if path.name.startswith(prefixes)
+                    and path.name.endswith(".json")
+                    and _is_regular_file_strict(path)
+                    and _path_resolves_under(path, base)
+                )
             except (FileNotFoundError, NotADirectoryError):
                 continue
             except PermissionError:
                 incomplete = True
-                continue
-            incomplete |= len(entries) == _BOUNDED_SCAN_LIMIT
-            paths.extend(
-                path
-                for path in entries
-                if path.name.startswith(prefixes)
-                and path.name.endswith(".json")
-                and path.is_file()
-                and not path.is_symlink()
-                and _path_resolves_under(path, base)
-            )
         # Collapse the same repo (seen across families) to its newest state;
         # files without a repo stay distinct, keyed by filename.
         deduped: dict[str, PRMonitorSummary] = {}
