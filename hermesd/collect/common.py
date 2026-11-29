@@ -291,12 +291,17 @@ def _mtime_ns(path: Path) -> int:
         return 0
 
 
-def _file_signature(path: Path) -> tuple[str, int, int] | None:
+_FileSignature = tuple[str, int, int, int]
+
+
+def _file_signature(path: Path) -> _FileSignature | None:
     try:
-        stat = path.stat()
+        metadata = path.lstat()
     except OSError:
         return None
-    return str(path), stat.st_mtime_ns, stat.st_size
+    if not S_ISREG(metadata.st_mode):
+        return None
+    return str(path), metadata.st_mtime_ns, metadata.st_size, metadata.st_ino
 
 
 _DbSourceSignature = tuple[tuple[int, int, int] | None, ...]
@@ -342,13 +347,13 @@ def _resolved_root(root: Path) -> Path:
             for st in (os.lstat(ancestor) for ancestor in (root, *root.parents))
         )
     except OSError:
-        return root.resolve(strict=False)
+        return _resolve_path_or_oserror(root)
     key = str(root)
     with _ROOT_RESOLVE_LOCK:
         cached = _ROOT_RESOLVE_CACHE.get(key)
         if cached is not None and cached[0] == signature:
             return cached[1]
-    resolved = root.resolve(strict=False)
+    resolved = _resolve_path_or_oserror(root)
     with _ROOT_RESOLVE_LOCK:
         if len(_ROOT_RESOLVE_CACHE) >= _ROOT_RESOLVE_CACHE_LIMIT:
             _ROOT_RESOLVE_CACHE.clear()
@@ -358,7 +363,7 @@ def _resolved_root(root: Path) -> Path:
 
 def _path_resolves_under(path: Path, root: Path) -> bool:
     try:
-        resolved_path = path.resolve(strict=False)
+        resolved_path = _resolve_path_or_oserror(path)
         resolved_root = _resolved_root(root)
     except (OSError, RuntimeError):
         return False

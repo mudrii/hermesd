@@ -31,6 +31,7 @@ from hermesd.collect.common import (
     _exists_strict,
     _file_signature,
     _file_size,
+    _FileSignature,
     _iso_to_epoch,
     _json_object_capped,
     _mtime,
@@ -673,7 +674,7 @@ def _live_task_from_entry(
     )
 
 
-ProcessReceiptCache = dict[str, tuple[tuple[str, int, int], float | None, ProcessReceipt | None]]
+ProcessReceiptCache = dict[str, tuple[_FileSignature, float | None, ProcessReceipt | None]]
 _MAX_PROCESS_RECEIPT_CACHE = 128
 
 

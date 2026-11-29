@@ -22,6 +22,7 @@ from hermesd.collect.common import (
     _coerce_int,
     _iso_to_epoch,
     _open_regular_file,
+    _printable_capped,
 )
 from hermesd.collect.plugins import PLUGIN_KIND_STANDALONE, gate_plugin, plugin_name_set
 from hermesd.collect.redaction import (
@@ -380,7 +381,7 @@ def _security_and_webapp_config(cfg: dict[str, Any]) -> dict[str, Any]:
     lsp_cfg = _as_dict(cfg.get("lsp"))
     return {
         "approvals_deny_count": deny_count,
-        "approvals_smart_policy": _plain_str(approvals.get("smart_policy"))[:64],
+        "approvals_smart_policy": _printable_capped(approvals.get("smart_policy"), 64),
         "security_acked_advisory_count": acked_count,
         "outbound_webhook_count": len(outbound),
         "outbound_webhook_signed_count": outbound_secret_count,

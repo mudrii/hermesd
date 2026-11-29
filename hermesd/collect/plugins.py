@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from hermesd.collect.common import _as_list
-from hermesd.collect.redaction import _redact_secret_text, _redact_secret_url, _redact_url_capped
+from hermesd.collect.redaction import _redact_secret_text, _redact_url_capped
 from hermesd.models import _FULL_REVISION_PATTERN, MANIFEST_NAMES, PluginActivation
 
 # Relay lifecycle is owned by Hermes core; an out-of-tree copy would compete for
@@ -545,7 +545,7 @@ def install_provenance(entry: object) -> InstallProvenance:
     return InstallProvenance(
         revision=revision,
         pinned_revision=revision if entry.get("pinned") is True else "",
-        source=_redact_secret_url(str(entry.get("source") or ""))[:_MAX_PROVENANCE_CHARS],
+        source=_redact_url_capped(entry.get("source"), _MAX_PROVENANCE_CHARS),
     )
 
 

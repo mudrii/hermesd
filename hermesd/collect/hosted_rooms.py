@@ -82,7 +82,8 @@ _PEER_EXPIRY_ROW_LIMIT = 10_000
 _WORK_RECORD_TYPES = ("source", "target", "pending", "invalid")
 # Upstream allows 256 active rooms, 512 tombstones, and 128 characters per ID.
 _STANDALONE_ROOM_ID_LIMIT = 1024
-_STANDALONE_ROOM_ID_BYTES_LIMIT = 512
+_HANDOFF_ROOM_ID_LIMIT = 1024
+_ROOM_ID_BYTES_LIMIT = 512
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,29 +313,32 @@ def _read_hosted_rooms(
 ) -> HostedRoomState:
     """Every hosted-room number hermesd is allowed to know, from one open."""
     room_filter = _RoomFilter()
+    membership: tuple[str, frozenset[str]] | None = None
     if imported_room_ids is not None:
         # The two stores use separate read-only snapshots. Membership stays
         # local to this connection and does not depend on SQLite's bind limit.
-        conn.create_function(
-            "is_imported_room", 1, imported_room_ids.__contains__, deterministic=True
-        )
+        membership = ("is_imported_room", imported_room_ids)
         room_filter = _RoomFilter("is_imported_room(room_id)", imported_only=True)
     elif exclude_handoffs and (handoffs := _handoff_room_selection(conn)):
         room_filter = _RoomFilter(f"(room_id IS NULL OR room_id NOT IN ({handoffs}))")
     elif exclude_room_ids:
-        conn.create_function(
-            "is_standalone_room", 1, exclude_room_ids.__contains__, deterministic=True
-        )
+        membership = ("is_standalone_room", exclude_room_ids)
         room_filter = _RoomFilter("NOT is_standalone_room(room_id)")
-    return HostedRoomState(
-        db_present=True,
-        db_size_bytes=db_size_bytes,
-        **_room_fields(conn, now=now, excluded_where=room_filter.predicate),
-        **_event_fields(conn, now=now, excluded_where=room_filter.predicate),
-        **_side_table_fields(conn, now=now, room_filter=room_filter),
-        **_peer_reservation_fields(conn, now=now, room_filter=room_filter),
-        **_deep_hosted_room_fields(conn, now=now, room_filter=room_filter),
-    )
+    if membership is not None:
+        conn.create_function(membership[0], 1, membership[1].__contains__, deterministic=True)
+    try:
+        return HostedRoomState(
+            db_present=True,
+            db_size_bytes=db_size_bytes,
+            **_room_fields(conn, now=now, excluded_where=room_filter.predicate),
+            **_event_fields(conn, now=now, excluded_where=room_filter.predicate),
+            **_side_table_fields(conn, now=now, room_filter=room_filter),
+            **_peer_reservation_fields(conn, now=now, room_filter=room_filter),
+            **_deep_hosted_room_fields(conn, now=now, room_filter=room_filter),
+        )
+    finally:
+        if membership is not None:
+            conn.create_function(membership[0], 1, None)
 
 
 _DRIVER_TASK_STATUSES = (
@@ -462,7 +466,14 @@ def _read_handoff_room_ids(conn: sqlite3.Connection) -> frozenset[str]:
     sql = _handoff_room_selection(conn)
     if not sql:
         return frozenset()
-    return frozenset(room_id for (room_id,) in conn.execute(sql) if isinstance(room_id, str))
+    rows = conn.execute(
+        "SELECT CASE WHEN typeof(room_id) = 'text' AND length(CAST(room_id AS BLOB)) <= ? "
+        f"THEN room_id END FROM ({sql}) LIMIT ?",
+        (_ROOM_ID_BYTES_LIMIT, _HANDOFF_ROOM_ID_LIMIT + 1),
+    ).fetchall()
+    if len(rows) > _HANDOFF_ROOM_ID_LIMIT or any(row[0] is None for row in rows):
+        raise RuntimeError("hosted room handoff IDs exceed the safe read limit")
+    return frozenset(room_id for (room_id,) in rows)
 
 
 def _read_standalone_room_ids(conn: sqlite3.Connection) -> frozenset[str] | None:
@@ -474,7 +485,7 @@ def _read_standalone_room_ids(conn: sqlite3.Connection) -> frozenset[str] | None
     rows = conn.execute(
         "SELECT CASE WHEN typeof(room_id) = 'text' AND length(CAST(room_id AS BLOB)) <= ? "
         f"THEN room_id END FROM hosted_rooms{where} LIMIT ?",
-        (_STANDALONE_ROOM_ID_BYTES_LIMIT, _STANDALONE_ROOM_ID_LIMIT + 1),
+        (_ROOM_ID_BYTES_LIMIT, _STANDALONE_ROOM_ID_LIMIT + 1),
     ).fetchall()
     if len(rows) > _STANDALONE_ROOM_ID_LIMIT or any(row[0] is None for row in rows):
         return None

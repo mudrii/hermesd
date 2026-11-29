@@ -47,6 +47,7 @@ from hermesd.collect.common import (
     _exists_strict,
     _file_signature,
     _file_size,
+    _FileSignature,
     _int_mapping,
     _iso_to_epoch,
     _len_if_sized,
@@ -1165,7 +1166,7 @@ class Collector:
         self._root_home = hermes_home
         self._host_rendezvous_path = host_rendezvous_path
         self._gateway_launch_readout: tuple[int, tuple[Path, str]] | None = None
-        self._installed_git_probe: tuple[tuple[str, int, int], float, tuple[str, str]] | None = None
+        self._installed_git_probe: tuple[_FileSignature, float, tuple[str, str]] | None = None
         self._managed_config_path = managed_config_path
         self._config_yaml_had_content = False
         self._hosted_rooms_primary: _HostedRoomsRaw | None = None
@@ -1216,8 +1217,8 @@ class Collector:
         self._live_log_tail = live_log_tail or _live_log_tail
         self._available_tools_cache_key: (
             tuple[
-                tuple[str, int, int] | None,
-                tuple[tuple[str, int, int] | None, ...],
+                _FileSignature | None,
+                tuple[_FileSignature | None, ...],
             ]
             | None
         ) = None
@@ -1225,9 +1226,9 @@ class Collector:
         self._gateway_last_good_state_path: Path | None = None
         # Once a gateway_state.json writer is observed dead, the unchanged file
         # cannot become authoritative merely because that numeric PID reappears.
-        self._invalidated_gateway_state_signature: tuple[str, int, int] | None = None
+        self._invalidated_gateway_state_signature: _FileSignature | None = None
         self._session_tool_names_cache: dict[
-            str, tuple[tuple[str, int, int] | None, tuple[str, ...]]
+            str, tuple[_FileSignature | None, tuple[str, ...]]
         ] = {}
         # Last successful value per source name. A source's fallback baseline
         # advances whenever that source succeeds, so one permanently failing
@@ -1247,7 +1248,7 @@ class Collector:
         self._cron_excerpt_cache: dict[
             tuple[Path, str],
             tuple[
-                tuple[str, int, int] | tuple[str, float | None],
+                _FileSignature | tuple[str, float | None],
                 tuple[str, bool, str, float | None],
             ],
         ] = {}
@@ -1294,7 +1295,7 @@ class Collector:
         # Derived values (word counts, card counts, excerpts, frontmatter)
         # keyed on the source file's signature, so an unchanged SKILL.md /
         # MEMORY.md / USER.md / SOUL.md is not re-read on every tick.
-        self._derived_file_cache: dict[str, tuple[tuple[str, int, int] | None, Any]] = {}
+        self._derived_file_cache: dict[str, tuple[_FileSignature | None, Any]] = {}
         self._kanban_board_errors: list[str] = []
         self._checkpoint_errors: list[str] = []
         # telemetry/shared_metrics/metrics.sqlite3 readout keyed on the db+WAL
@@ -1303,14 +1304,14 @@ class Collector:
         self._process_receipt_cache: ProcessReceiptCache = {}
         self._plugin_catalog_cache: (
             tuple[
-                tuple[str, int, int],
+                _FileSignature,
                 tuple[dict[str, CatalogCacheEntry], RemovedCatalogIndex] | None,
             ]
             | None
         ) = None
         self._update_history_cache: (
             tuple[
-                tuple[tuple[str, tuple[str, int, int] | None], ...],
+                tuple[tuple[str, _FileSignature | None], ...],
                 list[tuple[str, float | None, str, bool]],
             ]
             | None
@@ -4213,7 +4214,7 @@ class Collector:
         # Cache the extracted names per file, not the parsed document: routing
         # every session file through the last-good file cache kept every session
         # JSON alive for the lifetime of the process.
-        fresh_name_cache: dict[str, tuple[tuple[str, int, int] | None, tuple[str, ...]]] = {}
+        fresh_name_cache: dict[str, tuple[_FileSignature | None, tuple[str, ...]]] = {}
         for session_file in session_files:
             key = str(session_file)
             signature = signatures[key]
@@ -6391,6 +6392,8 @@ class Collector:
         """Add the root app-extension inventory without coupling its health to skills."""
         plugins, truncated = self._collect_desktop_plugins()
         path = self._paths.shared_path("desktop-installed-apps.json")
+        if not _safe_or_absent_child_path(path, self._paths.root_home):
+            raise RuntimeError("desktop installed-app registry is unsafe")
         app_count = self._signature_cached(
             "desktop_installed_app_count",
             path,
@@ -7690,7 +7693,7 @@ class Collector:
             if cached is not None:
                 return cached[1]
             return "", False, "", None
-        output_signature: tuple[str, int, int] | tuple[str, float | None]
+        output_signature: _FileSignature | tuple[str, float | None]
         output_signature = _file_signature(latest) or (latest.name, _mtime(latest))
         if cached is not None and cached[0] == output_signature:
             return cached[1]

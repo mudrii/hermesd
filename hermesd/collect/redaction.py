@@ -211,7 +211,7 @@ def _redact_secret_url(value: str, *, _depth: int = 0) -> str:
     return urlunsplit(parts._replace(netloc=netloc, query=redacted_query))
 
 
-_SCP_USERINFO_RE = re.compile(r"(?<!\S)[^/@:\s]+:[^/@\s]+@(\[[^\]\s/]+\]:|[A-Za-z0-9._-]+:)")
+_SCP_USERINFO_RE = re.compile(r"(?<!\S)[^/@:\s]+:[^/\s]+@(\[[^\]\s/]+\]:|[A-Za-z0-9._-]+:)")
 _REDACT_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _URL_REDACTION_INPUT_LIMIT = 4096
 

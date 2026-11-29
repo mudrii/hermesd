@@ -131,6 +131,39 @@ def test_named_profile_only_reads_handoff_ids(
     assert "hosted_rooms" not in state.health.failed_sources
 
 
+@pytest.mark.parametrize("oversized_id", [False, True], ids=["entry-limit", "byte-limit"])
+def test_invalid_handoff_inventory_keeps_named_profile_last_good(
+    profiled_hermes_home: Path, monkeypatch: pytest.MonkeyPatch, oversized_id: bool
+) -> None:
+    root = profiled_hermes_home
+    monkeypatch.setattr(hosted_rooms, "_HANDOFF_ROOM_ID_LIMIT", 1)
+    shared = root / "shared-state.db"
+    imported = root / "state.db"
+    _seed_room(shared, "imported", initialize=True, handed_off=True)
+    _seed_room(imported, "imported", initialize=True)
+    with closing(Collector(root, profile_name="coding", clock=lambda: _NOW)) as collector:
+        assert collector.collect().operations.hosted_rooms.active_room_count == 1
+        if oversized_id:
+            with closing(sqlite3.connect(shared)) as conn, conn:
+                conn.execute("UPDATE hosted_rooms SET room_id = ?", ("a" * 513,))
+        else:
+            _seed_room(shared, "next-import", handed_off=True)
+        current = collector.collect()
+    assert "hosted_rooms" in current.health.failed_sources
+    assert [room.room_id for room in current.operations.hosted_rooms.rooms] == ["imported"]
+
+
+def test_room_membership_filter_is_released_on_shared_connection() -> None:
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        create_shared_state_db(conn)
+        hosted_rooms._read_hosted_rooms(
+            conn, now=_NOW, db_size_bytes=0, exclude_room_ids=frozenset({"sample"})
+        )
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("SELECT is_standalone_room('sample')").fetchone()
+
+
 def test_capped_standalone_ids_only_hold_the_default_projection_during_an_outage(
     hermes_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -37,6 +37,7 @@ from hermesd.collect.common import (
     _read_text_capped,
     _safe_child_path,
     _safe_mtime,
+    _strip_controls,
 )
 from hermesd.collect.logs import _MAX_LOG_LINE_CHARS
 from hermesd.collect.redaction import _redact_secret_text
@@ -325,7 +326,7 @@ def _delivery_target_label(directory: dict[str, Any], deliver: str) -> str:
 
 def _cron_error_excerpt(error: str) -> str:
     """First non-blank line of an execution/incident error, redacted and capped."""
-    for line in error.splitlines():
+    for line in _strip_controls(error).splitlines():
         stripped = line.strip()
         if stripped:
             return _redact_secret_text(stripped)[:_EXCERPT_MAX_CHARS]

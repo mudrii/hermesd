@@ -9,12 +9,15 @@ from itertools import islice
 from pathlib import Path
 
 from hermesd.collect.common import (
+    _MAX_TEXT_READ_BYTES,
     _excerpt,
     _exists_strict,
+    _open_regular_file,
     _path_resolves_under,
     _printable_capped,
     _read_text_capped,
     _safe_capped_file,
+    _safe_or_absent_child_path,
 )
 from hermesd.collect.redaction import _redact_url_capped
 from hermesd.models import DesktopPluginInfo
@@ -56,11 +59,25 @@ def _read_sidecar_json(path: Path, root: Path) -> dict[str, object]:
 
 def read_desktop_installed_app_count(path: Path, root: Path) -> int:
     """Count entries without retaining or exporting desktop application paths."""
-    if not _safe_capped_file(path, root) or not _exists_strict(path):
+    if not _safe_or_absent_child_path(path, root):
+        raise RuntimeError("desktop installed-app registry is unsafe")
+    try:
+        with _open_regular_file(path) as handle:
+            raw = handle.read(_MAX_TEXT_READ_BYTES + 1)
+    except FileNotFoundError:
         return 0
-    data = json.loads(_read_text_capped(path, root).lstrip("\ufeff"))
+    except OSError:
+        raise RuntimeError("desktop installed-app registry is unreadable") from None
+    if len(raw) > _MAX_TEXT_READ_BYTES:
+        raise RuntimeError("desktop installed-app registry exceeds the byte limit")
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (ValueError, RecursionError):
+        raise RuntimeError("desktop installed-app registry is malformed") from None
     apps = data.get("apps") if isinstance(data, dict) else data
-    return len(apps) if isinstance(apps, list | dict) else 0
+    if not isinstance(apps, list | dict):
+        raise RuntimeError("desktop installed-app registry is not a list or map")
+    return len(apps)
 
 
 def read_desktop_plugins(root: Path, hermes_home: Path) -> tuple[list[DesktopPluginInfo], bool]:

@@ -33,7 +33,6 @@ from hermesd.collect.redaction import (
     _redact_command_string,
     _redact_secret_args,
     _redact_secret_text,
-    _redact_secret_url,
     _redact_text_fields,
     _redact_url_capped,
 )
@@ -155,7 +154,7 @@ def _summarize_breakdown(
         # Breakdown labels are rendered and serialized; URL-shaped values such
         # as billing_base_url may carry userinfo or secret query params.
         raw_label = key_fn(row) if key_fn is not None else str(row.get(key_name) or "unknown")
-        label = _redact_secret_url(raw_label)
+        label = _redact_url_capped(raw_label, 256)
         grouped.setdefault(label, []).append(row)
 
     summaries = []
@@ -257,7 +256,7 @@ def _top_sessions(rows: list[dict[str, Any]]) -> list[TopSession]:
             # Same chat-controlled free text as the session listing: redact at
             # this boundary too, before the Tokens panel or JSON snapshot sees it.
             title=_redact_secret_text(str(row.get("display_name") or row.get("title") or "")),
-            source=str(row.get("created_source") or row.get("source") or ""),
+            source=_excerpt(row.get("created_source") or row.get("source") or "", 80),
             model=str(row.get("model") or ""),
             input_tokens=_coerce_int(row.get("input_tokens")),
             output_tokens=_coerce_int(row.get("output_tokens")),
