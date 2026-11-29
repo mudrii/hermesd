@@ -132,7 +132,7 @@ def _build_populated_db(db_path: Path, *, legacy: bool = False) -> None:
             fingerprint="fp-a",
             status="running",
             owner_pid=4242,
-            owner_started=1775791399,
+            owner_started=int(_NOW - _HOUR) * 100,
             retention_until=_NOW + 12 * _HOUR,
             created_at=_NOW - 2 * _HOUR,
             updated_at=_NOW - 60.0,
@@ -326,7 +326,11 @@ def test_api_run_reservation_carries_ownership_without_a_timestamp(
 
 
 def test_api_run_owner_liveness_uses_the_injected_probe(hermes_home: Path, runs_db: Path):
-    alive = _collect(hermes_home, pid_exists=lambda pid: pid == 4242).operations.api_runs
+    alive = _collect(
+        hermes_home,
+        pid_exists=lambda pid: pid == 4242,
+        process_start_times=lambda pids: dict.fromkeys(pids, _NOW - _HOUR),
+    ).operations.api_runs
     dead = _collect(hermes_home, pid_exists=lambda pid: False).operations.api_runs
 
     alive_by_run = {item.run_id: item for item in alive.reservations}

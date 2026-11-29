@@ -3093,12 +3093,11 @@ class ApiRunReservation(BaseModel):
 
     ``fingerprint``, ``idempotency_key`` and ``scope`` never leave the reader, and
     ``status_json`` is parsed no further than the single allowlisted status word.
-    ``owner_started`` is deliberately *not* carried: upstream fills it from
+    The raw ``owner_started`` fingerprint stays in the reader: upstream fills it from
     ``gateway/status.get_process_start_time`` (``api_server_runs.py:81-87``),
     which returns ``/proc`` ticks on Linux and psutil centiseconds elsewhere. It
-    is comparable only against the same host's own reading, so hermesd reduces it
-    to "was an identity recorded at all" instead of inventing a timestamp out of
-    a unit it cannot establish.
+    is comparable against the same host's observed process start. The exported model
+    records whether a fingerprint exists and whether the owner is live.
     """
 
     run_id: str = ""

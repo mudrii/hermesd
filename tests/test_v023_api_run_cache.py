@@ -38,7 +38,12 @@ def test_api_run_cache_refreshes_ages_retention_and_pid_without_sqlite_reopen(
     with (
         closing(sqlite3.connect(path)) as writer,
         closing(
-            Collector(hermes_home, clock=lambda: now, pid_exists=live.__contains__)
+            Collector(
+                hermes_home,
+                clock=lambda: now,
+                pid_exists=live.__contains__,
+                process_start_times=lambda pids: dict.fromkeys(pids, _NOW - 30),
+            )
         ) as collector,
     ):
         create_runs_db(writer)
@@ -51,7 +56,7 @@ def test_api_run_cache_refreshes_ages_retention_and_pid_without_sqlite_reopen(
             updated_at=now - 10,
             retention_until=now + 2,
             owner_pid=4242,
-            owner_started=50,
+            owner_started=int(_NOW - 30) * 100,
         )
         insert_reservation(
             writer, "closed", fingerprint="closed", idempotency_key="closed", retention_until=now
@@ -128,3 +133,44 @@ def test_legacy_text_retention_preserves_sqlite_comparison(hermes_home: Path) ->
         )
     with closing(Collector(hermes_home, clock=lambda: _NOW)) as collector:
         assert collector.collect().operations.api_runs.retention_expired_count == 0
+
+
+def test_cached_api_run_owner_liveness_requires_a_matching_birth(
+    hermes_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = hermes_home / "runs_idempotency.db"
+    with closing(sqlite3.connect(path)) as writer, writer:
+        create_runs_db(writer)
+        insert_reservation(writer, "recorded", owner_pid=41, owner_started=int(_NOW - 10) * 100)
+        insert_reservation(writer, "legacy", idempotency_key="legacy", owner_pid=42)
+
+    starts = {41: _NOW - 10}
+    reads = []
+    original = collector_module._read_api_run_readout
+
+    def tracked(conn, **kwargs):
+        reads.append(conn)
+        return original(conn, **kwargs)
+
+    monkeypatch.setattr(collector_module, "_read_api_run_readout", tracked)
+    with closing(
+        Collector(
+            hermes_home,
+            clock=lambda: _NOW,
+            pid_exists=lambda pid: pid in {41, 42},
+            process_start_times=lambda pids: {pid: starts[pid] for pid in pids if pid in starts},
+        )
+    ) as collector:
+
+        def owners() -> dict[str, bool]:
+            return {
+                row.run_id: row.owner_alive
+                for row in collector.collect().operations.api_runs.reservations
+            }
+
+        assert owners() == {"legacy": True, "recorded": True}
+        starts[41] = _NOW
+        assert owners() == {"legacy": True, "recorded": False}
+        starts.clear()
+        assert owners() == {"legacy": True, "recorded": False}
+    assert len(reads) == 1

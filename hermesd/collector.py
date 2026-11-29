@@ -5832,14 +5832,18 @@ class Collector:
         now = self._clock()
         cached = self._api_run_cache
         if cached is not None and cached[0] == signature:
-            return operations.model_copy(update={"api_runs": cached[1].at(now, self._pid_exists)})
+            return operations.model_copy(
+                update={"api_runs": cached[1].at(now, self._pid_exists, self._process_start_times)}
+            )
         with _connect_readonly_sqlite(db_path, protected_home=self._paths.root_home) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
             readout = _read_api_run_readout(conn, now=now, db_size_bytes=_file_size(db_path))
         if readout.retention_epochs is not None and _read_db_source_signature(db_path) == signature:
             self._api_run_cache = (signature, readout)
-        return operations.model_copy(update={"api_runs": readout.at(now, self._pid_exists)})
+        return operations.model_copy(
+            update={"api_runs": readout.at(now, self._pid_exists, self._process_start_times)}
+        )
 
     def _with_delegation_live(self, operations: OperationsState) -> OperationsState:
         """Live delegation manifests from ``cache/delegation/live/``.

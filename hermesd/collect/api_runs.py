@@ -31,7 +31,7 @@ from __future__ import annotations
 import math
 import sqlite3
 from bisect import bisect_right
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -52,7 +52,12 @@ from hermesd.collect.sqlite_util import (
     _table_count,
     _table_exists,
 )
-from hermesd.models import ApiRunReservation, ApiRunReservationsState, ApiRunStatus
+from hermesd.collect.system import (
+    _fingerprint_start_epoch,
+    _observed_process_start_times,
+    _worker_identity,
+)
+from hermesd.models import ApiRunReservation, ApiRunReservationsState, ApiRunStatus, WorkerIdentity
 
 # Display cap on the reservation list. Every count beside it is a whole-table
 # aggregate, so capping the list never changes a number.
@@ -91,9 +96,21 @@ class _ReservationReadout:
     created_at: float | None
     updated_at: float | None
     retention_until: float | None
+    owner_started: int
 
-    def at(self, now: float, pid_exists: Callable[[int], bool]) -> ApiRunReservation:
-        pid = self.reservation.owner_pid
+    def at(
+        self,
+        now: float,
+        pid_exists: Callable[[int], bool],
+        observed: Mapping[int, float],
+    ) -> ApiRunReservation:
+        owner = _worker_identity(
+            self.reservation.owner_pid,
+            _fingerprint_start_epoch(str(self.owner_started)) if self.owner_started else None,
+            observed,
+            pid_exists,
+            legacy=not self.owner_started,
+        )
         return self.reservation.model_copy(
             update={
                 "created_at_age_seconds": _age_seconds(self.created_at, now),
@@ -101,7 +118,7 @@ class _ReservationReadout:
                 "retention_remaining_seconds": (
                     self.retention_until - now if self.retention_until is not None else None
                 ),
-                "owner_alive": pid > 0 and pid_exists(pid),
+                "owner_alive": owner in {WorkerIdentity.LIVE, WorkerIdentity.LEGACY},
             }
         )
 
@@ -114,10 +131,23 @@ class _ApiRunReadout:
     oldest_epoch: float | None = None
     retention_epochs: tuple[int | float, ...] | None = ()
 
-    def at(self, now: float, pid_exists: Callable[[int], bool]) -> ApiRunReservationsState:
+    def at(
+        self,
+        now: float,
+        pid_exists: Callable[[int], bool],
+        process_start_times: Callable[[Sequence[int]], Mapping[int, float]],
+    ) -> ApiRunReservationsState:
+        pids = sorted(
+            {
+                item.reservation.owner_pid
+                for item in self.reservations
+                if item.owner_started and item.reservation.owner_pid
+            }
+        )
+        observed = process_start_times(pids) if pids else {}
         return self.summary.model_copy(
             update={
-                "reservations": [item.at(now, pid_exists) for item in self.reservations],
+                "reservations": [item.at(now, pid_exists, observed) for item in self.reservations],
                 "retention_expired_count": (
                     bisect_right(self.retention_epochs, now)
                     if self.retention_epochs is not None
@@ -136,7 +166,9 @@ def _read_api_runs(
     db_size_bytes: int,
     pid_exists: Callable[[int], bool],
 ) -> ApiRunReservationsState:
-    return _read_api_run_readout(conn, now=now, db_size_bytes=db_size_bytes).at(now, pid_exists)
+    return _read_api_run_readout(conn, now=now, db_size_bytes=db_size_bytes).at(
+        now, pid_exists, _observed_process_start_times
+    )
 
 
 def _read_api_run_readout(
@@ -246,18 +278,19 @@ def _reservation_rows(
 
 
 def _reservation_readout(row: dict[str, Any]) -> _ReservationReadout:
+    owner_started = max(0, _coerce_int(row.get("owner_started")))
     return _ReservationReadout(
         reservation=ApiRunReservation(
             run_id=_printable_capped(row.get("run_id"), MAX_API_RUN_TEXT_CHARS),
             status=_allowlisted_status(row.get("status_json")),
             acknowledged=_optional_epoch(row.get("acknowledged_at")) is not None,
             owner_pid=_coerce_pid(row.get("owner_pid")),
-            # owner_started has platform-specific units; expose only presence.
-            owner_started_recorded=_coerce_int(row.get("owner_started")) > 0,
+            owner_started_recorded=owner_started > 0,
         ),
         created_at=_optional_epoch(row.get("created_at")),
         updated_at=_optional_epoch(row.get("updated_at")),
         retention_until=_optional_epoch(row.get("retention_until")),
+        owner_started=owner_started,
     )
 
 
