@@ -69,6 +69,8 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
         lines.append(f" ({behind} behind)", style=theme.ui_warn)
     elif gw.update_available or state.update_available:
         lines.append(" (update available)", style=theme.ui_warn)
+    elif gw.update_check_status in {"stale", "unavailable"}:
+        lines.append(f" (update check {gw.update_check_status})", style=theme.ui_warn)
 
     if gw.platforms:
         lines.append("    ")
@@ -377,7 +379,13 @@ def _status_header(state: DashboardState, theme: Theme) -> Text:
             f"\n  Installed Hermes {prefix}{installed_version}",
             style=theme.ui_accent,
         )
-    if installed_version or gw.update_available or state.update_available or state.version_behind:
+    if (
+        installed_version
+        or gw.update_available
+        or state.update_available
+        or state.version_behind
+        or gw.update_check_status != "unknown"
+    ):
         if not installed_version:
             header.append("\n  Hermes updates", style=theme.ui_accent)
         behind = gw.updates_behind or state.version_behind
@@ -392,8 +400,10 @@ def _status_header(state: DashboardState, theme: Theme) -> Text:
             header.append(
                 f"  (update available{target} — run 'hermes update')", style=theme.ui_warn
             )
-        else:
+        elif gw.update_check_status == "current":
             header.append("  (up to date)", style=theme.ui_ok)
+        else:
+            header.append(f"  (update check {gw.update_check_status})", style=theme.ui_warn)
         source_meta: list[str] = []
         if gw.update_channel:
             source_meta.append(f"channel {sanitize_terminal_text(gw.update_channel)}")

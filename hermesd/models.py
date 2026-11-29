@@ -226,6 +226,9 @@ class DeadTargetSummary(BaseModel):
     age_seconds: float | None = None
 
 
+UpdateCheckStatus = Literal["unknown", "current", "stale", "unavailable"]
+
+
 class GatewayState(BaseModel):
     pid: int = 0
     # Live and serving: the recorded ``gateway_state`` is ``running`` or ``degraded``
@@ -247,6 +250,7 @@ class GatewayState(BaseModel):
     updates_behind: int = 0
     # True when source-checks/<id>.json reports updateAvailable (including behind == -1).
     update_available: bool = False
+    update_check_status: UpdateCheckStatus = "unknown"
     update_channel: str = ""
     update_source_version: str = ""
     update_ahead_of_release: bool = False

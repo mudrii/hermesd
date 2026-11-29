@@ -13,6 +13,7 @@ import functools
 import hashlib
 import heapq
 import json
+import math
 import os
 import re
 import socket
@@ -473,6 +474,7 @@ from hermesd.models import (
     ToolGatewayRoute,
     ToolsetAvailability,
     ToolStats,
+    UpdateCheckStatus,
     UsageAnalytics,
     WorkerIdentity,
 )
@@ -622,6 +624,7 @@ _GATEWAY_VERSION_FIELDS = (
     "hermes_version",
     "updates_behind",
     "update_available",
+    "update_check_status",
     "update_channel",
     "update_source_version",
     "update_ahead_of_release",
@@ -629,6 +632,9 @@ _GATEWAY_VERSION_FIELDS = (
     "update_held",
     "update_dirty",
 )
+# Match the tagged Agent source-check cache validity windows.
+_SOURCE_CHECK_TTL_SECONDS = 24 * 3600
+_SOURCE_CHECK_ERROR_TTL_SECONDS = 3600
 _FLEET_RELAY_FIELDS = ("fleet_relay",)
 _FLEET_CONNECTION_FIELDS = (
     "connections_present",
@@ -3624,37 +3630,56 @@ class Collector:
 
     def _matching_source_check(
         self, home: Path, install: Path, installed_commit: str
-    ) -> dict[str, Any]:
+    ) -> tuple[UpdateCheckStatus, JsonMapping]:
+        no_match: tuple[UpdateCheckStatus, JsonMapping] = ("unknown", {})
         if not installed_commit:
-            return {}
+            return no_match
         sc_dir = home / "source-checks"
         if not _safe_child_path(sc_dir, self._paths.root_home) or not sc_dir.is_dir():
-            return {}
+            return no_match
         try:
             root = _resolve_path_or_oserror(self._paths.root_home)
             canonical_home = _resolve_path_or_oserror(home)
             canonical_install = _resolve_path_or_oserror(install)
         except OSError:
-            return {}
+            return no_match
         if not canonical_install.is_relative_to(root) or not canonical_home.is_relative_to(root):
-            return {}
+            return no_match
         install_id = hashlib.sha256(str(canonical_install).encode("utf-8")).hexdigest()[:16]
         expected = sc_dir / f"{install_id}.json"
 
-        def matching_status(path: Path) -> dict[str, Any]:
+        now = self._clock()
+
+        def matching_status(path: Path) -> tuple[UpdateCheckStatus, JsonMapping]:
             raw = self._read_json_confined(path)
             identity = _as_dict(raw.get("identity"))
             if identity.get("root") != str(canonical_install) or identity.get("home") not in (
                 None,
                 str(canonical_home),
             ):
-                return {}
+                return no_match
             if identity.get("head") != installed_commit:
-                return {}
-            return _as_dict(raw.get("status"))
+                return no_match
+            status = _as_dict(raw.get("status"))
+            observed_at = raw.get("ts")
+            if (
+                status.get("supported") is not True
+                or not isinstance(observed_at, (int, float))
+                or isinstance(observed_at, bool)
+                or (isinstance(observed_at, float) and not math.isfinite(observed_at))
+                or observed_at < 0
+                or observed_at > now
+            ):
+                return "unavailable", {}
+            failed = bool(status.get("error"))
+            ttl = _SOURCE_CHECK_ERROR_TTL_SECONDS if failed else _SOURCE_CHECK_TTL_SECONDS
+            if observed_at <= now - ttl:
+                return "stale", {}
+            return ("unavailable" if failed else "current"), status
 
-        if status := matching_status(expected):
-            return status
+        result = matching_status(expected)
+        if result[1]:
+            return result
         candidates: list[tuple[float, str, Path]] = []
         with contextlib.suppress(OSError), os.scandir(sc_dir) as entries:
             for entry in islice(entries, _BOUNDED_SCAN_LIMIT):
@@ -3672,20 +3697,29 @@ class Collector:
                         else:
                             heapq.heappushpop(candidates, candidate)
         for _, _, path in sorted(candidates, reverse=True):
-            if status := matching_status(path):
-                return status
-        return {}
+            alternative = matching_status(path)
+            if alternative[1]:
+                return alternative
+            if result[0] == "unknown":
+                result = alternative
+        return result
 
     def _read_source_check_info(
         self, *, launch_home: Path | None = None, installed_commit: str = ""
     ) -> dict[str, Any]:
         root = self._paths.shared_path()
         install = self._paths.shared_path("hermes-agent")
-        status = self._matching_source_check(launch_home or root, install, installed_commit)
-        if not status and launch_home and launch_home != root:
-            status = self._matching_source_check(root, install, installed_commit)
-        if not status:
-            status = dict(self._read_json_confined(self._paths.shared_path(".update_check")))
+        check_status, status = self._matching_source_check(
+            launch_home or root, install, installed_commit
+        )
+        if check_status == "unknown" and launch_home and launch_home != root:
+            check_status, status = self._matching_source_check(root, install, installed_commit)
+        if check_status == "unknown":
+            status = self._read_json_confined(self._paths.shared_path(".update_check"))
+            if status:
+                check_status = "unavailable" if status.get("error") else "current"
+        if check_status != "current":
+            status = {}
         raw_behind = status.get("behind")
         behind_int = (
             raw_behind
@@ -3699,6 +3733,7 @@ class Collector:
         return {
             "updates_behind": updates_behind,
             "update_available": update_available,
+            "update_check_status": check_status,
             "update_channel": _excerpt(status.get("channel") or "", 64),
             "update_source_version": _excerpt(status.get("sourceVersion") or "", 64),
             "update_ahead_of_release": status.get("aheadOfRelease") is True,
