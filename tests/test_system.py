@@ -40,6 +40,17 @@ def test_proc_start_times_reads_boot_time_and_starttime(monkeypatch: pytest.Monk
     assert system._proc_start_times([42, 7]) == {42: 1005.0}
 
 
+@pytest.mark.parametrize(("state", "alive"), [("S", True), ("Z", False), ("X", False)])
+def test_linux_pid_liveness_uses_process_state(
+    monkeypatch: pytest.MonkeyPatch, state: str, alive: bool
+) -> None:
+    _fake_proc(monkeypatch, {"/proc/42/stat": f"42 (test ) worker) {state}\n"})
+    monkeypatch.setattr(system.sys, "platform", "linux")
+    monkeypatch.setattr(system.os, "kill", lambda pid, signal: None)
+
+    assert system._pid_exists(42) is alive
+
+
 def test_observed_start_times_skip_ps_when_proc_answers_everything(
     monkeypatch: pytest.MonkeyPatch,
 ):

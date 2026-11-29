@@ -64,6 +64,10 @@ _KINFO_PROC_SIZE = 648
 _CTL_KERN, _KERN_PROC, _KERN_PROC_PID = 1, 14, 1
 _KERN_BOOTTIME = 21
 _TIMEVAL = struct.Struct("=qi")
+# In the 64-bit extern_proc header, p_stat follows a timeval-sized union,
+# two pointers and the four-byte p_flag. XNU's SZOMB is 5 (sys/proc.h).
+_DARWIN_PROC_STATUS_OFFSET = 36
+_DARWIN_ZOMBIE_STATUS = 5
 
 
 def _pid_exists(pid: int) -> bool:
@@ -76,7 +80,16 @@ def _pid_exists(pid: int) -> bool:
     except (ProcessLookupError, OverflowError):
         return False
     except PermissionError:
-        return True
+        pass
+    # The PID table keeps zombies until they are reaped. A successful signal
+    # probe (or permission denial) does not prove the process can still run.
+    if sys.platform == "linux":
+        with contextlib.suppress(OSError, ValueError, IndexError):
+            return _proc_stat_fields(pid)[0] not in {"Z", "X", "x"}
+    elif sys.platform == "darwin":
+        info = _darwin_process_info(pid)
+        if info and len(info) > _DARWIN_PROC_STATUS_OFFSET:
+            return info[_DARWIN_PROC_STATUS_OFFSET] != _DARWIN_ZOMBIE_STATUS
     return True
 
 
@@ -87,6 +100,12 @@ def _proc_boot_epoch() -> float | None:
             if line.startswith("btime "):
                 return float(line.split()[1])
     return None
+
+
+def _proc_stat_fields(pid: int) -> list[str]:
+    stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    # Field 2 (comm) may contain spaces and parentheses. Start at field 3.
+    return stat[stat.rindex(")") + 1 :].split()
 
 
 def _proc_start_times(pids: Sequence[int]) -> dict[int, float]:
@@ -103,11 +122,7 @@ def _proc_start_times(pids: Sequence[int]) -> dict[int, float]:
     observed: dict[int, float] = {}
     for pid in pids:
         with contextlib.suppress(OSError, ValueError, IndexError):
-            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-            # Field 2 (comm) may contain spaces and parentheses, so anchor on the
-            # final ')' and count from field 3: starttime is field 22 → index 19.
-            fields = stat[stat.rindex(")") + 1 :].split()
-            observed[pid] = boot + int(fields[19]) / tick
+            observed[pid] = boot + int(_proc_stat_fields(pid)[19]) / tick
     return observed
 
 
@@ -195,6 +210,18 @@ def _darwin_boot_epoch() -> float | None:
     return None
 
 
+def _darwin_process_info(pid: int) -> bytes | None:
+    libc = _darwin_libc()
+    if libc is None:
+        return None
+    mib = (ctypes.c_int * 4)(_CTL_KERN, _KERN_PROC, _KERN_PROC_PID, pid)
+    buffer = ctypes.create_string_buffer(_KINFO_PROC_SIZE)
+    size = ctypes.c_size_t(_KINFO_PROC_SIZE)
+    if libc.sysctl(mib, 4, buffer, ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
+        return None
+    return buffer.raw[: size.value]
+
+
 def _darwin_start_times(pids: Sequence[int]) -> dict[int, float | None]:
     """macOS start times straight from the kernel, without spawning ``ps``.
 
@@ -205,24 +232,19 @@ def _darwin_start_times(pids: Sequence[int]) -> dict[int, float | None]:
     """
     if sys.platform != "darwin":
         return {}
-    libc = _darwin_libc()
-    if libc is None:
-        return {}
     observed: dict[int, float | None] = {}
     for pid in pids:
         if pid <= 0 or pid > _MAX_PID:
             continue
-        mib = (ctypes.c_int * 4)(_CTL_KERN, _KERN_PROC, _KERN_PROC_PID, pid)
-        buffer = ctypes.create_string_buffer(_KINFO_PROC_SIZE)
-        size = ctypes.c_size_t(_KINFO_PROC_SIZE)
-        if libc.sysctl(mib, 4, buffer, ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
+        info = _darwin_process_info(pid)
+        if info is None:
             continue
-        if size.value == 0:
+        if not info:
             observed[pid] = None
             continue
-        if size.value < _TIMEVAL.size:
+        if len(info) < _TIMEVAL.size:
             continue
-        seconds, micros = _TIMEVAL.unpack_from(buffer.raw, 0)
+        seconds, micros = _TIMEVAL.unpack_from(info)
         if seconds > 0 and 0 <= micros < 1_000_000:
             observed[pid] = seconds + micros / 1_000_000
     return observed
