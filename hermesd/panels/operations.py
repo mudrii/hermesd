@@ -144,6 +144,9 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     lines = Text()
     if state.runtime.estop_engaged:
         lines.append(f"  {estop_banner(state.runtime)}\n", style=f"bold {theme.ui_error}")
+    if ops.response_unsettled_key_count:
+        lines.append("  Response keys: ", style=theme.ui_label)
+        lines.append(f"{ops.response_unsettled_key_count} unsettled\n", style=theme.banner_text)
     lines.append("  Dashboard: ", style=theme.ui_label)
     lines.append(f"{ops.dashboard_process_count} proc\n", style=theme.banner_text)
     lines.append("  Model Caches: ", style=theme.ui_label)
@@ -645,6 +648,29 @@ def _hosted_room_summary_table(hosted: HostedRoomState, theme: Theme) -> Table:
             f"{hosted.expired_peer_reservation_count} expired · "
             f"{hosted.revoked_peer_reservation_count} revoked",
         )
+    if hosted.driver_task_status_counts or hosted.driver_active_lease_count:
+        leases = hosted.driver_active_lease_count
+        unit = "lease" if leases == 1 else "leases"
+        tasks = [
+            f"{count} {sanitize_terminal_text(status)}"
+            for status, count in sorted(hosted.driver_task_status_counts.items())
+        ]
+        table.add_row("Driver Work", escape(" · ".join([*tasks, f"{leases} active {unit}"])))
+    if hosted.owed_revoke_count or hosted.owed_revoke_held_count:
+        table.add_row(
+            "Owed Revokes",
+            f"{hosted.owed_revoke_count} recorded · {hosted.owed_revoke_held_count} held",
+        )
+    if hosted.attachment_count or hosted.attachment_blob_bytes:
+        table.add_row(
+            "Attachments",
+            f"{hosted.attachment_count} attachments · {_size_label(hosted.attachment_blob_bytes)}",
+        )
+    if hosted.replica_count or hosted.replica_lag_events:
+        table.add_row(
+            "Replicas",
+            f"{hosted.replica_count} replicas · {hosted.replica_lag_events} events behind",
+        )
     if hosted.rooms_truncated:
         table.add_row("Room List", _truncation_label(len(hosted.rooms), hosted.room_count))
     return table
@@ -799,6 +825,11 @@ def _summary_table(ops: OperationsState, theme: Theme) -> Table:
             f"{ops.conversation_count} conversations  {ops.response_count} responses  "
             f"{_size_label(ops.response_store_size_bytes)}",
         )
+        if ops.response_idem_count or ops.response_unsettled_key_count:
+            summary.add_row(
+                "Response Idempotency",
+                f"{ops.response_idem_count} keys · {ops.response_unsettled_key_count} unsettled",
+            )
     if ops.verification_db_present:
         summary.add_row(
             "Verification",

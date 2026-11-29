@@ -734,7 +734,18 @@ def _api_runs(**fields: object) -> ApiRunReservationsState:
 
 
 def test_operations_detail_renders_hosted_room_section() -> None:
-    state = _ops_state(hosted_rooms=_hosted_rooms())
+    state = _ops_state(
+        hosted_rooms=_hosted_rooms(
+            driver_task_status_counts={"running": 2},
+            driver_active_lease_count=1,
+            owed_revoke_count=4,
+            owed_revoke_held_count=3,
+            attachment_count=5,
+            attachment_blob_bytes=1024,
+            replica_count=6,
+            replica_lag_events=7,
+        )
+    )
     text = render_to_str(render_operations(state, Theme(), detail=True), width=200, no_color=True)
 
     assert "Hosted Rooms" in text
@@ -745,8 +756,24 @@ def test_operations_detail_renders_hosted_room_section() -> None:
     # latest_seq is derived from next_seq, never stored beside it.
     assert "Latest Seq" in text
     assert "1 live · 1 expired · 1 revoked" in text
+    assert "2 running · 1 active lease" in text
+    assert "4 recorded · 3 held" in text
+    assert "5 attachments" in text
+    assert "6 replicas · 7 events behind" in text
     # The scope note is part of the section, not a footnote elsewhere.
     assert "shared-state.db" in text
+
+
+def test_operations_shows_unsettled_response_keys() -> None:
+    state = _ops_state(
+        response_store_present=True,
+        response_idem_count=9,
+        response_unsettled_key_count=2,
+    )
+    detail = render_to_str(render_operations(state, Theme(), detail=True), width=140, no_color=True)
+    compact = render_to_str(render_operations(state, Theme()), width=100, no_color=True)
+    assert "9 keys · 2 unsettled" in detail
+    assert "2 unsettled" in compact
 
 
 def test_operations_detail_omits_hosted_rooms_when_the_database_is_absent() -> None:
