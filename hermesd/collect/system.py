@@ -197,7 +197,10 @@ def _darwin_libc() -> ctypes.CDLL | None:
 
 def _darwin_boot_epoch() -> float | None:
     """Current macOS boot time from the kernel, including clock adjustments."""
-    if sys.platform != "darwin" or (libc := _darwin_libc()) is None:
+    if sys.platform != "darwin":
+        return None
+    libc = _darwin_libc()
+    if libc is None:
         return None
     mib = (ctypes.c_int * 2)(_CTL_KERN, _KERN_BOOTTIME)
     buffer = ctypes.create_string_buffer(16)
