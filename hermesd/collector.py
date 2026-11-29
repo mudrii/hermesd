@@ -359,11 +359,12 @@ from hermesd.collect.sqlite_util import (
 )
 from hermesd.collect.system import (
     _RECENT_ACTIVITY_WINDOW_SECONDS,
+    GitCheckpointRef,
     _fingerprint_start_epoch,
+    _git_checkpoint_count,
     _git_checkpoint_summary,
     _git_ref_signature,
     _git_v2_project_refs,
-    _git_v2_ref_signature,
     _is_safe_checkpoint_hash,
     _kanban_worker_identity,
     _latest_runtime_activity_age,
@@ -1216,6 +1217,8 @@ class Collector:
         self._checkpoint_summary_cache: dict[
             str, tuple[tuple[int, ...], tuple[int, float | None, str]]
         ] = {}
+        self._checkpoint_v2_counts: dict[str, int] = {}
+        self._checkpoint_v2_history: tuple[object, ...] | None = None
         # Derived values (word counts, card counts, excerpts, frontmatter)
         # keyed on the source file's signature, so an unchanged SKILL.md /
         # MEMORY.md / USER.md / SOUL.md is not re-read on every tick.
@@ -1294,7 +1297,7 @@ class Collector:
         self._checkpoint_summary_cache = {
             key: entry
             for key, entry in self._checkpoint_summary_cache.items()
-            if not _path_confirmed_gone(Path(key.partition(":refs/hermes/")[0]))
+            if not _path_confirmed_gone(Path(key))
         }
         profiles_dir = self._paths.shared_path("profiles")
         self._profile_count_cache = {
@@ -6616,6 +6619,7 @@ class Collector:
             not _safe_child_path(checkpoints_dir, self._paths.profile_home)
             or not checkpoints_dir.is_dir()
         ):
+            self._checkpoint_v2_counts.clear()
             return []
 
         prior_by_id = {
@@ -6633,6 +6637,8 @@ class Collector:
         ):
             checkpoints.extend(self._collect_checkpoints_v2(store_dir, prior_by_id))
             seen_ids.update(cp.repo_id for cp in checkpoints)
+        else:
+            self._checkpoint_v2_counts.clear()
 
         # Legacy v1 per-workdir bare repos directly under checkpoints/<hash16>/
         for repo_dir in sorted(islice(checkpoints_dir.iterdir(), _BOUNDED_SCAN_LIMIT)):
@@ -6681,9 +6687,22 @@ class Collector:
                     data = self._read_json_confined(entry, root=self._paths.profile_home)
                     if data:
                         project_meta[entry.stem] = data
-        hash_ids = sorted(set(_git_v2_project_refs(store_dir)) | set(project_meta))[
-            :_BOUNDED_SCAN_LIMIT
-        ]
+        refs = _git_v2_project_refs(store_dir)
+        store_stat = store_dir.stat()
+        history = (
+            store_stat.st_dev,
+            store_stat.st_ino,
+            _file_signature(store_dir / "shallow"),
+            _file_signature(store_dir / "info" / "grafts"),
+        )
+        if history != self._checkpoint_v2_history:
+            self._checkpoint_v2_counts.clear()
+            self._checkpoint_v2_history = history
+        hash_ids = sorted(refs.keys() | project_meta.keys())[:_BOUNDED_SCAN_LIMIT]
+        active_oids = {tip.oid for tip in refs.values()}
+        self._checkpoint_v2_counts = {
+            oid: count for oid, count in self._checkpoint_v2_counts.items() if oid in active_oids
+        }
         results: list[CheckpointInfo] = []
         for hash_id in hash_ids:
             try:
@@ -6692,6 +6711,7 @@ class Collector:
                         store_dir,
                         hash_id,
                         project_meta.get(hash_id) or {},
+                        refs.get(hash_id),
                         gc_pending=gc_pending,
                     )
                 )
@@ -6707,14 +6727,23 @@ class Collector:
         store_dir: Path,
         hash_id: str,
         meta: Mapping[str, Any],
+        tip: GitCheckpointRef | None,
         *,
         gc_pending: bool,
     ) -> CheckpointInfo:
         raw_workdir = str(meta.get("workdir") or "").strip()
         workdir = _printable_capped(_redact_secret_text(raw_workdir[:4096]), 256)
-        commit_count, last_checkpoint_at, last_reason = self._checkpoint_v2_summary(
-            store_dir, hash_id
-        )
+        commit_count = 0
+        last_checkpoint_at = None
+        last_reason = ""
+        if tip is not None:
+            cached_count = self._checkpoint_v2_counts.get(tip.oid)
+            if cached_count is None:
+                cached_count = _git_checkpoint_count(store_dir, tip.oid)
+                self._checkpoint_v2_counts[tip.oid] = cached_count
+            commit_count = cached_count
+            last_checkpoint_at = tip.timestamp
+            last_reason = tip.reason
         if last_checkpoint_at is None:
             last_touch = _coerce_float(meta.get("last_touch"))
             if last_touch > 0:
@@ -6730,29 +6759,6 @@ class Collector:
             storage_version=2,
             gc_pending=gc_pending,
         )
-
-    def _checkpoint_v2_summary(
-        self, store_dir: Path, hash_id: str
-    ) -> tuple[int, float | None, str]:
-        ref_name = f"refs/hermes/{hash_id}"
-        key = f"{store_dir}:{ref_name}"
-        head_path = store_dir / "HEAD"
-        if head_path.is_symlink():
-            raise OSError(f"Refusing to inspect symlinked checkpoint store HEAD: {head_path}")
-        ref_path = store_dir / "refs" / "hermes" / hash_id
-        if ref_path.is_symlink() or (
-            _exists_strict(ref_path) and not _path_resolves_under(ref_path, store_dir)
-        ):
-            raise OSError(f"Refusing to inspect unsafe checkpoint ref: {ref_path}")
-        if not _exists_strict(head_path):
-            return 0, None, ""
-        signature = _git_v2_ref_signature(store_dir, hash_id)
-        cached = self._checkpoint_summary_cache.get(key)
-        if cached is not None and cached[0] == signature:
-            return cached[1]
-        summary = _git_checkpoint_summary(store_dir, ref=ref_name)
-        self._checkpoint_summary_cache[key] = (signature, summary)
-        return summary
 
     def _summarize_checkpoint(self, repo_dir: Path) -> CheckpointInfo:
         workdir_file = repo_dir / "HERMES_WORKDIR"

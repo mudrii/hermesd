@@ -14,6 +14,7 @@ import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import NamedTuple
 
 from hermesd.collect.common import (
     _age_seconds,
@@ -25,7 +26,6 @@ from hermesd.collect.common import (
     _mtime,
     _mtime_ns,
     _optional_epoch,
-    _path_resolves_under,
     _read_text_capped,
 )
 from hermesd.models import ProcessLiveness, WorkerIdentity
@@ -290,60 +290,50 @@ def _git_ref_signature(repo_dir: Path) -> tuple[int, ...]:
     )
 
 
-def _git_v2_ref_signature(store_dir: Path, hash_id: str) -> tuple[int, ...]:
-    """Cheap fingerprint of one project ref inside a v2 shared checkpoint store."""
+def _is_safe_checkpoint_hash(name: str) -> bool:
+    """Validate a single-segment checkpoint project hash / ref suffix."""
     return (
-        _mtime_ns(store_dir / "refs" / "hermes" / hash_id),
-        _mtime_ns(store_dir / "packed-refs"),
-        _mtime_ns(store_dir / "projects" / f"{hash_id}.json"),
+        bool(name)
+        and not name.startswith("-")
+        and len(name) <= 64
+        and all(ch in "0123456789abcdefABCDEF_-" for ch in name)
     )
 
 
-def _is_safe_checkpoint_hash(name: str) -> bool:
-    """Validate a single-segment checkpoint project hash / ref suffix."""
-    return bool(name) and len(name) <= 64 and all(ch in "0123456789abcdefABCDEF_-" for ch in name)
+def _is_checkpoint_oid(value: str) -> bool:
+    return len(value) in (40, 64) and all(ch in "0123456789abcdef" for ch in value)
 
 
-def _git_v2_project_refs(store_dir: Path) -> list[str]:
-    """Project hash ids present under refs/hermes/* or packed-refs in a v2 store."""
-    found: set[str] = set()
-    hermes_refs = store_dir / "refs" / "hermes"
-    if (
-        not hermes_refs.is_symlink()
-        and _path_resolves_under(hermes_refs, store_dir)
-        and hermes_refs.is_dir()
+def _validate_checkpoint_repo(repo_dir: Path) -> None:
+    for relative in (
+        "HEAD",
+        "config",
+        "packed-refs",
+        "refs",
+        "refs/hermes",
+        "objects",
+        "objects/info",
+        "objects/pack",
+        "info",
+        "info/grafts",
+        "shallow",
     ):
-        with contextlib.suppress(OSError):
-            for idx, entry in enumerate(hermes_refs.iterdir()):
-                if idx >= _GIT_REF_SCAN_LIMIT:
-                    break
-                if (
-                    not entry.is_symlink()
-                    and entry.is_file()
-                    and _is_safe_checkpoint_hash(entry.name)
-                ):
-                    found.add(entry.name)
-    packed = store_dir / "packed-refs"
-    if not packed.is_symlink() and packed.is_file():
-        for line in _read_text_capped(packed, store_dir).splitlines():
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#") or stripped.startswith("^"):
-                continue
-            parts = stripped.split(None, 1)
-            if len(parts) == 2 and parts[1].startswith("refs/hermes/"):
-                suffix = parts[1].removeprefix("refs/hermes/")
-                if _is_safe_checkpoint_hash(suffix):
-                    found.add(suffix)
-    return sorted(found)[:_GIT_REF_SCAN_LIMIT]
+        if (repo_dir / relative).is_symlink():
+            raise OSError(f"Refusing to inspect symlinked checkpoint Git artifact: {relative}")
+    for relative in ("commondir", "objects/info/alternates", "objects/info/http-alternates"):
+        path = repo_dir / relative
+        if path.is_symlink() or path.exists():
+            raise OSError(f"Refusing to inspect redirected checkpoint Git store: {relative}")
 
 
-def _git_checkpoint_summary(repo_dir: Path, *, ref: str = "HEAD") -> tuple[int, float | None, str]:
+def _read_checkpoint_git(repo_dir: Path, *args: str) -> str:
     git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     git_env.update(
         GIT_CONFIG_NOSYSTEM="1",
         GIT_CONFIG_GLOBAL=os.devnull,
         GIT_ALLOW_PROTOCOL="",
         GIT_NO_LAZY_FETCH="1",
+        GIT_NO_REPLACE_OBJECTS="1",
         GIT_OPTIONAL_LOCKS="0",
         LC_ALL="C",
     )
@@ -353,34 +343,97 @@ def _git_checkpoint_summary(repo_dir: Path, *, ref: str = "HEAD") -> tuple[int, 
         f"safe.directory={repo_dir.resolve()}",
         "-c",
         "core.fsmonitor=false",
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "maintenance.auto=false",
         "--git-dir",
         str(repo_dir),
     ]
 
-    def read_metadata(*args: str) -> str:
-        result = subprocess.run(
-            [*git_prefix, *args],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=git_env,
-            check=False,
-            timeout=_GIT_SUBPROCESS_TIMEOUT_SECONDS,
-        )
-        if result.returncode != 0:
-            raise OSError(f"git {args[0]} failed while reading checkpoint metadata")
-        return result.stdout.strip()
+    result = subprocess.run(
+        [*git_prefix, *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=git_env,
+        check=False,
+        timeout=_GIT_SUBPROCESS_TIMEOUT_SECONDS,
+    )
+    if result.returncode != 0:
+        raise OSError(f"git {args[0]} failed while reading checkpoint metadata")
+    return result.stdout.rstrip("\n")
 
-    raw_count = read_metadata("rev-list", "--count", "--ignore-missing", ref)
+
+class GitCheckpointRef(NamedTuple):
+    oid: str
+    timestamp: float | None
+    reason: str
+
+
+def _git_v2_project_refs(store_dir: Path) -> dict[str, GitCheckpointRef]:
+    """Read loose and packed v2 tips and their latest checkpoint metadata in one command."""
+    _validate_checkpoint_repo(store_dir)
+    if not (store_dir / "HEAD").is_file():
+        return {}
+    loose = store_dir / "refs" / "hermes"
+    if loose.is_dir():
+        with os.scandir(loose) as entries:
+            for entry in entries:
+                if entry.is_symlink():
+                    raise OSError("Refusing to inspect symlinked checkpoint Git ref")
+    output = _read_checkpoint_git(
+        store_dir,
+        "for-each-ref",
+        f"--count={_GIT_REF_SCAN_LIMIT}",
+        "--format=%(refname)%09%(objectname)%09%(objecttype)%09%(committerdate:unix)%09%(subject)",
+        "refs/hermes/",
+    )
+    refs = {}
+    for row in output.split("\n"):
+        fields = row.split("\t", 4)
+        if len(fields) != 5:
+            continue
+        ref, oid, object_type, raw_timestamp, reason = fields
+        project = ref.removeprefix("refs/hermes/")
+        if (
+            ref != project
+            and _is_safe_checkpoint_hash(project)
+            and _is_checkpoint_oid(oid)
+            and object_type == "commit"
+        ):
+            refs[project] = GitCheckpointRef(oid, _coerce_float(raw_timestamp) or None, reason)
+    return refs
+
+
+def _git_checkpoint_count(repo_dir: Path, ref: str) -> int:
+    if _is_checkpoint_oid(ref):
+        raw_count = _read_checkpoint_git(repo_dir, "rev-list", "--count", ref, "--")
+    elif ref == "HEAD" or (
+        ref.startswith("refs/hermes/")
+        and _is_safe_checkpoint_hash(ref.removeprefix("refs/hermes/"))
+    ):
+        raw_count = _read_checkpoint_git(
+            repo_dir, "rev-list", "--count", "--ignore-missing", ref, "--"
+        )
+    else:
+        raise ValueError("invalid checkpoint Git revision")
     try:
-        commit_count = int(raw_count)
+        return int(raw_count)
     except ValueError as exc:
         raise OSError(f"git rev-list returned invalid count: {raw_count!r}") from exc
+
+
+def _git_checkpoint_summary(repo_dir: Path, *, ref: str = "HEAD") -> tuple[int, float | None, str]:
+    _validate_checkpoint_repo(repo_dir)
+    commit_count = _git_checkpoint_count(repo_dir, ref)
     if commit_count == 0:
         return 0, None, ""
 
-    raw = read_metadata("log", "-1", "--no-show-signature", "--format=%ct%x09%s", ref)
+    raw = _read_checkpoint_git(
+        repo_dir, "log", "-1", "--no-show-signature", "--format=%ct%x09%s", ref, "--"
+    ).strip()
     if "\t" not in raw:
         return commit_count, None, raw
 

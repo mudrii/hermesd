@@ -1,0 +1,131 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from hermesd.collector import Collector
+
+_ALPHA = "aaaa1111bbbb2222"
+_BETA = "cccc3333dddd4444"
+
+
+@pytest.fixture
+def checkpoint_store(hermes_home: Path) -> tuple[Path, str, str, str]:
+    store = hermes_home / "checkpoints" / "store"
+    store.mkdir(parents=True)
+    _git(store, "init", "--bare", str(store))
+    tree = _git(store, "mktree", stdin="")
+    alpha = _git(store, "commit-tree", tree, "-m", "Alpha checkpoint")
+    next_alpha = _git(store, "commit-tree", tree, "-p", alpha, "-m", "Next alpha checkpoint")
+    beta = _git(store, "commit-tree", tree, "-m", "Beta checkpoint")
+    _git(store, "update-ref", f"refs/hermes/{_ALPHA}", alpha)
+    _git(store, "update-ref", f"refs/hermes/{_BETA}", beta)
+    return store, alpha, next_alpha, beta
+
+
+def _git(store: Path, *args: str, stdin: str | None = None) -> str:
+    return subprocess.run(
+        ["git", "--git-dir", str(store), *args],
+        input=stdin,
+        check=True,
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Hermes Test",
+            "GIT_AUTHOR_EMAIL": "hermes@example.test",
+            "GIT_COMMITTER_NAME": "Hermes Test",
+            "GIT_COMMITTER_EMAIL": "hermes@example.test",
+        },
+    ).stdout.strip()
+
+
+def test_checkpoint_counts_reuse_tips_across_project_edits_and_ref_packing(
+    hermes_home: Path,
+    checkpoint_store: tuple[Path, str, str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, _alpha, next_alpha, beta = checkpoint_store
+    projects = store / "projects"
+    projects.mkdir()
+    project = projects / f"{_ALPHA}.json"
+    original = subprocess.run
+    calls: list[str] = []
+
+    def observe(command, **kwargs):
+        if isinstance(command, list) and str(store) in command:
+            for name in ("for-each-ref", "rev-list", "log"):
+                if name in command:
+                    calls.append(name)
+        return original(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", observe)
+    collector = Collector(hermes_home)
+    try:
+        initial = collector.collect()
+        assert calls == ["for-each-ref", "rev-list", "rev-list"]
+        assert {row.repo_id: row.commit_count for row in initial.checkpoints} == {
+            _ALPHA: 1,
+            _BETA: 1,
+        }
+
+        calls.clear()
+        project.write_text(json.dumps({"workdir": "/projects/renamed", "last_touch": 1800000000}))
+        _git(store, "pack-refs", "--all", "--prune")
+        refreshed = collector.collect()
+        assert calls == ["for-each-ref"]
+        assert refreshed.checkpoints[0].workdir_name == "renamed"
+
+        calls.clear()
+        _git(store, "update-ref", f"refs/hermes/{_ALPHA}", next_alpha)
+        _git(store, "update-ref", "-d", f"refs/hermes/{_BETA}")
+        changed = collector.collect()
+        assert calls == ["for-each-ref", "rev-list"]
+        assert len(changed.checkpoints) == 1
+        assert changed.checkpoints[0].commit_count == 2
+        assert changed.checkpoints[0].last_reason == "Next alpha checkpoint"
+
+        calls.clear()
+        (store / "shallow").write_text(f"{next_alpha}\n")
+        assert collector.collect().checkpoints[0].commit_count == 1
+        assert calls == ["for-each-ref", "rev-list"]
+
+        calls.clear()
+        _git(store, "update-ref", f"refs/hermes/{_BETA}", beta)
+        assert len(collector.collect().checkpoints) == 2
+        assert calls == ["for-each-ref", "rev-list"]
+    finally:
+        collector.close()
+
+
+@pytest.mark.parametrize("artifact", ("config", "packed-refs", "objects"))
+def test_checkpoint_store_requires_local_git_artifacts(
+    hermes_home: Path,
+    checkpoint_store: tuple[Path, str, str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    artifact: str,
+) -> None:
+    store, *_ = checkpoint_store
+    _git(store, "pack-refs", "--all")
+    original = subprocess.run
+    collector = Collector(hermes_home)
+    try:
+        good = collector.collect()
+        parked = hermes_home.parent / "parked-test-artifact"
+        (store / artifact).rename(parked)
+        (store / artifact).symlink_to(parked, target_is_directory=parked.is_dir())
+
+        def checked(command, **kwargs):
+            assert str(store) not in command, "the unsafe store was passed to Git"
+            return original(command, **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", checked)
+        state = collector.collect()
+        assert "checkpoints" in state.health.failed_sources
+        assert state.checkpoints == good.checkpoints
+    finally:
+        collector.close()
