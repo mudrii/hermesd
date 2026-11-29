@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -31,6 +32,23 @@ def test_install_path_evidence_is_scoped_to_local_default_home(
     with closing(Collector(hermes_home)) as local, closing(Collector(alternate)) as mounted:
         assert local.collect().config.stale_update_installs_count == 1
         assert mounted.collect().config.stale_update_installs_count == 0
+
+
+def test_shared_metrics_distinguishes_open_and_retained_consent_windows(hermes_home: Path) -> None:
+    db = hermes_home / "telemetry" / "shared_metrics" / "metrics.sqlite3"
+    db.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(db)) as conn:
+        conn.executescript(
+            "CREATE TABLE send_consent_windows (id INTEGER, opened_at TEXT, closed_at TEXT);"
+            "INSERT INTO send_consent_windows VALUES (1, '2026-01-01', '2026-02-01');"
+            "INSERT INTO send_consent_windows VALUES (2, '2026-03-01', NULL);"
+        )
+
+    with closing(Collector(hermes_home)) as collector:
+        metrics = collector.collect().integrations
+
+    assert metrics.shared_metrics_consent_windows == 2
+    assert metrics.shared_metrics_open_consent_windows == 1
 
 
 def test_mcp_event_renewal_horizon_is_separate_from_explicit_expiry(hermes_home: Path) -> None:

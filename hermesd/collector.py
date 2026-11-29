@@ -608,6 +608,7 @@ _SHARED_METRICS_FIELDS = (
     "shared_metrics_outbox_error_count",
     "shared_metrics_consent_marks",
     "shared_metrics_consent_windows",
+    "shared_metrics_open_consent_windows",
 )
 _RATE_LIMIT_FIELDS = ("rate_limit_holds",)
 _SECURITY_INTEGRATIONS_FIELDS = (
@@ -5428,9 +5429,7 @@ class Collector:
             had_last_good=self._hosted_rooms_saw_primary,
         )
         primary = (
-            _hosted_rooms_from_raw(
-                readout.hosted_rooms, now=now, db_size_bytes=_file_size(profile_db)
-            )
+            _hosted_rooms_from_raw(readout.hosted_rooms, now=now)
             if readout is not None and readout.hosted_rooms is not None
             else None
         )

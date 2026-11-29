@@ -260,16 +260,13 @@ def _read_hosted_rooms_raw(conn: sqlite3.Connection) -> _HostedRoomsRaw | None:
     )
 
 
-def _hosted_rooms_from_raw(
-    raw: _HostedRoomsRaw, *, now: float, db_size_bytes: int
-) -> HostedRoomState:
+def _hosted_rooms_from_raw(raw: _HostedRoomsRaw, *, now: float) -> HostedRoomState:
     """Materialize a ``HostedRoomState`` from cached ``state.db`` rows at ``now``."""
     live_peers = sum(1 for exp in raw.non_revoked_peer_expiries if exp > now)
     expired_peers = max(0, raw.non_revoked_peer_total - live_peers)
     active_leases = sum(1 for exp in raw.driver_lease_expiries if exp > now)
     return HostedRoomState(
         db_present=True,
-        db_size_bytes=db_size_bytes,
         active_room_count=raw.active_room_count,
         disbanded_room_count=raw.disbanded_room_count,
         accounted_event_bytes=raw.accounted_event_bytes,

@@ -854,7 +854,12 @@ def _shared_metrics_label(state: DashboardState) -> str:
     if integrations.shared_metrics_outbox_error_count:
         parts.append(f"{integrations.shared_metrics_outbox_error_count} with errors")
     if integrations.shared_metrics_consent_windows:
-        parts.append(f"{integrations.shared_metrics_consent_windows} consent windows")
+        open_windows = integrations.shared_metrics_open_consent_windows
+        retained = integrations.shared_metrics_consent_windows
+        if open_windows is None:
+            parts.append(f"{retained} retained consent windows")
+        else:
+            parts.append(f"{open_windows} open / {retained} retained consent windows")
     label = " · ".join(parts)
     if integrations.shared_metrics_consent_marks:
         marks = ", ".join(

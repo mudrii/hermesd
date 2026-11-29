@@ -163,7 +163,14 @@ def shared_metrics_readout(conn: sqlite3.Connection) -> dict[str, Any]:
             if name
         }
     consent_windows = 0
-    if _table_exists(conn, "send_consent_windows"):
+    open_consent_windows: int | None = None
+    if _column_exists(conn, "send_consent_windows", "closed_at"):
+        counts = conn.execute(
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE closed_at IS NULL) FROM send_consent_windows"
+        ).fetchone()
+        if counts is not None:
+            consent_windows, open_consent_windows = counts
+    elif _table_exists(conn, "send_consent_windows"):
         consent_windows = _count_rows(conn, "SELECT COUNT(*) FROM send_consent_windows")
     return {
         "shared_metrics_counter_rows": counter_rows,
@@ -172,4 +179,5 @@ def shared_metrics_readout(conn: sqlite3.Connection) -> dict[str, Any]:
         "shared_metrics_outbox_error_count": outbox_errors,
         "shared_metrics_consent_marks": marks,
         "shared_metrics_consent_windows": consent_windows,
+        "shared_metrics_open_consent_windows": open_consent_windows,
     }

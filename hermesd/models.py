@@ -2184,6 +2184,7 @@ class IntegrationsState(BaseModel):
     # consent_marks name -> stamp ("obs", "data").
     shared_metrics_consent_marks: dict[str, str] = Field(default_factory=dict)
     shared_metrics_consent_windows: int = 0
+    shared_metrics_open_consent_windows: int | None = None
     # `rate_limits`: active provider rate-limit holds.
     rate_limit_holds: list[RateLimitHold] = Field(default_factory=list)
     # `security_integrations`: shell-hooks allowlist, vault stat posture,

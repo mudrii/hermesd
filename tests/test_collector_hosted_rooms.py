@@ -545,6 +545,7 @@ def test_handoff_counts_room_copies_once_and_retains_shared_only_data(hermes_hom
 
     hosted = _collect(hermes_home).operations.hosted_rooms
     assert hosted.active_room_count == hosted.live_peer_reservation_count == 1
+    assert hosted.db_size_bytes == (hermes_home / "shared-state.db").stat().st_size
     assert hosted.driver_task_status_counts == {"queued": 1}
     assert (hosted.replica_count, hosted.replica_lag_events) == (1, 3)
     assert (hosted.owed_revoke_count, hosted.owed_revoke_held_count) == (3, 1)
