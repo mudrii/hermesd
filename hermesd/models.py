@@ -3451,6 +3451,7 @@ class OperationsState(BaseModel):
     desktop_build_stamp: str = ""
     model_caches: list[ModelCacheSummary] = Field(default_factory=list)
     pr_monitors: list[PRMonitorSummary] = Field(default_factory=list)
+    pr_monitor_scan_incomplete: bool = False
     response_store_present: bool = False
     conversation_count: int = 0
     response_count: int = 0
@@ -3464,6 +3465,7 @@ class OperationsState(BaseModel):
     verification_latest_events: list[VerificationEventSummary] = Field(default_factory=list)
     verification_roots: list[VerificationRootSummary] = Field(default_factory=list)
     moa_trace_count: int = 0
+    moa_trace_scan_status: Literal["complete", "incomplete", "unreadable"] = "complete"
     moa_trace_size_bytes: int = 0
     moa_trace_newest_session_id: str = ""
     moa_trace_newest_mtime: float | None = None

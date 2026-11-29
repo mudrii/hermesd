@@ -156,11 +156,16 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     lines.append("  Model Caches: ", style=theme.ui_label)
     lines.append(f"{len(ops.model_caches)} files  {model_count} models\n", style=theme.banner_text)
     lines.append("  PR Monitors: ", style=theme.ui_label)
-    lines.append(f"{len(ops.pr_monitors)}\n", style=theme.banner_text)
+    lines.append(str(len(ops.pr_monitors)), style=theme.banner_text)
+    if ops.pr_monitor_scan_incomplete:
+        lines.append(" (incomplete)", style=theme.ui_warn)
+    lines.append("\n")
     lines.append("  Projects: ", style=theme.ui_label)
     lines.append(f"{ops.project_count}\n", style=theme.banner_text)
     lines.append("  MoA Traces: ", style=theme.ui_label)
     lines.append(str(ops.moa_trace_count), style=theme.banner_text)
+    if ops.moa_trace_scan_status != "complete":
+        lines.append(f" ({ops.moa_trace_scan_status})", style=theme.ui_warn)
     lines.append("\n")
     delegation_line = _delegation_summary_line(ops)
     if delegation_line:
@@ -288,6 +293,11 @@ def _compact_alerts(state: DashboardState) -> list[str]:
                 ops.response_unsettled_key_count,
                 f"Response keys: {ops.response_unsettled_key_count} unsettled",
             ),
+            (ops.pr_monitor_scan_incomplete, "PR monitor scan incomplete"),
+            (
+                ops.moa_trace_scan_status != "complete",
+                f"MoA trace scan {ops.moa_trace_scan_status}",
+            ),
         )
         if condition
     ]
@@ -306,9 +316,12 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
         sections.append(_heading("Model Caches", theme))
         sections.append(_model_caches_table(ops, theme, now=state.collected_at))
 
-    if ops.pr_monitors:
+    if ops.pr_monitors or ops.pr_monitor_scan_incomplete:
         sections.append(_heading("PR Monitors", theme))
-        sections.append(_pr_monitors_table(ops, theme))
+        if ops.pr_monitor_scan_incomplete:
+            sections.append(_note(("PR monitor scan incomplete",), theme))
+        if ops.pr_monitors:
+            sections.append(_pr_monitors_table(ops, theme))
 
     if ops.verification_db_present:
         sections.extend(_verification_sections(ops, theme))
@@ -617,10 +630,12 @@ def _has_no_artifacts(ops: OperationsState, state: DashboardState | None = None)
     return (
         not ops.model_caches
         and not ops.pr_monitors
+        and not ops.pr_monitor_scan_incomplete
         and ops.dashboard_process_count == 0
         and not ops.response_store_present
         and not ops.verification_db_present
         and not ops.moa_trace_count
+        and ops.moa_trace_scan_status == "complete"
         and not ops.projects_db_present
         and not ops.goal_count
         and not ops.delegation_count
@@ -938,11 +953,16 @@ def _summary_table(ops: OperationsState, theme: Theme) -> Table:
             f"{ops.verification_event_count} events  {ops.verification_failed_count} failed  "
             f"{ops.verification_state_count} roots",
         )
-    if ops.moa_trace_count:
+    if ops.moa_trace_count or ops.moa_trace_scan_status != "complete":
         summary.add_row(
             "MoA Traces",
             f"{ops.moa_trace_count} files  {_size_label(ops.moa_trace_size_bytes)}  "
-            f"newest={escape(ops.moa_trace_newest_session_id) or '—'}",
+            f"newest={escape(ops.moa_trace_newest_session_id) or '—'}"
+            + (
+                f" · MoA trace scan {ops.moa_trace_scan_status}"
+                if ops.moa_trace_scan_status != "complete"
+                else ""
+            ),
         )
     if ops.projects_db_present:
         summary.add_row(

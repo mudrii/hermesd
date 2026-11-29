@@ -738,6 +738,14 @@ _BLOCKED_SCRIPT_FIELDS = (
     "newest_blocked_script_age_seconds",
     "blocked_script_names",
 )
+_MOA_TRACE_FIELDS = (
+    "moa_trace_count",
+    "moa_trace_size_bytes",
+    "moa_trace_newest_session_id",
+    "moa_trace_newest_mtime",
+    "moa_trace_latest_record_summary",
+    "moa_trace_latest_record_keys",
+)
 # The recovery source owns exactly one nested field, so a corrupt repair ledger or
 # retired-WAL manifest restores that whole value from its own last-good read.
 _DB_RECOVERY_FIELDS = ("db_recovery",)
@@ -1927,7 +1935,7 @@ class Collector:
             _SourceSpec(
                 "operations",
                 "operations",
-                lambda: self._collect_operations(results["background_processes"]),
+                lambda: self._collect_operations(results["background_processes"], health),
                 OperationsState,
             ),
             # Second writer of the `operations` field: state-snapshots/ can hold
@@ -5234,6 +5242,7 @@ class Collector:
     def _collect_operations(
         self,
         background_processes: list[BackgroundProcessInfo],
+        health: _CollectionHealth,
     ) -> OperationsState:
         dashboard_process_count = sum(
             1 for process in background_processes if _is_dashboard_process(process.command)
@@ -5263,11 +5272,13 @@ class Collector:
                         and entry.is_file(follow_symlinks=False)
                     ):
                         subagent_timeout_count += 1
+        pr_monitors, pr_monitor_scan_incomplete = self._collect_pr_monitors()
         operations = OperationsState(
             dashboard_process_count=dashboard_process_count,
             desktop_build_stamp=stamp_label,
             model_caches=self._collect_model_caches(),
-            pr_monitors=self._collect_pr_monitors(),
+            pr_monitors=pr_monitors,
+            pr_monitor_scan_incomplete=pr_monitor_scan_incomplete,
             web_ui_build_hash=str(web_ui_stamp.get("contentHash") or "")[:12],
             web_ui_built_age_seconds=_iso_age_seconds(
                 str(web_ui_stamp.get("builtAt") or ""), self._clock()
@@ -5277,7 +5288,12 @@ class Collector:
         operations = self._with_response_store(operations)
         operations = self._with_verification_evidence(operations)
         operations = self._with_goals(operations)
-        operations = self._with_moa_traces(operations)
+        try:
+            operations = self._with_moa_traces(operations)
+        except PermissionError as exc:
+            operations = self._last_source_fields("operations", operations, _MOA_TRACE_FIELDS)
+            operations = operations.model_copy(update={"moa_trace_scan_status": "unreadable"})
+            health.mark_failed("operations", f"MoA traces: {_safe_exception_text(exc)}")
         operations = self._with_projects(operations)
         # Two small marker stats that belong with the panel's forensics rows:
         # the PROFILE checkpoint auto-prune marker and the ROOT corrupt
@@ -5414,10 +5430,9 @@ class Collector:
             return operations
         # Bounded like the sibling cache scans: the directory is untrusted and
         # listed every refresh.
-        try:
-            entries = _bounded_directory_paths(trace_dir, _BOUNDED_SCAN_LIMIT)
-        except PermissionError:
-            return operations
+        entries = _bounded_directory_paths(trace_dir, _BOUNDED_SCAN_LIMIT)
+        # Reaching the limit leaves completeness unverified without another visit.
+        scan_status = "incomplete" if len(entries) == _BOUNDED_SCAN_LIMIT else "complete"
         traces = [
             path
             for path in entries
@@ -5427,13 +5442,14 @@ class Collector:
             and _path_resolves_under(path, self._paths.root_home)
         ]
         if not traces:
-            return operations
+            return operations.model_copy(update={"moa_trace_scan_status": scan_status})
         # A trace deleted after the listing stats as mtime 0 rather than raising.
         newest = max(traces, key=_safe_mtime)
         latest_record = _moa_latest_record_summary(newest, self._log_tail_bytes)
         return operations.model_copy(
             update={
                 "moa_trace_count": len(traces),
+                "moa_trace_scan_status": scan_status,
                 "moa_trace_size_bytes": sum(_file_size(path) for path in traces),
                 "moa_trace_newest_session_id": newest.stem,
                 "moa_trace_newest_mtime": _mtime(newest),
@@ -6361,7 +6377,7 @@ class Collector:
             )
         return summaries
 
-    def _collect_pr_monitors(self) -> list[PRMonitorSummary]:
+    def _collect_pr_monitors(self) -> tuple[list[PRMonitorSummary], bool]:
         base = self._paths.shared_path()
         # Scan each Agent storage directory once, including the two flat
         # naming families. Apply the visit limit before checking filenames.
@@ -6372,13 +6388,18 @@ class Collector:
             (base / "cron" / "state", ("pr_monitor",)),
         )
         paths: list[Path] = []
+        incomplete = False
         for directory, prefixes in locations:
             if not _path_resolves_under(directory, base):
                 continue
             try:
                 entries = _bounded_directory_paths(directory, _BOUNDED_SCAN_LIMIT)
-            except (FileNotFoundError, NotADirectoryError, PermissionError):
+            except (FileNotFoundError, NotADirectoryError):
                 continue
+            except PermissionError:
+                incomplete = True
+                continue
+            incomplete |= len(entries) == _BOUNDED_SCAN_LIMIT
             paths.extend(
                 path
                 for path in entries
@@ -6400,7 +6421,7 @@ class Collector:
             existing = deduped.get(key)
             if existing is None or summary.checked_at > existing.checked_at:
                 deduped[key] = summary
-        return sorted(deduped.values(), key=lambda s: (s.repo, s.filename))
+        return sorted(deduped.values(), key=lambda s: (s.repo, s.filename)), incomplete
 
     def _profile_memory_listing(
         self, memories_dir: Path, root: Path

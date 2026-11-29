@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import time
 from collections.abc import Sequence
+from contextlib import closing
 from pathlib import Path
 from subprocess import CompletedProcess
 
@@ -356,6 +357,101 @@ def test_collect_moa_config_and_trace_inventory(hermes_home: Path):
     assert state.operations.moa_trace_latest_record_summary == "ok council"
     assert state.operations.moa_trace_latest_record_keys == ["preset", "session_id", "status"]
     c.close()
+
+
+def test_operations_discloses_capped_pr_monitor_and_moa_scans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monitors = tmp_path / "pr-monitor"
+    traces = tmp_path / "moa-traces"
+    monitors.mkdir()
+    traces.mkdir()
+    monkeypatch.setattr(collector_module, "_BOUNDED_SCAN_LIMIT", 3)
+
+    with closing(Collector(tmp_path)) as collector:
+        empty = collector.collect()
+        assert not empty.operations.pr_monitor_scan_incomplete
+        assert empty.operations.moa_trace_scan_status == "complete"
+
+        for index in range(4):
+            (monitors / f"{index}.json").write_text(json.dumps({"repo": f"example/{index}"}))
+            (traces / f"{index}.jsonl").write_text(json.dumps({"status": "ok"}) + "\n")
+
+        capped = collector.collect()
+        assert len(capped.operations.pr_monitors) == 3
+        assert capped.operations.moa_trace_count == 3
+        assert capped.operations.pr_monitor_scan_incomplete
+        assert capped.operations.moa_trace_scan_status == "incomplete"
+        compact = render_to_str(render_panel(12, capped, Theme()), no_color=True)
+        assert "PR Monitors: 3 (incomplete)" in compact
+        assert "MoA Traces: 3 (incomplete)" in compact
+
+        for directory in (monitors, traces):
+            for path in directory.iterdir():
+                path.unlink()
+            for index in range(3):
+                (directory / f"{index}.txt").touch()
+
+        capped_empty = collector.collect()
+        assert capped_empty.operations.pr_monitors == []
+        assert capped_empty.operations.moa_trace_count == 0
+        assert capped_empty.operations.pr_monitor_scan_incomplete
+        assert capped_empty.operations.moa_trace_scan_status == "incomplete"
+        detail = render_to_str(render_panel(12, capped_empty, Theme(), detail=True), no_color=True)
+        assert "PR monitor scan incomplete" in detail
+        assert "MoA trace scan incomplete" in detail
+
+        (monitors / "2.txt").unlink()
+        (traces / "2.txt").unlink()
+        complete_empty = collector.collect().operations
+        assert complete_empty.pr_monitors == []
+        assert complete_empty.moa_trace_count == 0
+        assert not complete_empty.pr_monitor_scan_incomplete
+        assert complete_empty.moa_trace_scan_status == "complete"
+
+
+def test_collect_moa_permission_failure_preserves_traces_and_updates_unrelated_operations(
+    hermes_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace_dir = hermes_home / "moa-traces"
+    trace_dir.mkdir()
+    trace = trace_dir / "session.jsonl"
+    trace.write_text('{"status": "ok"}\n')
+    build_stamp = hermes_home / "desktop-build-stamp.json"
+    build_stamp.write_text('{"stamp": "old"}')
+
+    with closing(Collector(hermes_home)) as collector:
+        first = collector.collect()
+        assert first.operations.moa_trace_count == 1
+        assert first.operations.desktop_build_stamp == "old"
+        scandir = os.scandir
+
+        def deny_trace_listing(path: Path):
+            if path == trace_dir:
+                raise PermissionError("fixture trace directory unavailable")
+            return scandir(path)
+
+        build_stamp.write_text('{"stamp": "new"}')
+        with monkeypatch.context() as context:
+            context.setattr(os, "scandir", deny_trace_listing)
+            for _ in range(2):
+                stale = collector.collect()
+                assert stale.operations.moa_trace_count == 1
+                assert stale.operations.moa_trace_latest_record_summary == "ok"
+                assert stale.operations.moa_trace_scan_status == "unreadable"
+                assert stale.operations.desktop_build_stamp == "new"
+                assert "operations" in stale.health.failed_sources
+
+        for detail in (False, True):
+            rendered = render_to_str(render_panel(12, stale, Theme(), detail=detail), no_color=True)
+            assert "MoA trace scan unreadable" in rendered
+
+        trace.unlink()
+        recovered = collector.collect()
+        assert recovered.operations.moa_trace_count == 0
+        assert recovered.operations.moa_trace_scan_status == "complete"
+        assert recovered.operations.desktop_build_stamp == "new"
+        assert "operations" not in recovered.health.failed_sources
 
 
 def test_collect_projects_db_summary(hermes_home: Path):

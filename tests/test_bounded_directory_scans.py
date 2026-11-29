@@ -106,7 +106,7 @@ def test_directory_budget_counts_visits_before_filtering(
         elif directory == "moa-traces":
             assert collector._with_moa_traces(OperationsState()).moa_trace_count == 0
         elif directory == ".":
-            assert collector._collect_pr_monitors() == []
+            assert collector._collect_pr_monitors() == ([], True)
         elif directory == "delegation-live":
             assert operations._count_delegation_live_logs(target, home) == 2
         elif directory == "git-store/refs":

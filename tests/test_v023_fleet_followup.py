@@ -231,8 +231,8 @@ def test_fleet_directory_listings_are_shared_for_one_refresh_only(
         return scandir(path)
 
     monkeypatch.setattr(os, "scandir", counted)
-    # PR monitors have their own root globs, outside the Fleet listings.
-    monkeypatch.setattr(Collector, "_collect_pr_monitors", lambda _self: [])
+    # PR monitors have their own root scan, outside the Fleet listings.
+    monkeypatch.setattr(Collector, "_collect_pr_monitors", lambda _self: ([], False))
     with closing(Collector(hermes_home, profile_name="fixture")) as collector:
         initial = collector.collect()
         assert initial.gateway.paused_gateways_record_count == 1
