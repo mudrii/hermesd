@@ -48,6 +48,7 @@ and this project uses date-based versions in `YYYY.M.D` form.
 - Read delegated updater identities and the short in-flight grace period from v2 update markers.
 - Reuse memory and plugin task scans and read only usable default-plugin result records.
 - Preserve the last good Cron admission, cancellation, and hold counts independently during failures.
+- Improve panel readability for profile deletions, plugin lifecycle, cache rules, and file-specific log rotation.
 - **v0.23 Upstream Drift Alignment (Phase 0):** Updated checkpoints v2 store (`checkpoints/store/` + `.gc-pending` + `legacy-*`), cron cancelled/missed execution counters, `ticker_heartbeat <epoch> <pid>`, pending-only suggestions, curator `curated_files`/`disabled_skills`/per-state usage + 10-field ledger, WA-19 dual-store hosted rooms (`state.db` + `shared-state.db` on single shared `HermesDB` open) & new event kinds, `runs_idempotency.db` closed tombstones, profile-scoped `response_store.db`, 16 MiB/24h TTL plugin catalog + SSH URL normalization + dir-keyed `.install-metadata.json` provenance + `IN_BOTH_LISTS`, gateway `draining`/`starting` liveness, `.drain_request.json` boot-epoch & 1h TTL, `host-gateway.json` rendezvous discovery, `sessions.{created_source,compression_overload_streak,auto_archived}`, `profiles/.deleted/` tombstones & ghost filtering, Kanban 900s claim TTL & `board.json` validation, `memories/*.bak.*` drift backups & char-budget gauges, dead MCP supervisor regex, and expanded rotated log tracking.
 
 ## [2026.11.29] - 2026-11-29

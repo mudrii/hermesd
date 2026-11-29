@@ -152,9 +152,9 @@ def _files_label(config_present: bool, env_present: bool) -> str:
 
 
 def _incomplete_deletes_text(state: DashboardState, theme: Theme) -> Text:
-    text = Text()
+    text = Text("\n")
     if state.profiles.incomplete_delete_profiles:
-        text.append("\n⚠ Incomplete profile deletions\n", style=f"bold {theme.ui_warn}")
+        text.append("⚠ Incomplete profile deletions\n", style=f"bold {theme.ui_warn}")
         text.append(
             "  "
             + sanitize_terminal_text(", ".join(state.profiles.incomplete_delete_profiles))

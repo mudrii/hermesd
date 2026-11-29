@@ -3227,8 +3227,7 @@ class LogFileUsage(BaseModel):
     # Bytes per hour over the window this dashboard has observed (up to an
     # hour); None until two samples a minute apart exist or after a shrink.
     growth_bytes_per_hour: float | None = None
-    # Upstream attaches a RotatingFileHandler only to agent/errors/gateway/gui
-    # (``hermes_logging.py:241-244``); everything else grows without bound.
+    # Known built-in rotation policy, including component-specific writers.
     rotated_upstream: bool = False
     unrotated_oversize: bool = False
 

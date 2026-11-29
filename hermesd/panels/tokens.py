@@ -396,15 +396,24 @@ def _prompt_cache_health_sections(state: DashboardState, theme: Theme) -> list[R
         table.add_column("Provider", style=theme.ui_label)
         table.add_column("Model", style=theme.banner_text)
         table.add_column("Mode", style=theme.banner_dim)
-        table.add_column("Rule", style=theme.ui_warn)
+        table.add_column("Rule")
         table.add_column("Samples", justify="right", style=theme.banner_text)
         table.add_column("Age", justify="right", style=theme.banner_dim)
+        rule_styles = {
+            "healthy": theme.ui_ok,
+            "no-cache": theme.ui_error,
+            "write-on-hit": theme.ui_warn,
+            "short-lived": theme.ui_warn,
+        }
         for route in pcr.routes[:10]:
             table.add_row(
                 escape(route.provider) or "—",
                 escape(route.model) or "—",
                 escape(route.mode) or "—",
-                escape(route.rule) or "—",
+                Text(
+                    sanitize_terminal_text(route.rule) or "—",
+                    style=rule_styles.get(route.rule, theme.banner_dim),
+                ),
                 str(route.samples),
                 fmt_age_seconds(route.age_seconds),
             )

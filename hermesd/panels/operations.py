@@ -1214,7 +1214,7 @@ def _disk_warnings(disk: DiskUsageState) -> list[str]:
     warnings: list[str] = []
     if disk.unrotated_oversize_count:
         plural = "s" if disk.unrotated_oversize_count != 1 else ""
-        warnings.append(f"{disk.unrotated_oversize_count} unrotated log{plural} > 10 MB")
+        warnings.append(f"{disk.unrotated_oversize_count} unrotated log{plural} > 10 MiB")
     if disk.state_db_wal_verdict == "warn":
         warnings.append(f"WAL {_size_label(disk.state_db_wal_bytes)} (> 50 MB)")
     if disk.checkpoints_over_cap:
@@ -1253,10 +1253,7 @@ def _disk_table(ops: OperationsState, disk: DiskUsageState, theme: Theme) -> Tab
     table.add_column("Value", style=theme.banner_text)
     logs = f"{_size_label(disk.logs_dir_bytes)} in {disk.log_file_count} files"
     if disk.unrotated_oversize_count:
-        logs += (
-            f" · [{theme.ui_warn}]{disk.unrotated_oversize_count} unrotated > 10 MB[/]"
-            " (upstream rotates only agent/errors/gateway/gui.log)"
-        )
+        logs += f" · [{theme.ui_warn}]{disk.unrotated_oversize_count} unrotated > 10 MiB[/]"
     table.add_row("Logs (root)", logs)
     table.add_row("Sessions", _approx_size(disk.sessions_bytes, disk.sessions_truncated))
     checkpoints = (

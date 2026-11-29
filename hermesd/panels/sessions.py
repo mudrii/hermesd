@@ -986,8 +986,10 @@ def _coordination_sections(state: DashboardState, theme: Theme) -> list[Renderab
         sections.append(section_heading("Reset Churn", theme))
         sections.append(_reset_churn_section(coord, theme))
     if coord.authority.present:
-        sections.append(section_heading("Unified Authority & Workers", theme))
-        sections.append(_authority_section(coord, theme))
+        table = _authority_section(coord, theme)
+        if table.row_count:
+            sections.append(section_heading("Unified Authority & Workers", theme))
+            sections.append(table)
     term = state.terminal_sessions
     if term.count:
         sections.append(section_heading("CLI Terminals", theme))
@@ -1180,7 +1182,7 @@ _TERMINAL_NOTE = (
 )
 
 
-def _authority_section(coord: SessionCoordinationState, theme: Theme) -> RenderableType:
+def _authority_section(coord: SessionCoordinationState, theme: Theme) -> Table:
     """Unified gateway epoch, turn admissions, managed workers & durable subagents."""
     auth = coord.authority
     table = Table(box=None, show_header=False, padding=(0, 2))
@@ -1198,7 +1200,12 @@ def _authority_section(coord: SessionCoordinationState, theme: Theme) -> Rendera
             outcomes = ", ".join(f"{k}:{v}" for k, v in sorted(auth.admissions_by_outcome.items()))
             parts.append(f"outcomes [{outcomes}]")
         table.add_row("Admissions", escape(" · ".join(parts)))
-    if auth.workers_by_status or auth.worker_receipt_count or auth.worker_outbox_count:
+    if (
+        auth.workers_by_status
+        or auth.workers_by_kind
+        or auth.worker_receipt_count
+        or auth.worker_outbox_count
+    ):
         wparts = [f"{auth.workers_active} active"]
         if auth.workers_unknown:
             wparts.append(f"{auth.workers_unknown} unknown")

@@ -1266,13 +1266,12 @@ def test_bdd_migration_standalone_s6_windows_and_log_supervisor_rotation(
     for name in (
         "dashboard-auth.log",
         "tool_calls.log",
-        "gateway.stdout.log",
-        "gateway.error.log",
         "desktop.log",
         "container-boot.log",
         "managed-worker.log",
     ):
         assert name in _UPSTREAM_ROTATED_LOGS
+    assert _UPSTREAM_ROTATED_LOGS.isdisjoint({"gateway.stdout.log", "gateway.error.log"})
 
     mcp_spec = dict(LOG_HEALTH_SPECS)["mcp-stderr.log"]
     scanner = IncrementalLogScanner(mcp_spec)

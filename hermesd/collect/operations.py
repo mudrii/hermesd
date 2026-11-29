@@ -1441,8 +1441,10 @@ def _read_pending_actions(
 # ── Disk & retention (source ``disk_usage``) ────────────────────────────────
 
 _MIB = 1024 * 1024
-# Files upstream attaches a RotatingFileHandler to (``hermes_logging.py:241-244``);
-# their numbered backups (``agent.log.1``) are part of the same rotation.
+# Core handlers (``hermes_logging.py:379-391``) and component-specific writers
+# with built-in rotation. Numbered backups share the base file's policy.
+# The v0.23 launchd stderr timestamp wrapper appends without rotation, and
+# the tagged launchd stdout redirect targets gateway.log, not gateway.stdout.log.
 _UPSTREAM_ROTATED_LOGS = frozenset(
     {
         "agent.log",
@@ -1451,8 +1453,6 @@ _UPSTREAM_ROTATED_LOGS = frozenset(
         "gui.log",
         "dashboard-auth.log",
         "tool_calls.log",
-        "gateway.stdout.log",
-        "gateway.error.log",
         "desktop.log",
         "container-boot.log",
         "managed-worker.log",

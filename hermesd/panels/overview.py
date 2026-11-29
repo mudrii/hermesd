@@ -139,18 +139,22 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
         sections.append(section_heading("Hooks", theme))
         sections.append(_hooks_table(sm, theme))
 
-    if (
-        sm.plugins
-        or sm.plugin_scan_truncated
-        or sm.default_plugins_owed
-        or sm.plugin_update_available_names
-        or sm.plugin_idle_task_count
-    ):
+    lifecycle = _plugins_lifecycle_line(sm, theme)
+    has_plugin_inventory = bool(sm.plugins or sm.plugin_scan_truncated)
+    if has_plugin_inventory or lifecycle is not None:
         sections.append(section_heading("Plugins", theme))
-        if sm.plugins or sm.plugin_scan_truncated:
+        if has_plugin_inventory:
             sections.append(_plugins_table(sm, theme))
-        sections.append(_plugins_lifecycle_line(sm, theme))
-        sections.append(_plugins_note(sm, theme))
+        if lifecycle is not None:
+            sections.append(lifecycle)
+        if has_plugin_inventory:
+            sections.append(_plugins_note(sm, theme))
+        elif sm.plugin_catalog_cache_present and (
+            sm.plugin_catalog_cache_stale or not sm.plugin_catalog_cache_usable
+        ):
+            catalog_note = Text()
+            _append_catalog_note(sm, catalog_note, theme)
+            sections.append(catalog_note)
 
     if sm.desktop_plugins or sm.desktop_plugin_scan_truncated:
         sections.append(section_heading("Desktop Plugins", theme))
@@ -463,7 +467,7 @@ def _catalog_state_label(plugin: PluginInfo) -> str:
     return "—"
 
 
-def _plugins_lifecycle_line(sm: SkillsMemory, theme: Theme) -> Text:
+def _plugins_lifecycle_line(sm: SkillsMemory, theme: Theme) -> Text | None:
     """Compact summary of plugin auto-update settings, pending updates, and default-plugins preflight."""
     parts: list[str] = []
     if sm.plugin_auto_apply:
@@ -483,7 +487,7 @@ def _plugins_lifecycle_line(sm: SkillsMemory, theme: Theme) -> Text:
     if sm.plugin_idle_task_count:
         parts.append(f"{sm.plugin_idle_task_count} idle task(s)")
     if not parts:
-        return Text("")
+        return None
     return Text("  " + " · ".join(parts) + "\n", style=theme.banner_dim)
 
 
