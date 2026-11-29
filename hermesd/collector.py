@@ -328,7 +328,6 @@ from hermesd.collect.redaction import (
     _redact_secret_url,
     _redact_url_capped,
     _safe_exception_text,
-    clear_redaction_memo,
 )
 from hermesd.collect.security import (
     _read_advisory_banner_seen,
@@ -8097,5 +8096,4 @@ class Collector:
             self._kanban_snapshots.clear()
             with contextlib.suppress(OSError):
                 clear_snapshot_cache()
-            clear_redaction_memo()
             self._db.close()

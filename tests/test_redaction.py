@@ -1,19 +1,19 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
+
 import pytest
 
 from hermesd.collect.redaction import (
-    _DigestRedactionMemo,
     _redact_bare_credentials,
     _redact_command_string,
     _redact_malformed_url,
     _redact_secret_args,
     _redact_secret_structure,
     _redact_secret_text,
-    _redact_secret_text_memo,
     _redact_secret_url,
     _safe_exception_text,
-    clear_redaction_memo,
 )
 
 
@@ -223,25 +223,22 @@ def test_redact_bare_credentials_covers_common_provider_prefixes(token: str, lea
     assert "[REDACTED]" in redacted
 
 
-def test_redaction_memo_does_not_retain_raw_secret_keys_and_clears() -> None:
-    secret = "sk-live-DIGESTKEYSECRET0123456789"
-    out = _redact_secret_text(f"api_key={secret}")
-    assert secret not in out
-    # Only digests are stored as keys, never the raw unredacted input.
-    assert all(secret not in str(k) for k in _redact_secret_text_memo._entries)
-    clear_redaction_memo()
-    assert _redact_secret_text_memo.cache_info().currsize == 0
+def test_redacts_repeated_secret_text_without_fingerprinting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected_fingerprint(*args: object, **kwargs: object) -> bytes:
+        pytest.fail("secret text was passed to a fingerprinting function")
+
+    monkeypatch.setattr(hashlib, "blake2b", unexpected_fingerprint)
+    monkeypatch.setattr(hmac, "digest", unexpected_fingerprint)
+
+    for value in ("fixture-first", "fixture-second", "fixture-first"):
+        assert _redact_secret_text(f"password={value}") == "password=[REDACTED]"
 
 
-def test_redaction_memo_keys_are_local_to_each_cache() -> None:
-    first = _DigestRedactionMemo(maxsize=2)
-    second = _DigestRedactionMemo(maxsize=2)
-    sample = "password=fixture-value"
-
-    assert first(sample) == second(sample) == "password=[REDACTED]"
-    assert first._entries.keys().isdisjoint(second._entries)
-    assert first(sample) == "password=[REDACTED]"
-    assert first.cache_info().hits == 1
+def test_redacts_credentials_at_the_end_of_long_text() -> None:
+    text = "x" * 4097 + " token=fixture-end"
+    assert _redact_secret_text(text).endswith(" token=[REDACTED]")
 
 
 def test_safe_exception_text_bounds_and_redacts_huge_exception() -> None:

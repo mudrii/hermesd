@@ -219,12 +219,8 @@ def test_bdd_decode_oversized_csi_with_terminator_preserves_following_key() -> N
 # ---------------------------------------------------------------------------
 
 
-def test_bdd_redaction_covers_encoded_nested_url_fragments_malformed_and_memo_eviction() -> None:
-    """Given percent-encoded nested URLs, mixed fragments, malformed bare query tokens, and
-    memo overflow,
-    When redacted,
-    Then secrets are scrubbed and the memo stays strictly bounded.
-    """
+def test_bdd_redaction_scrubs_nested_urls_fragments_and_malformed_urls() -> None:
+    """Redact secrets in encoded nested URLs, URL fragments, and malformed URLs."""
     # Percent-encoded nested URL with credentials
     enc = "https://proxy.example/go?next=https%3A%2F%2Falice%3As3cr3tpass%40db.internal%2Fapi"
     redacted_enc = redaction_collect._redact_secret_text(enc)
@@ -243,13 +239,6 @@ def test_bdd_redaction_covers_encoded_nested_url_fragments_malformed_and_memo_ev
     redacted_mal = redaction_collect._redact_secret_text(malformed)
     assert "sk-1234567890abcdef" not in redacted_mal
     assert "[REDACTED]" in redacted_mal
-
-    # Bounded memo eviction
-    memo = redaction_collect._DigestRedactionMemo(maxsize=2)
-    assert memo("alpha") == "alpha"
-    assert memo("beta") == "beta"
-    assert memo("gamma") == "gamma"
-    assert memo.cache_info().currsize == 2
 
 
 # ---------------------------------------------------------------------------

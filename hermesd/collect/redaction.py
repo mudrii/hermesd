@@ -2,14 +2,10 @@
 
 from __future__ import annotations
 
-import collections
-import hmac
 import json
 import re
-import secrets
 import shlex
-import threading
-from typing import Any, NamedTuple
+from typing import Any
 from urllib.parse import parse_qsl, unquote_plus, urlsplit, urlunsplit
 
 from hermesd.collect.common import _strip_controls
@@ -215,6 +211,7 @@ def _redact_secret_url(value: str, *, _depth: int = 0) -> str:
 _SCP_USERINFO_RE = re.compile(r"(?<!\S)[^/@:\s]+:[^/\s]+@(\[[^\]\s/]+\]:|[A-Za-z0-9._-]+:)")
 _REDACT_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _URL_REDACTION_INPUT_LIMIT = 4096
+_EXCEPTION_REDACTION_INPUT_LIMIT = 4096
 
 
 def _redact_url_capped(raw: object, max_chars: int = 200) -> str:
@@ -485,7 +482,7 @@ def _redact_bare_credentials(value: str, *, token_start: bool = False) -> str:
     return pattern.sub("[REDACTED]", value)
 
 
-def _redact_secret_text_uncached(value: str) -> str:
+def _redact_secret_text(value: str) -> str:
     if value.lstrip().startswith(("{", "[")):
         try:
             structured = json.loads(value)
@@ -507,78 +504,9 @@ def _redact_secret_text_uncached(value: str) -> str:
     return _redact_text_fields(_redact_bare_credentials(redacted, token_start=True))
 
 
-# Log tails, delegation goals and error excerpts are re-read unchanged on every
-# refresh, and the scan above is regex-heavy. Redaction is a pure function of
-# the text, so a bounded memo removes repeat work. An ephemeral secret key
-# keeps cache fingerprints local to this memo. Entries retain redacted text,
-# oversized text bypasses the memo, and Collector.close() clears it.
-_REDACTION_MEMO_SIZE = 1024
-_REDACTION_MEMO_MAX_CHARS = 4096
-
-
-class _CacheInfo(NamedTuple):
-    hits: int
-    misses: int
-    maxsize: int
-    currsize: int
-
-
-class _DigestRedactionMemo:
-    """Thread-safe bounded LRU keyed by a per-memo HMAC-SHA256."""
-
-    def __init__(self, maxsize: int) -> None:
-        self._maxsize = maxsize
-        self._lock = threading.Lock()
-        self._digest_key = secrets.token_bytes(32)
-        self._entries: collections.OrderedDict[bytes, str] = collections.OrderedDict()
-        self._hits = 0
-        self._misses = 0
-
-    def __call__(self, value: str) -> str:
-        key = hmac.digest(self._digest_key, value.encode("utf-8", "surrogatepass"), "sha256")
-        with self._lock:
-            cached = self._entries.get(key)
-            if cached is not None:
-                self._entries.move_to_end(key)
-                self._hits += 1
-                return cached
-        redacted = _redact_secret_text_uncached(value)
-        with self._lock:
-            self._misses += 1
-            self._entries[key] = redacted
-            self._entries.move_to_end(key)
-            while len(self._entries) > self._maxsize:
-                self._entries.popitem(last=False)
-        return redacted
-
-    def cache_info(self) -> _CacheInfo:
-        with self._lock:
-            return _CacheInfo(self._hits, self._misses, self._maxsize, len(self._entries))
-
-    def cache_clear(self) -> None:
-        with self._lock:
-            self._entries.clear()
-            self._hits = 0
-            self._misses = 0
-
-
-_redact_secret_text_memo = _DigestRedactionMemo(_REDACTION_MEMO_SIZE)
-
-
-def clear_redaction_memo() -> None:
-    """Drop cached redaction entries on shutdown so memoized strings do not linger."""
-    _redact_secret_text_memo.cache_clear()
-
-
-def _redact_secret_text(value: str) -> str:
-    if len(value) > _REDACTION_MEMO_MAX_CHARS:
-        return _redact_secret_text_uncached(value)
-    return _redact_secret_text_memo(value)
-
-
 def _safe_exception_text(exc: Exception) -> str:
     try:
-        raw = str(exc)[:_REDACTION_MEMO_MAX_CHARS]
+        raw = str(exc)[:_EXCEPTION_REDACTION_INPUT_LIMIT]
         return f"{type(exc).__name__}: {_redact_secret_text(raw)[:200]}"
     except Exception:
         # Sanitization must never raise: it runs inside error handling at the
