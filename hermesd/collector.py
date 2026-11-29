@@ -7134,12 +7134,6 @@ class Collector:
                 root,
             ),
             (
-                "tool.calls",
-                self._paths.profile_path("logs", "tool_calls.log"),
-                _LOG_TAIL_LINES,
-                profile,
-            ),
-            (
                 "mcp.stderr",
                 self._paths.shared_path("logs", "mcp-stderr.log"),
                 _LOG_TAIL_LINES,
@@ -7153,6 +7147,10 @@ class Collector:
                 root,
             ),
         ]
+        launch_home, _ = self._gateway_launch_home()
+        tool_calls_log = launch_home / "logs" / "tool_calls.log"
+        if _safe_child_path(tool_calls_log, launch_home):
+            stream_specs.append(("tool.calls", tool_calls_log, _LOG_TAIL_LINES, root))
         streams = [
             self._tail_log_stream(name, path, max_lines, scope)
             for name, path, max_lines, scope in stream_specs

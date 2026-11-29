@@ -210,6 +210,9 @@ def test_gateway_routes_to_validated_launch_home(
     mark.touch()
     os.utime(mark, (_NOW - 1, _NOW - 1))
     (coding / "gateway-starts.log").write_text(f"{_NOW - 1}\n", encoding="utf-8")
+    for home, marker in [(root, "root-tool-call"), (coding, "coding-tool-call")]:
+        (home / "logs").mkdir(exist_ok=True)
+        (home / "logs" / "tool_calls.log").write_text(f"{marker}\n", encoding="utf-8")
     with closing(
         Collector(
             root,
@@ -225,6 +228,9 @@ def test_gateway_routes_to_validated_launch_home(
     assert state.gateway.dashboard_client_attached is launches
     assert state.gateway.exit_diag_recorded is launches
     assert state.gateway.gateway_starts_window == int(launches)
+    tool_calls = next(stream for stream in state.logs.streams if stream.name == "tool.calls")
+    assert len(tool_calls.lines) == 1
+    assert tool_calls.lines[0].message == ("coding-tool-call" if launches else "root-tool-call")
     if launches:
         assert state.gateway.running_code_version == "0.23.3"
         assert state.gateway.platforms[0].mirrored_profiles == ["coding"]
