@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import sqlite3
+import stat
 from itertools import islice
 from pathlib import Path, PurePath
 from typing import Any
@@ -43,6 +45,8 @@ from hermesd.paths import HermesPaths
 _DEFAULT_CLAIM_TTL_SECONDS = 900
 _CLAIM_HEARTBEAT_MAX_STALE_SECONDS = 3600
 _BLOCK_KIND_GROUP_LIMIT = 16
+_WORKER_LOG_SCAN_LIMIT = 500
+_WORKER_LOG_BOARD_LIMIT = 200
 
 # Failure circuit breaker: the trip threshold order is per-task max_retries >
 # the dispatcher's kanban.failure_limit config > DEFAULT_FAILURE_LIMIT = 2
@@ -614,19 +618,42 @@ def _read_kanban_dir_depth(kanban_dir: Path, root: Path) -> dict[str, Any]:
     """Stat-only Kanban worker logs and dispatcher lock under ROOT ``kanban/``."""
     task_log_count = 0
     task_log_bytes = 0
-    logs_dir = kanban_dir / "logs"
-    if _safe_child_path(logs_dir, root) and logs_dir.is_dir():
-        with contextlib.suppress(OSError), os.scandir(logs_dir) as entries:
-            for entry in islice(entries, 500):
-                try:
-                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
-                        continue
-                    if not entry.name.endswith(".log"):
-                        continue
-                    task_log_count += 1
-                    task_log_bytes += entry.stat(follow_symlinks=False).st_size
-                except OSError:
+    remaining = _WORKER_LOG_SCAN_LIMIT
+
+    def scan_logs(board: Path) -> None:
+        nonlocal task_log_count, task_log_bytes, remaining
+        logs_dir = board / "logs"
+        if not _safe_child_path(logs_dir, board):
+            return
+        with contextlib.suppress(FileNotFoundError), os.scandir(logs_dir) as entries:
+            for entry in islice(entries, remaining):
+                remaining -= 1
+                if not entry.name.endswith(".log"):
                     continue
+                with contextlib.suppress(FileNotFoundError):
+                    metadata = entry.stat(follow_symlinks=False)
+                    if stat.S_ISREG(metadata.st_mode):
+                        task_log_count += 1
+                        task_log_bytes += metadata.st_size
+
+    if _safe_child_path(kanban_dir, root):
+        scan_logs(kanban_dir)
+        boards_dir = kanban_dir / "boards"
+        if remaining and _safe_child_path(boards_dir, kanban_dir):
+            with contextlib.suppress(FileNotFoundError), os.scandir(boards_dir) as boards:
+                for board in islice(boards, _WORKER_LOG_BOARD_LIMIT):
+                    if not remaining:
+                        break
+                    if board.name == "default" or not re.fullmatch(
+                        r"[a-z0-9][a-z0-9_-]{0,63}", board.name
+                    ):
+                        continue
+                    if not board.is_dir(follow_symlinks=False):
+                        continue
+                    board_dir = Path(board.path)
+                    marker = board_dir / "board.json"
+                    if _safe_child_path(marker, board_dir) and marker.is_file():
+                        scan_logs(board_dir)
     lock_path = kanban_dir / ".dispatcher.lock"
     dispatcher_lock = (
         not lock_path.is_symlink()

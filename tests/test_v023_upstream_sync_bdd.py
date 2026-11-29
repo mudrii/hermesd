@@ -2766,6 +2766,14 @@ def test_bdd_p2_4_cron_depth_kanban_depth_and_telegram_flood_cooldowns(
     kanban_logs = hermes_home / "kanban" / "logs"
     kanban_logs.mkdir(parents=True, exist_ok=True)
     (kanban_logs / "task-1.log").write_bytes(b"l" * 2048)
+    board = hermes_home / "kanban" / "boards" / "support"
+    (board / "logs").mkdir(parents=True)
+    (board / "board.json").write_text("{}", encoding="utf-8")
+    (board / "logs" / "task-1.log").write_bytes(b"n" * 1024)
+    (board / "logs" / "ignored.log").symlink_to(kanban_logs / "task-1.log")
+    stub = hermes_home / "kanban" / "boards" / "stub"
+    (stub / "logs").mkdir(parents=True)
+    (stub / "logs" / "ignored.log").write_bytes(b"x")
     (hermes_home / "kanban" / ".dispatcher.lock").write_text("1234\n", encoding="utf-8")
     kconn = sqlite3.connect(hermes_home / "kanban.db")
     try:
@@ -2845,8 +2853,8 @@ def test_bdd_p2_4_cron_depth_kanban_depth_and_telegram_flood_cooldowns(
     assert state.cron_deliveries.tombstone_count == 1
 
     kb = state.kanban
-    assert kb.task_log_count == 1
-    assert kb.task_log_bytes == 2048
+    assert kb.task_log_count == 2
+    assert kb.task_log_bytes == 3072
     assert kb.dispatcher_lock_present is True
     assert kb.worker_lost_event_count == 2
     assert kb.pr_accepted_event_count == 1
