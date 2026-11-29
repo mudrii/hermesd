@@ -68,6 +68,36 @@ def test_path_checker_rejects_a_loop_inside_the_root(hermes_home: Path) -> None:
     assert not _path_resolves_under(alias / "record.json", hermes_home)
 
 
+def test_retargeted_home_alias_refreshes_confined_sources(tmp_path: Path) -> None:
+    targets = tmp_path / "homes"
+    original = targets / "original"
+    moved = targets / "moved"
+    for home, count in ((original, 1), (moved, 2)):
+        home.mkdir(parents=True)
+        (home / "gateway-connections.json").write_text(
+            json.dumps({"connections": [{"kind": "remote"}] * count})
+        )
+    current = targets / "current"
+    current.symlink_to(original, target_is_directory=True)
+    aliases = tmp_path / "aliases"
+    aliases.mkdir()
+    home_alias = aliases / "hermes"
+    home_alias.symlink_to(current, target_is_directory=True)
+
+    with closing(Collector(home_alias)) as collector:
+        assert collector.collect().operations.fleet_relay.connection_count == 1
+        replacement = targets / "next"
+        replacement.symlink_to(moved, target_is_directory=True)
+        registry = home_alias / "gateway-connections.json"
+        assert _path_resolves_under(registry, home_alias)
+        replacement.replace(current)
+        assert _path_resolves_under(registry, home_alias)
+
+        state = collector.collect()
+        assert "fleet_connections" not in state.health.failed_sources
+        assert state.operations.fleet_relay.connection_count == 2
+
+
 def test_desktop_registry_detects_an_atomic_same_timestamp_replacement(hermes_home: Path) -> None:
     record = hermes_home / "desktop-installed-apps.json"
     record.write_text('["demo"] ')

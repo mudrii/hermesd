@@ -15,7 +15,7 @@ from copy import copy
 from datetime import UTC, datetime
 from itertools import islice, tee
 from pathlib import Path
-from stat import S_ISREG
+from stat import S_ISLNK, S_ISREG
 from typing import Any, BinaryIO
 
 import yaml
@@ -376,9 +376,8 @@ def _db_source_signature(db_path: Path) -> _DbSourceSignature | None:
 
 
 # Confinement roots (the Hermes home, a profile home) are checked ~200 times a
-# refresh but almost never move. Their resolution is cached per root, keyed on
-# the lstat chain of the root and its ancestors so re-pointing either the root
-# or an ancestor symlink is noticed at once, and synchronized across threads.
+# refresh but almost never move. Cache roots with regular ancestry. An alias
+# can depend on secondary links outside its lexical ancestry, so resolve it again.
 _ROOT_RESOLVE_LOCK = threading.Lock()
 _ROOT_RESOLVE_CACHE: dict[str, tuple[tuple[tuple[int, int, int], ...], Path]] = {}
 _ROOT_RESOLVE_CACHE_LIMIT = 64
@@ -386,12 +385,12 @@ _ROOT_RESOLVE_CACHE_LIMIT = 64
 
 def _resolved_root(root: Path) -> Path:
     try:
-        signature = tuple(
-            (st.st_ino, st.st_dev, st.st_mtime_ns)
-            for st in (os.lstat(ancestor) for ancestor in (root, *root.parents))
-        )
+        ancestry = tuple(os.lstat(ancestor) for ancestor in (root, *root.parents))
     except OSError:
         return _resolve_path_or_oserror(root)
+    if any(S_ISLNK(st.st_mode) for st in ancestry):
+        return _resolve_path_or_oserror(root)
+    signature = tuple((st.st_ino, st.st_dev, st.st_mtime_ns) for st in ancestry)
     key = str(root)
     with _ROOT_RESOLVE_LOCK:
         cached = _ROOT_RESOLVE_CACHE.get(key)
