@@ -12,6 +12,7 @@ import contextlib
 import json
 import os
 import re
+from bisect import bisect_right
 from collections.abc import Callable, Mapping, Sequence
 from itertools import islice
 from pathlib import Path
@@ -23,7 +24,6 @@ from hermesd.collect.common import (
     _MAX_TEXT_READ_BYTES,
     _age_seconds,
     _as_dict,
-    _coerce_float,
     _coerce_int,
     _coerce_pid,
     _excerpt,
@@ -187,16 +187,36 @@ def _read_runtime_artifact(
     return data
 
 
-def _read_local_runtime_server(
-    root_home: Path,
-    *,
-    pid_exists: Callable[[int], bool],
-    process_start_times: Callable[[Sequence[int]], dict[int, float]],
-) -> dict[str, Any]:
-    path = root_home / "runtimes" / "llamacpp" / "server.json"
+class _LocalRuntimeServerRecord(NamedTuple):
+    pid: int
+    port: int
+    birth: float | None
+    base_url: str
+
+    def live_fields(
+        self,
+        pid_exists: Callable[[int], bool],
+        process_start_times: Callable[[Sequence[int]], dict[int, float]],
+    ) -> dict[str, Any]:
+        identity = WorkerIdentity.NONE
+        if self.pid > 0 and pid_exists(self.pid):
+            observed = process_start_times((self.pid,)) if self.birth is not None else {}
+            identity = _worker_identity(self.pid, self.birth, observed, pid_exists)
+        elif self.pid > 0:
+            identity = WorkerIdentity.DEAD
+        return {
+            "server_pid": self.pid,
+            "server_port": self.port,
+            "server_identity": identity,
+            "server_running": identity is WorkerIdentity.LIVE,
+            "server_base_url": self.base_url,
+        }
+
+
+def _read_local_runtime_server(path: Path, root_home: Path) -> _LocalRuntimeServerRecord | None:
     record = _read_runtime_artifact(path, root_home, "Local runtime server record")
     if record is None:
-        return {}
+        return None
     if not isinstance(record, dict):
         raise ValueError("Local runtime server record is not a JSON object")
 
@@ -206,22 +226,10 @@ def _read_local_runtime_server(
     if not pid and not port:
         raise ValueError("Local runtime server record has no endpoint or PID")
 
-    identity = WorkerIdentity.NONE
-    if pid > 0 and pid_exists(pid):
-        birth = _fingerprint_start_epoch(str(record.get("start_time") or ""))
-        if birth is None:
-            birth = _optional_epoch(record.get("create_time"))
-        observed = process_start_times((pid,)) if birth is not None else {}
-        identity = _worker_identity(pid, birth, observed, pid_exists)
-    elif pid > 0:
-        identity = WorkerIdentity.DEAD
-    return {
-        "server_pid": pid,
-        "server_port": port,
-        "server_identity": identity,
-        "server_running": identity is WorkerIdentity.LIVE,
-        "server_base_url": _redact_url_capped(base_url, 200),
-    }
+    birth = _fingerprint_start_epoch(str(record.get("start_time") or ""))
+    if birth is None:
+        birth = _optional_epoch(record.get("create_time"))
+    return _LocalRuntimeServerRecord(pid, port, birth, _redact_url_capped(base_url, 200))
 
 
 def _read_package_facts(root_home: Path) -> dict[str, Any]:
@@ -243,11 +251,21 @@ def _read_package_facts(root_home: Path) -> dict[str, Any]:
     }
 
 
-def _read_pending_pastes(profile_home: Path, *, now: float) -> dict[str, int]:
-    path = profile_home / "pastes" / "pending.json"
+class _PendingPastes(NamedTuple):
+    pending_count: int
+    expirations: tuple[float, ...]
+
+    def fields_at(self, now: float) -> dict[str, int]:
+        return {
+            "pastes_pending_count": self.pending_count,
+            "pastes_expired_pending_count": bisect_right(self.expirations, now) if now > 0 else 0,
+        }
+
+
+def _read_pending_pastes(path: Path, profile_home: Path) -> _PendingPastes | None:
     data = _read_runtime_artifact(path, profile_home, "Pending paste journal")
     if data is None:
-        return {}
+        return None
     if isinstance(data, list):
         pending = [
             entry
@@ -256,13 +274,13 @@ def _read_pending_pastes(profile_home: Path, *, now: float) -> dict[str, int]:
         ]
     else:
         pending = [entry for entry in data.values() if isinstance(entry, dict)]
-    expired = 0
+    expirations: list[float] = []
     for item in pending:
         raw_expiry = item["expire_at"] if "expire_at" in item else item.get("expires_at")
-        expiry = _coerce_float(raw_expiry)
-        if 0 < expiry <= now:
-            expired += 1
-    return {"pastes_pending_count": len(pending), "pastes_expired_pending_count": expired}
+        expiry = _optional_epoch(raw_expiry)
+        if expiry is not None:
+            expirations.append(expiry)
+    return _PendingPastes(len(pending), tuple(sorted(expirations)))
 
 
 def _read_local_runtime(

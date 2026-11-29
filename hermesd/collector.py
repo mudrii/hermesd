@@ -203,6 +203,7 @@ from hermesd.collect.hosted_rooms import (
     _read_handoff_room_ids,
     _read_hosted_rooms,
     _read_hosted_rooms_raw,
+    _read_hosted_rooms_readout,
     _read_standalone_room_ids,
 )
 from hermesd.collect.integrations import (
@@ -954,6 +955,23 @@ class _StandaloneRoomsReadout:
     standalone: frozenset[str] | None
 
 
+@dataclass(frozen=True, slots=True)
+class _StandaloneRoomsCache:
+    signature: _SqliteSummarySignature
+    include_standalone_ids: bool
+    raw: _HostedRoomsRaw
+    db_size_bytes: int
+    handed_off: frozenset[str]
+    standalone: frozenset[str] | None
+
+    def at(self, now: float) -> _StandaloneRoomsReadout:
+        return _StandaloneRoomsReadout(
+            _hosted_rooms_from_raw(self.raw, now=now, db_size_bytes=self.db_size_bytes),
+            self.handed_off,
+            self.standalone,
+        )
+
+
 _EMPTY_ACTIVE_SURFACE_READOUT = _ActiveSurfaceReadout()
 
 
@@ -1213,6 +1231,7 @@ class Collector:
         self._config_yaml_had_content = False
         self._hosted_rooms_primary: _HostedRoomsRaw | None = None
         self._hosted_rooms_shared: _StandaloneRoomsReadout | None = None
+        self._hosted_rooms_shared_cache: _StandaloneRoomsCache | None = None
         self._hosted_rooms_imported: tuple[frozenset[str], HostedRoomState | None] | None = None
         self._hosted_rooms_default_projection: HostedRoomState | None = None
         self._file_cache = file_cache if file_cache is not None else LastGoodFileCache()
@@ -5695,22 +5714,40 @@ class Collector:
             db_path.is_symlink() or _exists_strict(db_path),
             had_last_good=had_last_good,
         ):
+            self._hosted_rooms_shared_cache = None
             return None
         if db_path.is_symlink() or not _path_resolves_under(db_path, self._paths.root_home):
             if had_last_good:
                 raise RuntimeError("shared-state.db replaced by unsafe path")
             return None
+        signature = _sqlite_summary_signature(db_path)
+        cached = self._hosted_rooms_shared_cache
+        if (
+            cached is not None
+            and cached.signature == signature
+            and cached.include_standalone_ids == include_standalone_ids
+        ):
+            return cached.at(now)
+
         with _connect_readonly_sqlite(db_path, protected_home=self._paths.root_home) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
-            rooms = _read_hosted_rooms(
-                conn, now=now, db_size_bytes=_file_size(db_path), exclude_handoffs=True
+            raw = _read_hosted_rooms_readout(
+                conn, now=now, exclude_handoffs=True, retain_peer_expiries=True
             )
-            return _StandaloneRoomsReadout(
-                rooms,
-                frozenset() if include_standalone_ids else _read_handoff_room_ids(conn),
-                _read_standalone_room_ids(conn) if include_standalone_ids else frozenset(),
+            readout = _StandaloneRoomsCache(
+                signature=signature,
+                include_standalone_ids=include_standalone_ids,
+                raw=raw,
+                db_size_bytes=_file_size(db_path),
+                handed_off=frozenset() if include_standalone_ids else _read_handoff_room_ids(conn),
+                standalone=_read_standalone_room_ids(conn)
+                if include_standalone_ids
+                else frozenset(),
             )
+        if raw.peer_counts_at_read is None and _sqlite_summary_signature(db_path) == signature:
+            self._hosted_rooms_shared_cache = readout
+        return readout.at(now)
 
     def _read_imported_hosted_rooms(
         self, root_db: Path, room_ids: frozenset[str], *, now: float
@@ -5900,11 +5937,16 @@ class Collector:
         )
 
     def _with_local_runtime_server(self, operations: OperationsState) -> OperationsState:
-        fields = _read_local_runtime_server(
-            self._paths.shared_path(),
-            pid_exists=self._pid_exists,
-            process_start_times=self._process_start_times,
+        root = self._paths.shared_path()
+        path = root / "runtimes" / "llamacpp" / "server.json"
+        if not _safe_child_path(path, root):
+            raise OSError("Local runtime server record path is unsafe")
+        record = self._signature_cached(
+            "local_runtime_server", path, lambda: _read_local_runtime_server(path, root)
         )
+        if record is None:
+            return operations
+        fields = record.live_fields(self._pid_exists, self._process_start_times)
         return self._overlay_runtime_package_fields(operations, "local_runtime", fields)
 
     def _with_package_manager(self, operations: OperationsState) -> OperationsState:
@@ -5926,8 +5968,18 @@ class Collector:
         return self._overlay_runtime_package_fields(operations, "package_manager", fields)
 
     def _with_pending_pastes(self, operations: OperationsState) -> OperationsState:
-        fields = _read_pending_pastes(self._paths.profile_path(), now=self._clock())
-        return self._overlay_runtime_package_fields(operations, "package_manager", fields)
+        home = self._paths.profile_path()
+        path = home / "pastes" / "pending.json"
+        if not _safe_child_path(path, home):
+            raise OSError("Pending paste journal path is unsafe")
+        journal = self._signature_cached(
+            "pending_pastes", path, lambda: _read_pending_pastes(path, home)
+        )
+        if journal is None:
+            return operations
+        return self._overlay_runtime_package_fields(
+            operations, "package_manager", journal.fields_at(self._clock())
+        )
 
     @staticmethod
     def _overlay_runtime_package_fields(
