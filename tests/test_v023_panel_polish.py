@@ -151,6 +151,7 @@ def test_wide_overview_keeps_gateway_warnings_ahead_of_platforms(hermes_home: Pa
 
     text = output.getvalue()
     assert "Running" in text
+    assert "coding/telegram" in text
     assert "config changed, restart needed" in text
     assert "previous OOM kill" in text
 

@@ -70,11 +70,8 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     elif gw.update_available or state.update_available:
         lines.append(" (update available)", style=theme.ui_warn)
 
-    status_length = len(lines)
-    # Keep warnings on the second body line even when the platform list is long.
-    _append_compact_warnings(lines, state, theme)
     if gw.platforms:
-        lines.append("\n  " if len(lines) > status_length else "    ")
+        lines.append("    ")
         for p in gw.platforms:
             dot_color = theme.ui_ok if p.state == "connected" else theme.ui_error
             lines.append(f"{sanitize_terminal_text(_platform_label(p))}:", style=theme.ui_label)
@@ -84,6 +81,8 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
             if p.needs_attention:
                 lines.append("! ", style=f"bold {theme.ui_warn}")
             lines.append(" ")
+    # The status strip ellipsizes so warnings keep the second body line.
+    _append_compact_warnings(lines, state, theme)
     if state.channels.platform_count:
         lines.append("\n  Directory: ", style=theme.ui_label)
         lines.append(f"{state.channels.platform_count} platforms", style=theme.banner_text)
