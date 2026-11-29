@@ -725,9 +725,6 @@ def _read_estop(paths: HermesPaths, now: float) -> dict[str, object]:
     }
 
 
-# Upstream's kanban fingerprint marker for a spawn whose start time could not be
-# captured (``hermes_cli/kanban_db_dispatch.py:361-364``).
-_UNVERIFIED_FINGERPRINT = "unverified"
 # psutil centiseconds since the epoch are ~1.8e11 today, while Linux /proc
 # start ticks since boot stay far below this for any realistic uptime.
 _EPOCH_CENTISECONDS_FLOOR = 10_000_000_000
@@ -808,25 +805,33 @@ def _kanban_worker_identity(
     current_epoch: str = "",
 ) -> WorkerIdentity:
     """Verdict for one kanban ``worker_pid``/``worker_started_at`` pair."""
-    if fingerprint == _UNVERIFIED_FINGERPRINT:
-        # Held while live, never trusted as verified (kanban_db_dispatch.py:381-393).
-        if pid <= 0:
-            return WorkerIdentity.NONE
-        return WorkerIdentity.UNVERIFIED if pid_exists(pid) else WorkerIdentity.DEAD
-    identity = _worker_identity(
-        pid,
-        _fingerprint_start_epoch(fingerprint) if fingerprint else None,
-        observed,
-        pid_exists,
-        legacy=not fingerprint,
-    )
-    stored_epoch, separator, _ = fingerprint.partition("|")
-    if (
-        separator
-        and identity not in {WorkerIdentity.NONE, WorkerIdentity.DEAD}
-        and stored_epoch != current_epoch
-    ):
+    stored_epoch, separator, raw_start = fingerprint.partition("|")
+    if not separator:
+        # Includes the producer's explicit "unverified" marker.
+        return _worker_identity(
+            pid, _fingerprint_start_epoch(fingerprint), observed, pid_exists, legacy=not fingerprint
+        )
+    if pid <= 0:
+        return WorkerIdentity.NONE
+    if not pid_exists(pid):
+        return WorkerIdentity.DEAD
+    if stored_epoch != current_epoch:
         return (
             WorkerIdentity.REUSED if stored_epoch and current_epoch else WorkerIdentity.UNVERIFIED
         )
-    return identity
+    seen = observed.get(pid)
+    if seen is None or isinstance(seen, _WholeSecondStart) or not math.isfinite(seen):
+        return WorkerIdentity.UNVERIFIED
+    try:
+        start = int(raw_start)
+    except ValueError:
+        return WorkerIdentity.UNVERIFIED
+    if start >= _EPOCH_CENTISECONDS_FLOOR:
+        # The Agent rounds the native kernel birth to centiseconds off Linux.
+        matches = round(seen * 100) == start
+    else:
+        expected = _fingerprint_start_epoch(raw_start)
+        if not current_epoch or expected is None:
+            return WorkerIdentity.UNVERIFIED
+        matches = seen == expected
+    return WorkerIdentity.LIVE if matches else WorkerIdentity.REUSED

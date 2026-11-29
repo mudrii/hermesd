@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,7 @@ from hermesd.models import WorkerIdentity
 from hermesd.panels import render_panel
 from hermesd.theme import Theme
 from tests.conftest import create_kanban_db_tables, render_to_str
+from tests.test_collector_api_runs import create_runs_db, insert_reservation
 
 _NOW = 1_790_000_000.0
 _START = 1_789_990_000.25
@@ -84,7 +86,7 @@ def test_kanban_worker_identity_verdicts(hermes_home: Path, monkeypatch: pytest.
     state = _collect(
         hermes_home,
         alive={101, 102, 104, 105, 106, 107},
-        starts={101: _START + 0.5, 102: _START + 3600.0, 104: _START, 105: _START, 106: _START},
+        starts={101: _START + 0.004, 102: _START + 3600.0, 104: _START, 105: _START, 106: _START},
     )
     verdicts = {task.task_id: task.worker_identity for task in state.kanban.active_tasks}
     assert verdicts == {
@@ -100,6 +102,56 @@ def test_kanban_worker_identity_verdicts(hermes_home: Path, monkeypatch: pytest.
     assert runs["t_reused"] is WorkerIdentity.REUSED
     assert state.kanban.worker_pid_reused_count == 1
     assert "kanban_worker_identity" not in state.health.failed_sources
+
+
+@pytest.mark.parametrize(
+    ("epoch", "birth", "observed"),
+    [(_EPOCH, 1000, _NOW + 10), ("", round(_START * 100), _START + 0.004)],
+    ids=["linux-ticks", "macos-centiseconds"],
+)
+def test_modern_kanban_start_requires_native_exact_evidence(
+    hermes_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    epoch: str,
+    birth: int,
+    observed: float,
+) -> None:
+    monkeypatch.setattr(collector_module, "_current_instantiation_epoch", lambda: epoch)
+    monkeypatch.setattr(system_module, "_proc_boot_epoch", lambda: _NOW)
+    monkeypatch.setattr(system_module.os, "sysconf", lambda name: 100)
+    fingerprint = f"{epoch}|{birth}"
+    _make_kanban(
+        hermes_home,
+        [
+            ("t_match", 101, fingerprint),
+            ("t_near", 102, fingerprint),
+            ("t_coarse", 103, fingerprint),
+            ("t_old_format", 104, birth),
+        ],
+    )
+    with closing(sqlite3.connect(hermes_home / "runs_idempotency.db")) as db, db:
+        create_runs_db(db)
+        insert_reservation(db, "api-tolerates-drift", owner_pid=102, owner_started=birth)
+
+    state = _collect(
+        hermes_home,
+        alive={101, 102, 103, 104},
+        starts={
+            101: observed,
+            102: observed + 1,
+            103: system_module._WholeSecondStart(int(observed)),
+            104: observed,
+        },
+    )
+
+    assert {task.task_id: task.worker_identity for task in state.kanban.active_tasks} == {
+        "t_match": WorkerIdentity.LIVE,
+        "t_near": WorkerIdentity.REUSED,
+        "t_coarse": WorkerIdentity.UNVERIFIED,
+        "t_old_format": WorkerIdentity.LIVE,
+    }
+    assert state.kanban.worker_pid_reused_count == 1
+    assert state.operations.api_runs.reservations[0].owner_alive
 
 
 def test_task_without_worker_has_no_verdict(hermes_home: Path):
