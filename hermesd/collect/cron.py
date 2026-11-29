@@ -10,7 +10,7 @@ import math
 import os
 import sqlite3
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 from stat import S_ISDIR, S_ISREG
@@ -25,6 +25,7 @@ from hermesd.collect.common import (
     _coerce_bool,
     _coerce_float,
     _coerce_int,
+    _coerce_pid,
     _excerpt,
     _exists_strict,
     _file_size,
@@ -51,6 +52,7 @@ from hermesd.collect.sqlite_util import (
     _table_count_or_zero,
     _table_exists,
 )
+from hermesd.collect.system import _fingerprint_start_epoch, _worker_identity
 from hermesd.models import (
     CronBotChatReceipt,
     CronBotChatState,
@@ -67,6 +69,7 @@ from hermesd.models import (
     CronTickerHealth,
     CronUsageState,
     LogLine,
+    WorkerIdentity,
 )
 
 # executions.db grows without bound (1k rows on a month-old home). The 24h
@@ -461,9 +464,11 @@ _EXECUTIONS_OPTIONAL_COLUMNS = (
     "scheduled_instant",
     "progress_at",
 )
-# Running/claimed rows without a progress_at (or claim) refresh past 2 hours
-# match upstream's abandoned-claim cutoff (cron/executions.py:52).
-_WEDGED_CLAIM_STALE_SECONDS = 7200.0
+# Agent's floor, inactivity headroom, and adoption grace (cron/executions.py).
+_SILENT_CLAIM_SECONDS = 7200.0
+_CLAIM_INACTIVITY_HEADROOM = 3
+_HANDOFF_ADOPTION_GRACE_SECONDS = 30.0
+_CLAIM_OWNER_PROBE_LIMIT = 200
 # Bound on the distinct delivery outcomes retained per job; the count of rows is
 # never bounded, only the vocabulary, so an untrusted value cannot grow the map.
 _DELIVERY_OUTCOME_KIND_LIMIT = 8
@@ -639,28 +644,84 @@ def _execution_retention_fields(
         "at_retention_cap": terminal >= _MAX_TERMINAL_EXECUTIONS,
         "oldest_claimed_age_seconds": _age_seconds(row.get("oldest_epoch"), now),
         "newest_claimed_age_seconds": _age_seconds(row.get("newest_epoch"), now),
-        "wedged_claim_count": _wedged_claim_count(conn, now=now, columns=columns),
     }
 
 
-def _wedged_claim_count(conn: sqlite3.Connection, *, now: float, columns: set[str]) -> int:
-    """Running/claimed executions whose latest progress/start/claim stamp is >2h old."""
-    if not _executions_schema_compatible(columns):
-        return 0
-    stamp_expr = (
-        "COALESCE(NULLIF(progress_at, ''), NULLIF(started_at, ''), claimed_at)"
-        if "progress_at" in columns
-        else "COALESCE(NULLIF(started_at, ''), claimed_at)"
+def _cron_wedge_timeout(env: Mapping[str, str], cron_config: Mapping[str, Any]) -> float | None:
+    # The scheduler's environment is independent of hermesd. Interpret the
+    # available settings using its defaults and precedence (cron/executions.py).
+    try:
+        inactivity = float(env.get("HERMES_CRON_TIMEOUT") or 600)
+    except ValueError:
+        inactivity = 600.0
+    if not math.isfinite(inactivity) or inactivity <= 0:
+        return None
+    script_timeout = (
+        max(0, int(_coerce_float(env.get("HERMES_CRON_SCRIPT_TIMEOUT"))))
+        or max(0, int(_coerce_float(cron_config.get("script_timeout_seconds"))))
+        or 3600
     )
+    return max(_SILENT_CLAIM_SECONDS, inactivity * _CLAIM_INACTIVITY_HEADROOM, script_timeout)
+
+
+def _execution_claim_counts(
+    conn: sqlite3.Connection,
+    *,
+    now: float,
+    columns: set[str],
+    wedge_timeout: float | None,
+    pid_exists: Callable[[int], bool],
+    process_start_times: Callable[[Sequence[int]], Mapping[int, float]],
+) -> tuple[int, int]:
+    stamp = (
+        "COALESCE(NULLIF(progress_at, ''), claimed_at)"
+        if "progress_at" in columns
+        else "claimed_at"
+    )
+    condition = f"WHERE status IN ('running', 'claimed') AND hermes_epoch({stamp}) < ?"
     rows = _execution_rows(
         conn,
-        "SELECT COUNT(*) AS wedged FROM executions "
-        "WHERE status IN ('running', 'claimed') "
-        f"AND hermes_epoch({stamp_expr}) < ?",
-        (now - _WEDGED_CLAIM_STALE_SECONDS,),
+        f"SELECT COUNT(*) AS silent FROM executions {condition}",
+        (now - _SILENT_CLAIM_SECONDS,),
         columns=columns,
     )
-    return int(rows[0].get("wedged") or 0) if rows else 0
+    silent = int(rows[0].get("silent") or 0) if rows else 0
+    if not silent or wedge_timeout is None or not {"pid", "process_started_at"} <= columns:
+        return silent, 0
+
+    parameters: tuple[Any, ...] = (now - wedge_timeout,)
+    if {"handoff_pending", "handoff_started_at"} <= columns:
+        condition += (
+            " AND NOT (COALESCE(handoff_pending, 0) <> 0 AND handoff_started_at IS NOT NULL"
+            " AND handoff_started_at > ?)"
+        )
+        parameters += (now - _HANDOFF_ADOPTION_GRACE_SECONDS,)
+    # Bound proc inspection while keeping an exact age-only count over all rows.
+    owners = _execution_rows(
+        conn,
+        "SELECT pid, process_started_at, COUNT(*) AS claims FROM executions "
+        f"{condition} AND pid > 0 AND process_started_at > 0 "
+        "GROUP BY pid, process_started_at ORDER BY pid, process_started_at LIMIT ?",
+        (*parameters, _CLAIM_OWNER_PROBE_LIMIT),
+        columns=columns,
+    )
+    candidates = [
+        (
+            pid,
+            _fingerprint_start_epoch(str(row.get("process_started_at") or "")),
+            int(row.get("claims") or 0),
+        )
+        for row in owners
+        if (pid := _coerce_pid(row.get("pid"))) > 0
+    ]
+    pids = sorted({pid for pid, start, _ in candidates if start is not None})
+    observed = process_start_times(pids) if pids else {}
+    wedged = sum(
+        count
+        for pid, start, count in candidates
+        if _worker_identity(pid, start, observed, pid_exists) is WorkerIdentity.LIVE
+    )
+    return silent - wedged, wedged
 
 
 def _last_execution_rows(conn: sqlite3.Connection, *, columns: set[str]) -> list[dict[str, Any]]:
@@ -761,6 +822,9 @@ def _read_cron_executions_state(
     *,
     now: float,
     root: Path,
+    wedge_timeout: float | None,
+    pid_exists: Callable[[int], bool],
+    process_start_times: Callable[[Sequence[int]], Mapping[int, float]],
 ) -> CronExecutionsState:
     """Cron/executions.db: full-window 24h counters, capped recent runs, incidents.
 
@@ -778,6 +842,14 @@ def _read_cron_executions_state(
         delivery_rows = _execution_delivery_rows(conn, now=now, columns=columns)
         last_rows = _last_execution_rows(conn, columns=columns)
         incidents = _read_cron_incidents(conn, job_names, now=now)
+        silent, wedged = _execution_claim_counts(
+            conn,
+            now=now,
+            columns=columns,
+            wedge_timeout=wedge_timeout,
+            pid_exists=pid_exists,
+            process_start_times=process_start_times,
+        )
         return CronExecutionsState(
             db_present=True,
             job_stats=_job_execution_stats(
@@ -788,6 +860,8 @@ def _read_cron_executions_state(
             ),
             recent=[_execution_from_row(row, job_names, now=now) for row in recent_rows],
             recent_failures=[_execution_from_row(row, job_names, now=now) for row in failure_rows],
+            silent_claim_count=silent,
+            wedged_claim_count=wedged,
             **incidents,
             **_execution_retention_fields(conn, now=now, columns=columns),
         )

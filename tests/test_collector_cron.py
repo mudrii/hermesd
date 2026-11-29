@@ -53,6 +53,68 @@ def test_delivery_target_label_branches():
     assert _delivery_target_label(directory, "telegram:Missing") == "telegram:Missing"
 
 
+@pytest.mark.parametrize(
+    ("env", "script_timeout", "expected_count"),
+    [
+        ({}, 3600, 1),
+        ({"HERMES_CRON_TIMEOUT": "0"}, 3600, 0),
+        ({"HERMES_CRON_TIMEOUT": "nan"}, 3600, 0),
+        ({"HERMES_CRON_TIMEOUT": "3600"}, 3600, 0),
+        ({"HERMES_CRON_TIMEOUT": "4500"}, 3600, 0),
+        ({"HERMES_CRON_TIMEOUT": "bad input"}, 3600, 1),
+        ({}, 12600, 0),
+        ({"HERMES_CRON_SCRIPT_TIMEOUT": "7200"}, 12600, 1),
+        ({"HERMES_CRON_SCRIPT_TIMEOUT": "inf"}, 12600, 0),
+    ],
+)
+def test_cron_wedge_requires_current_owner_and_effective_progress_timeout(
+    hermes_home: Path, env: dict[str, str], script_timeout: int, expected_count: int
+) -> None:
+    now = 1_800_000_000.0
+    old_stamp = iso_ago(10800, now=now)
+    birth = now - 20000
+    fingerprint = round(birth * 100)
+    config = {"cron": {"script_timeout_seconds": script_timeout}}
+    (hermes_home / "config.yaml").write_text(yaml.safe_dump(config))
+    path = hermes_home / "cron" / "executions.db"
+    with contextlib.closing(sqlite3.connect(path)) as db, db:
+        create_cron_executions_tables(db)
+        db.execute("ALTER TABLE executions ADD COLUMN progress_at TEXT")
+        for execution, pid, progress, handoff in (
+            ("live", 101, old_stamp, None),
+            ("dead", 102, old_stamp, None),
+            ("reused", 103, old_stamp, None),
+            ("fresh-progress", 104, iso_ago(60, now=now), None),
+            ("handoff-in-progress", 105, old_stamp, now - 5),
+            ("unobservable", 106, old_stamp, None),
+        ):
+            insert_cron_execution(db, execution, "job", "running", claimed_at=old_stamp)
+            db.execute(
+                "UPDATE executions SET pid=?, process_started_at=?, progress_at=?, "
+                "handoff_pending=?, handoff_started_at=? WHERE id=?",
+                (pid, fingerprint, progress, handoff is not None, handoff, execution),
+            )
+
+    with contextlib.closing(
+        Collector(
+            hermes_home,
+            env=env,
+            clock=lambda: now,
+            pid_exists=lambda pid: pid != 102,
+            process_start_times=lambda pids: {
+                pid: birth + (100 if pid == 103 else 0) for pid in pids if pid != 106
+            },
+        )
+    ) as collector:
+        snapshot = collector.collect()
+
+    assert "cron_executions" not in snapshot.health.failed_sources
+    assert snapshot.cron_executions.wedged_claim_count == expected_count
+    assert snapshot.cron_executions.silent_claim_count == 5 - expected_count
+    detail = render_to_str(render_panel(6, snapshot, Theme(), detail=True), width=160)
+    assert ("wedged live-owner" in detail) is bool(expected_count)
+
+
 def test_collect_cron_logs_respect_log_tail_bytes(hermes_home: Path):
     cron_output_dir = hermes_home / "cron" / "output" / "job-1"
     cron_output_dir.mkdir(parents=True)

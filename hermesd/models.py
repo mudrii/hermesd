@@ -1478,8 +1478,10 @@ class CronExecutionsState(BaseModel):
     at_retention_cap: bool = False
     oldest_claimed_age_seconds: float | None = None
     newest_claimed_age_seconds: float | None = None
-    # Running/claimed rows with no progress_at (or claim) update for > 2 hours.
+    # Claims beyond the progress timeout with a verified live owner.
     wedged_claim_count: int = 0
+    # Other running/claimed rows silent for over two hours.
+    silent_claim_count: int = 0
 
 
 class CronJobUsage(BaseModel):

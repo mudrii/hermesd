@@ -181,7 +181,7 @@ def test_bdd_cron_executions_recognizes_cancelled_missed_and_progress_at(
     """Given cron/executions.db with v0.23 'cancelled' and 'missed' terminal rows plus progress_at,
     When cron_executions collects,
     Then cancelled and missed are tracked cleanly (not unknown_24h anomalies), count toward
-    retention, and stale running claims (>2h without progress_at) flag wedged_claim_count.
+    retention, and a silent legacy claim lacks the evidence required to call it wedged.
     """
     now = 1_795_895_600.0
     cron_dir = hermes_home / "cron"
@@ -244,7 +244,8 @@ def test_bdd_cron_executions_recognizes_cancelled_missed_and_progress_at(
     ex = state.cron_executions
     assert ex.db_present is True
     assert ex.retained_terminal_count == 3  # completed + cancelled + missed
-    assert ex.wedged_claim_count == 1
+    assert ex.wedged_claim_count == 0
+    assert ex.silent_claim_count == 1
     stats = {s.job_id: s for s in ex.job_stats}["job1"]
     assert stats.completed_24h == 1
     assert stats.cancelled_24h == 1

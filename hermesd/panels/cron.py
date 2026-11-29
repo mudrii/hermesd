@@ -190,8 +190,13 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     lines.append_text(_recovery_compact(state.cron_recovery, theme))
     if executions.wedged_claim_count:
         lines.append(
-            f"  ⚠ {executions.wedged_claim_count} wedged execution claim(s)\n",
+            f"  ⚠ {executions.wedged_claim_count} wedged live-owner claim(s)\n",
             style=theme.ui_error,
+        )
+    if executions.silent_claim_count:
+        lines.append(
+            f"  ⚠ {executions.silent_claim_count} silent execution claim(s)\n",
+            style=theme.ui_warn,
         )
     if executions.open_incident_count:
         lines.append("  Incidents: ", style=theme.ui_label)
@@ -649,9 +654,13 @@ def _retention_line(executions: CronExecutionsState, theme: Theme) -> Text | Non
         )
     if executions.wedged_claim_count:
         line.append(
-            f"\n  ⚠ {executions.wedged_claim_count} wedged running/claimed execution(s)"
-            " with no progress for >2h",
+            f"\n  ⚠ {executions.wedged_claim_count} wedged live-owner execution claim(s)",
             style=theme.ui_error,
+        )
+    if executions.silent_claim_count:
+        line.append(
+            f"\n  ⚠ {executions.silent_claim_count} silent execution claim(s) over 2h",
+            style=theme.ui_warn,
         )
     if executions.at_retention_cap:
         line.append(

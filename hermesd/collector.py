@@ -122,6 +122,7 @@ from hermesd.collect.cron import (
     _cron_ticker_last_error,
     _cron_ticker_status,
     _cron_usage_state,
+    _cron_wedge_timeout,
     _CronDeliveryReadout,
     _delivery_target_label,
     _latest_cron_output_excerpt,
@@ -4805,11 +4806,17 @@ class Collector:
             if last is not None and last.db_present:
                 raise RuntimeError("cron/executions.db replaced by unsafe path")
             return CronExecutionsState()
+        config = self._read_config_yaml()
         return _read_cron_executions_state(
             db_path,
             job_names,
             now=self._clock(),
             root=self._paths.root_home,
+            wedge_timeout=None
+            if config.error
+            else _cron_wedge_timeout(self._env, _as_dict(config.data.get("cron"))),
+            pid_exists=self._pid_exists,
+            process_start_times=self._process_start_times,
         )
 
     def _collect_cron_usage(self, cron: CronState) -> CronUsageState:
