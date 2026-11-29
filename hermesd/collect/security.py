@@ -186,7 +186,7 @@ def _read_shell_hooks_allowlist(path: Path, profile_home: Path) -> tuple[bool, i
         if "script_mtime_at_approval" in item:
             raw_mtime = item["script_mtime_at_approval"]
         else:
-            raw_mtime = item.get("script_mtime", item.get("mtime"))
+            raw_mtime = item["script_mtime"] if "script_mtime" in item else item.get("mtime")
         recorded_mtime = _iso_to_epoch(raw_mtime)
         if recorded_mtime is None:
             recorded_mtime = _coerce_finite_float_or_none(raw_mtime)
