@@ -20,6 +20,7 @@ and this project uses date-based versions in `YYYY.M.D` form.
 
 ### Fixed
 
+- Keep Hosted Rooms retirement counts visible when the target database contains only retirement records.
 - Preserve Cron execution, project, and verification history when a SQLite path becomes a broken symlink.
 - Sanitize Memory drift-backup filenames and Hosted Rooms handoff labels before rendering.
 - Keep Git metadata reads within the Hermes home, including linked worktrees.

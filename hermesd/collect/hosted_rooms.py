@@ -155,10 +155,20 @@ class _HostedRoomsRaw:
 
 def _has_hosted_room_data(conn: sqlite3.Connection) -> bool:
     return any(
-        _table_count_or_zero(conn, table) > 0
+        _table_exists(conn, table)
+        and conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is not None
         for table in (
             "hosted_rooms",
             "hosted_room_events",
+            "hosted_room_retired_ids",
+            "hosted_room_links",
+            "hosted_room_remote_runs",
+            "hosted_room_revoked_grants",
+            "hosted_room_peer_reservations",
+            "hosted_room_driver_tasks",
+            "hosted_room_driver_leases",
+            "hosted_room_attachments",
+            "hosted_room_attachment_blobs",
             "hosted_room_replicas",
             "hosted_room_owed_revokes",
             *(f"hosted_room_work_records_{kind}" for kind in _WORK_RECORD_TYPES),

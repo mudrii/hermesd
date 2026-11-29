@@ -190,6 +190,60 @@ def test_retirement_only_target_resolves_pending_room(
             assert "hosted_rooms" in stale.health.failed_sources
 
 
+@pytest.mark.parametrize("profile", [None, "coding"])
+def test_retirement_only_primary_store_keeps_retirement_totals(
+    profiled_hermes_home: Path, profile: str | None
+) -> None:
+    home = profiled_hermes_home
+    primary_home = home if profile is None else home / "profiles" / profile
+    target = primary_home / "state.db"
+    with closing(sqlite3.connect(target)) as conn, conn:
+        create_shared_state_db(conn)
+
+    with closing(Collector(home, profile_name=profile, clock=lambda: _NOW)) as collector:
+        empty = collector.collect()
+        assert not empty.operations.hosted_rooms.db_present
+
+        with closing(sqlite3.connect(target)) as conn, conn:
+            conn.execute(
+                "INSERT INTO hosted_room_retired_ids (room_id, retired_at) VALUES ('retired', ?)",
+                (_NOW - 45,),
+            )
+        retired = collector.collect()
+
+    assert retired.operations.hosted_rooms.db_present
+    assert retired.operations.hosted_rooms.active_room_count == 0
+    assert retired.operations.hosted_rooms.retired_id_count == 1
+    assert retired.operations.hosted_rooms.newest_retired_id_age_seconds == 45
+    assert "hosted_rooms" not in retired.health.failed_sources
+
+
+def test_primary_retirement_count_survives_shared_handoff_cleanup(hermes_home: Path) -> None:
+    shared = hermes_home / "shared-state.db"
+    target = hermes_home / "state.db"
+    _seed_room(shared, "retired", initialize=True, handed_off=True)
+    with closing(sqlite3.connect(target)) as conn, conn:
+        create_shared_state_db(conn)
+        conn.execute(
+            "INSERT INTO hosted_room_retired_ids (room_id, retired_at) VALUES ('retired', ?)",
+            (_NOW - 45,),
+        )
+
+    with closing(Collector(hermes_home, clock=lambda: _NOW)) as collector:
+        before = collector.collect()
+        assert before.operations.hosted_rooms.retired_id_count == 1
+        assert before.operations.hosted_rooms.pending_handoff_count == 0
+
+        with closing(sqlite3.connect(shared)) as conn, conn:
+            conn.execute("DELETE FROM hosted_room_events WHERE room_id = 'retired'")
+            conn.execute("DELETE FROM hosted_rooms WHERE room_id = 'retired'")
+        after = collector.collect()
+
+    assert after.operations.hosted_rooms.retired_id_count == 1
+    assert after.operations.hosted_rooms.pending_handoff_count == 0
+    assert "hosted_rooms" not in after.health.failed_sources
+
+
 def test_default_rooms_remain_visible_when_both_stores_fail_at_once(hermes_home: Path) -> None:
     shared = hermes_home / "shared-state.db"
     primary = hermes_home / "state.db"
