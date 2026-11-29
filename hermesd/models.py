@@ -323,7 +323,13 @@ class GatewayState(BaseModel):
     active_work_kinds: dict[str, int] = Field(default_factory=dict)
     api_requests_total: int = 0
     api_errors_total: int = 0
+    api_errors_recorded: bool = False
     api_p95_ms: float | None = None
+    api_metrics_day: str = ""
+    api_messages_today: int = 0
+    api_tokens_today: int = 0
+    api_active_runs: int = 0
+    api_stored_runs: int = 0
     # In-flight update marker (.hermes-update-in-progress), crashed-updater paused
     # gateways (.hermes-update-paused-gateways.*.json), and installs/*/bootstrap/*.json.
     update_in_progress: bool = False

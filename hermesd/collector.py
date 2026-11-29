@@ -2635,7 +2635,11 @@ class Collector:
         api_metrics = _as_dict(
             _as_dict(_as_dict(data.get("platforms")).get("api_server")).get("metrics")
         )
-        api_p95_ms = _coerce_finite_float_or_none(api_metrics.get("p95_ms"))
+        api_today = _as_dict(api_metrics.get("metrics_today"))
+        api_counts = api_today or api_metrics
+        api_p95_ms = _coerce_finite_float_or_none(
+            api_counts.get("latency_p95_ms" if api_today else "p95_ms")
+        )
         reported_version = _excerpt(data.get("code_version") or "", 64)
         state = GatewayState(
             code_sha=str(data.get("code_sha") or ""),
@@ -2684,9 +2688,15 @@ class Collector:
             parked_profiles=parked_profiles,
             active_work_count=len(raw_active_work),
             active_work_kinds=active_work_kinds,
-            api_requests_total=max(0, _coerce_int(api_metrics.get("requests"))),
+            api_requests_total=max(0, _coerce_int(api_counts.get("requests"))),
             api_errors_total=max(0, _coerce_int(api_metrics.get("errors"))),
+            api_errors_recorded="errors" in api_metrics and api_metrics.get("errors") is not None,
             api_p95_ms=api_p95_ms,
+            api_metrics_day=_excerpt(api_today.get("day") or "", 16),
+            api_messages_today=max(0, _coerce_int(api_today.get("messages"))),
+            api_tokens_today=max(0, _coerce_int(api_today.get("tokens"))),
+            api_active_runs=max(0, _coerce_int(api_metrics.get("active_runs"))),
+            api_stored_runs=max(0, _coerce_int(api_metrics.get("stored_runs"))),
             **update_state,
         )
         self._gateway_last_good_state_path = path

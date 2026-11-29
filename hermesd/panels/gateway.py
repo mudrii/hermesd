@@ -373,10 +373,15 @@ def _status_header(state: DashboardState, theme: Theme) -> Text:
         if kinds:
             header.append(f" ({sanitize_terminal_text(kinds)})", style=theme.banner_dim)
     finite_p95 = gw.api_p95_ms is not None and math.isfinite(gw.api_p95_ms)
-    if gw.api_requests_total or gw.api_errors_total or finite_p95:
-        p95 = f"  p95 {gw.api_p95_ms:.1f}ms" if finite_p95 and gw.api_p95_ms is not None else ""
+    if gw.api_metrics_day or gw.api_requests_total or gw.api_errors_total or finite_p95:
+        api_fields = [f"{gw.api_requests_total} req"]
+        if gw.api_errors_recorded or gw.api_errors_total:
+            api_fields.append(f"{gw.api_errors_total} err")
+        if finite_p95 and gw.api_p95_ms is not None:
+            api_fields.append(f"p95 {gw.api_p95_ms:.1f}ms")
+        period = f" ({sanitize_terminal_text(gw.api_metrics_day)})" if gw.api_metrics_day else ""
         header.append(
-            f"\n  API Server: {gw.api_requests_total} req · {gw.api_errors_total} err{p95}",
+            f"\n  API Server{period}: {' · '.join(api_fields)}",
             style=theme.banner_text,
         )
     if gw.previous_exit_class:

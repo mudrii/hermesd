@@ -25,6 +25,41 @@ def _json(path: Path, **data: object) -> None:
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
+def test_gateway_reads_api_server_daily_metrics(hermes_home: Path) -> None:
+    _json(
+        hermes_home / "gateway_state.json",
+        gateway_state="running",
+        platforms={
+            "api_server": {
+                "state": "connected",
+                "metrics": {
+                    "active_runs": 2,
+                    "stored_runs": 7,
+                    "metrics_today": {
+                        "day": "2027-01-15",
+                        "requests": 12,
+                        "messages": 34,
+                        "tokens": 560,
+                        "latency_p95_ms": 18.25,
+                    },
+                },
+            }
+        },
+    )
+
+    with closing(Collector(hermes_home, clock=lambda: _NOW)) as collector:
+        state = collector.collect()
+
+    gw = state.gateway
+    assert gw.api_requests_total == 12
+    assert gw.api_p95_ms == 18.25
+    assert gw.api_metrics_day == "2027-01-15"
+    assert gw.api_messages_today == 34 and gw.api_tokens_today == 560
+    assert gw.api_active_runs == 2 and gw.api_stored_runs == 7
+    rendered = render_to_str(render_gateway(state, Theme(), detail=True), width=160)
+    assert "12 req" in rendered and "0 err" not in rendered
+
+
 def test_stopped_gateway_keeps_installed_version_and_matching_update(hermes_home: Path) -> None:
     installed = hermes_home / "hermes-agent"
     installed.mkdir()
