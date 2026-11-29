@@ -9,6 +9,9 @@ from pathlib import Path
 
 import pytest
 
+from hermesd.collect.desktop_plugins import read_desktop_plugins
+from hermesd.collect.redaction import _redact_url_capped
+from hermesd.collect.sessions import _parse_prompt_cache_clock, _parse_prompt_cache_routes
 from hermesd.collector import Collector
 
 
@@ -26,6 +29,28 @@ def test_managed_config_counts_each_aliased_mapping_path(hermes_home: Path) -> N
         assert state.config.managed_config_present
         assert state.config.managed_locked_key_count == 4
         assert "managed_config" not in state.health.failed_sources
+
+
+def test_url_display_omits_input_that_exceeds_redaction_budget() -> None:
+    value = "https://example.test/" + "a" * 5000
+    assert _redact_url_capped(value) == "[REDACTED]"
+
+
+def test_desktop_origin_and_cache_route_export_only_redacted_display(hermes_home: Path) -> None:
+    origin = "https://user:fixture-password@example.test/plugin"
+    desktop_root = hermes_home / "desktop-plugins"
+    plugin = desktop_root / "test-plugin"
+    plugin.mkdir(parents=True)
+    (plugin / "plugin.js").touch()
+    (plugin / ".hermes-origin.json").write_text(json.dumps({"source": origin}), encoding="utf-8")
+
+    (desktop,), _ = read_desktop_plugins(desktop_root, hermes_home)
+    assert desktop.origin_source == "https://[REDACTED]@example.test/plugin"
+
+    clock = _parse_prompt_cache_clock(json.dumps({"route": ["openai", origin, "fixture-model"]}))
+    assert "fixture-password" not in clock["prompt_cache_route"]
+    routes = _parse_prompt_cache_routes({origin: {"updated": 99}}, now=100, present=True)
+    assert "fixture-password" not in routes.model_dump_json()
 
 
 @pytest.mark.parametrize("failure", ["oversized", "entry_limit", "alias_paths", "invalid_yaml"])

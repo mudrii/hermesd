@@ -16,6 +16,7 @@ from hermesd.collect.common import (
     _read_text_capped,
     _safe_capped_file,
 )
+from hermesd.collect.redaction import _redact_url_capped
 from hermesd.models import DesktopPluginInfo
 
 # One lstat for each retained directory and its entry file on every refresh.
@@ -83,7 +84,7 @@ def read_desktop_plugins(root: Path, hermes_home: Path) -> tuple[list[DesktopPlu
             DesktopPluginInfo(
                 name=_printable_capped(child.name, 120),
                 package_version=_excerpt(pkg.get("version") or "", 64),
-                origin_source=_printable_capped(origin.get("source"), 64),
+                origin_source=_redact_url_capped(origin.get("source"), 64),
                 paired_agent_plugin=_printable_capped(
                     pkg.get("agent_plugin") or pkg.get("plugin_name"), 120
                 ),

@@ -11,6 +11,8 @@ import threading
 from typing import Any, NamedTuple
 from urllib.parse import parse_qsl, unquote_plus, urlsplit, urlunsplit
 
+from hermesd.collect.common import _strip_controls
+
 _OAUTH_FIELD_NAMES = {"id_token", "access_token", "refresh_token"}
 
 
@@ -209,8 +211,9 @@ def _redact_secret_url(value: str, *, _depth: int = 0) -> str:
     return urlunsplit(parts._replace(netloc=netloc, query=redacted_query))
 
 
-_SCP_USERINFO_RE = re.compile(r"^([^/@:\s]+):([^/@\s]+)@([A-Za-z0-9._-]+:)")
+_SCP_USERINFO_RE = re.compile(r"(?<!\S)[^/@:\s]+:[^/@\s]+@(\[[^\]\s/]+\]:|[A-Za-z0-9._-]+:)")
 _REDACT_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_URL_REDACTION_INPUT_LIMIT = 4096
 
 
 def _redact_url_capped(raw: object, max_chars: int = 200) -> str:
@@ -222,11 +225,13 @@ def _redact_url_capped(raw: object, max_chars: int = 200) -> str:
     """
     if raw is None or isinstance(raw, bool):
         return ""
-    text = str(raw).strip()[:4096]
+    text = str(raw).strip()
     if not text:
         return ""
-    text = _REDACT_CONTROL_RE.sub("", text)
-    text = _SCP_USERINFO_RE.sub(r"[REDACTED]@\3", text)
+    if len(text) > _URL_REDACTION_INPUT_LIMIT:
+        return "[REDACTED]"[:max_chars]
+    text = _REDACT_CONTROL_RE.sub("", _strip_controls(text))
+    text = _SCP_USERINFO_RE.sub(r"[REDACTED]@\1", text)
     text = _redact_secret_url(text)
     # Handle scheme-with-empty-netloc query strings (e.g. sqlite:///db?api_key=x)
     # where _redact_secret_url short-circuits on empty netloc.

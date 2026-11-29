@@ -1077,14 +1077,14 @@ _PROMPT_CACHE_ROUTE_ROW_LIMIT = 24
 def _format_cache_route(raw_route: object) -> str:
     """Format and redact a prompt_cache_clock ``route`` tuple or string."""
     if isinstance(raw_route, list | tuple) and len(raw_route) >= 3:
-        provider = _printable_capped(raw_route[0], 40)
-        endpoint = _redact_secret_url(str(raw_route[1] or "")[:1024])
-        model = _printable_capped(raw_route[2], 80)
+        provider = _redact_url_capped(raw_route[0], 40)
+        endpoint = _redact_url_capped(raw_route[1], 200)
+        model = _redact_url_capped(raw_route[2], 80)
         head = f"{provider}/{model}" if provider and model else (model or provider)
         combined = f"{head}@{endpoint}" if endpoint else head
         return _redact_secret_text(combined)[:200]
     if isinstance(raw_route, str) and raw_route.strip():
-        return _redact_secret_text(_redact_secret_url(raw_route.strip()[:1024]))[:200]
+        return _redact_url_capped(raw_route, 200)
     return ""
 
 
@@ -1159,10 +1159,10 @@ def _parse_prompt_cache_routes(
             expired += 1
             continue
         parts = str(raw_key).split("|", 3)
-        provider = _printable_capped(parts[0] if len(parts) > 0 else "", 40)
+        provider = _redact_url_capped(parts[0], 40)
         endpoint = _redact_url_capped(parts[1] if len(parts) > 1 else "", 160)
-        model = _printable_capped(parts[2] if len(parts) > 2 else "", 80)
-        mode = _printable_capped(parts[3] if len(parts) > 3 else "", 16)
+        model = _redact_url_capped(parts[2] if len(parts) > 2 else "", 80)
+        mode = _redact_url_capped(parts[3] if len(parts) > 3 else "", 16)
         rule = _classify_prompt_cache_route(entry)
         rule_counts[rule] = rule_counts.get(rule, 0) + 1
         entries.append(
