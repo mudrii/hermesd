@@ -16,7 +16,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from itertools import islice
 from pathlib import Path
 from typing import Any
@@ -31,6 +31,7 @@ from hermesd.collect.common import (
     _exists_strict,
     _mtime,
     _open_regular_file,
+    _optional_epoch,
     _path_resolves_under,
     _printable_capped,
     _read_text_capped,
@@ -38,18 +39,20 @@ from hermesd.collect.common import (
     _safe_child_path,
 )
 from hermesd.collect.redaction import _redact_url_capped
+from hermesd.collect.system import _worker_identity
 from hermesd.file_cache import JsonMapping, JsonObjectList
-from hermesd.models import FleetRelayState, GatewayConnectionSummary
+from hermesd.models import FleetRelayState, GatewayConnectionSummary, WorkerIdentity
 
 _SCAN_LIMIT = 200
 _CONNECTION_LIMIT = 32
 _HEADER_NAME_LIMIT = 16
 _BOOTSTRAP_INSTALL_LIMIT = 32
 _BOOTSTRAP_FILE_LIMIT = 32
+_BOOTSTRAP_LOCK_STALE_SECONDS = 600.0
 _UPDATE_AVAILABLE_LIMIT = 64
 _OWED_LIMIT = 32
 _PLUGIN_LOCK_STAMP_MAX_BYTES = 64
-_LIVE_PENDING_STATUSES = frozenset({"pending", "queued", "claimed"})
+_LIVE_PENDING_STATUSES = frozenset({"pending", "queued", "claimed", "canonical"})
 _LIVE_FAILED_STATUSES = frozenset({"failed", "ambiguous"})
 
 
@@ -70,7 +73,7 @@ def _read_ephemeral_json(path: Path, confinement_root: Path) -> JsonMapping:
     if not raw:
         return {}
     with contextlib.suppress(json.JSONDecodeError, RecursionError, ValueError):
-        parsed = json.loads(raw)
+        parsed = json.loads(raw.lstrip("\ufeff"))
         if isinstance(parsed, dict):
             return parsed
     return {}
@@ -207,6 +210,17 @@ def _read_bot_relay(
     }
 
 
+def _receipt_created_epoch(value: object, now: float) -> float | None:
+    stamp = _coerce_float(value)
+    if stamp >= 1e17:
+        stamp /= 1e9
+    elif stamp >= 1e14:
+        stamp /= 1e6
+    elif stamp >= 1e11:
+        stamp /= 1e3
+    return stamp if 1e9 <= stamp <= now else None
+
+
 def _read_bot_live_delivery(
     live_dir: Path,
     profile_home: Path,
@@ -238,8 +252,7 @@ def _read_bot_live_delivery(
             status_counts[status] = status_counts.get(status, 0) + 1
             if status in _LIVE_PENDING_STATUSES:
                 pending_count += 1
-                created = _coerce_float(data.get("created_at"))
-                stamp = created if created > 0 else _mtime(path)
+                stamp = _receipt_created_epoch(data.get("created_at"), now) or _mtime(path)
                 if stamp is not None and (oldest_pending is None or stamp < oldest_pending):
                     oldest_pending = stamp
             elif status in _LIVE_FAILED_STATUSES:
@@ -327,12 +340,41 @@ def _project_backend_migration(data: JsonMapping) -> dict[str, str]:
     }
 
 
+def _read_bootstrap_counts(bootstrap: Path, home: Path, now: float) -> tuple[int, int]:
+    pending: set[str] = set()
+    failed = 0
+    with contextlib.suppress(OSError), os.scandir(bootstrap) as files:
+        for entry in islice(files, _BOOTSTRAP_FILE_LIMIT):
+            if not entry.name.endswith((".json", ".json.lock")):
+                continue
+            path = Path(entry.path)
+            if not _safe_capped_file(path, home):
+                continue
+            record = _read_ephemeral_json(path, home)
+            if entry.name.endswith(".lock"):
+                started = _coerce_float(record.get("startedAt")) or _mtime(path)
+                if started is not None and 0 <= now - started <= _BOOTSTRAP_LOCK_STALE_SECONDS:
+                    pending.add(entry.name.removesuffix(".lock"))
+                continue
+            status = str(record.get("status") or "").strip().lower()
+            results = _as_dict(record.get("results"))
+            steps = [_as_dict(result) for result in results.values()]
+            migration_failed = bool(_as_dict(results.get("migrate_config")).get("failed_step"))
+            if status == "pending" or migration_failed or any(step.get("owed") for step in steps):
+                pending.add(entry.name)
+            if status in {"failed", "error"} or any(
+                step.get("ok") is False or step.get("failed_step") for step in steps
+            ):
+                failed += 1
+    return len(pending), failed
+
+
 def _read_update_runtime_markers(
     root_home: Path,
     *,
     now: float,
     pid_exists: Callable[[int], bool],
-    read_json: Callable[[Path], JsonMapping],
+    process_start_times: Callable[[Sequence[int]], dict[int, float]],
 ) -> dict[str, Any]:
     """ROOT ``.hermes-update-in-progress``, ``.hermes-update-paused-gateways.*.json``,
     and ``installs/*/bootstrap/*.json``."""
@@ -351,7 +393,7 @@ def _read_update_runtime_markers(
         in_progress_age = _age_seconds(started if started > 0 else _mtime(marker), now)
 
     paused_total = 0
-    paused_orphaned = 0
+    owners: list[tuple[int, float | None]] = []
     if root_home.is_dir():
         with contextlib.suppress(OSError), os.scandir(root_home) as entries:
             for entry in islice(entries, _SCAN_LIMIT):
@@ -364,11 +406,28 @@ def _read_update_runtime_markers(
                     if not _safe_capped_file(path, root_home):
                         continue
                     paused_total += 1
-                    data = read_json(path)
+                    data = _read_ephemeral_json(path, root_home)
                     owner = _as_dict(data.get("owner"))
+                    if "pid" not in owner:
+                        continue
                     owner_pid = _coerce_pid(owner.get("pid"))
-                    if owner_pid <= 0 or not pid_exists(owner_pid):
-                        paused_orphaned += 1
+                    creation = owner.get("ct")
+                    if isinstance(creation, str):
+                        creation = creation.strip().removeprefix("ct:")
+                    owners.append(
+                        (
+                            owner_pid,
+                            None if isinstance(creation, bool) else _optional_epoch(creation),
+                        )
+                    )
+    live_owners = {pid for pid, _ in owners if pid > 0 and pid_exists(pid)}
+    with_birth = sorted({pid for pid, birth in owners if pid in live_owners and birth is not None})
+    observed = process_start_times(with_birth) if with_birth else {}
+    paused_orphaned = sum(
+        _worker_identity(pid, birth, observed, live_owners.__contains__)
+        in {WorkerIdentity.NONE, WorkerIdentity.DEAD, WorkerIdentity.REUSED}
+        for pid, birth in owners
+    )
 
     boot_pending = 0
     boot_failed = 0
@@ -381,18 +440,9 @@ def _read_update_runtime_markers(
                 bdir = Path(inst.path) / "bootstrap"
                 if not _safe_child_path(bdir, root_home) or not bdir.is_dir():
                     continue
-                with contextlib.suppress(OSError), os.scandir(bdir) as bfiles:
-                    for bf in islice(bfiles, _BOOTSTRAP_FILE_LIMIT):
-                        if not bf.name.endswith(".json") or bf.is_symlink():
-                            continue
-                        bpath = Path(bf.path)
-                        if not _safe_capped_file(bpath, root_home):
-                            continue
-                        bstatus = str(read_json(bpath).get("status") or "").strip().lower()
-                        if bstatus == "pending":
-                            boot_pending += 1
-                        elif bstatus in {"failed", "error"}:
-                            boot_failed += 1
+                pending, failed = _read_bootstrap_counts(bdir, root_home, now)
+                boot_pending += pending
+                boot_failed += failed
 
     return {
         "update_in_progress": in_progress,

@@ -2500,7 +2500,7 @@ class Collector:
                 self._paths.shared_path(),
                 now=now,
                 pid_exists=self._pid_exists,
-                read_json=self._read_json_cached,
+                process_start_times=self._process_start_times,
             ),
         }
         path = launch_home / "gateway_state.json"
@@ -5735,7 +5735,7 @@ class Collector:
             data = self._read_json_cached(path)
             if not data and not path.exists():
                 continue
-            provider_count, model_count = _model_cache_counts(data)
+            provider_count, model_count = _model_cache_counts(data, cache_name=cache_name)
             summaries.append(
                 ModelCacheSummary(
                     name=cache_name,

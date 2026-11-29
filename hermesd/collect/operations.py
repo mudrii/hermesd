@@ -13,7 +13,7 @@ import shlex
 import sqlite3
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -1300,16 +1300,43 @@ def _moa_latest_record_summary(path: Path, max_bytes: int) -> tuple[str, list[st
     return "", []
 
 
-def _model_cache_counts(data: dict[str, Any]) -> tuple[int, int]:
-    if not data:
-        return 0, 0
+def _model_cache_counts(data: dict[str, Any], *, cache_name: str) -> tuple[int, int]:
+    if cache_name == "image_token_costs.json":
+        # The keys are model@host measurements. There are no provider records.
+        return 0, sum(isinstance(cost, int) and 64 <= cost <= 32_768 for cost in data.values())
+    if cache_name == "model_catalog.json" and "providers" in data:
+        data = _as_dict(data.get("providers"))
+
+    provider_count = 0
     model_count = 0
-    for provider_data in data.values():
-        provider = _as_dict(provider_data)
+    for raw_provider in data.values():
+        provider = _as_dict(raw_provider)
+        if cache_name == "nous_recommended_cache.json" and "data" in provider:
+            payload = _as_dict(provider.get("data"))
+            free = payload.get("freeRecommendedModels")
+            paid = payload.get("paidRecommendedModels")
+            if isinstance(free, list) or isinstance(paid, list):
+                provider_count += 1
+                model_count += len(
+                    {
+                        name.strip()
+                        for entry in chain(_as_list(free), _as_list(paid))
+                        if isinstance(name := _as_dict(entry).get("modelName"), str)
+                        and name.strip()
+                    }
+                )
+            continue
         models = provider.get("models")
         if isinstance(models, dict | list):
+            provider_count += 1
             model_count += len(models)
-    return len(data), model_count
+    if cache_name in {
+        "models_dev_cache.json",
+        "provider_models_cache.json",
+        "ollama_cloud_models_cache.json",
+    }:
+        provider_count = len(data)
+    return provider_count, model_count
 
 
 def _is_dashboard_process_uncached(command: str) -> bool:
