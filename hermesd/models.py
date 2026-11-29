@@ -3160,6 +3160,7 @@ class ApiRunReservationsState(BaseModel):
     # Rows already past ``retention_until`` that remain until an opportunistic
     # request-triggered pruning pass.
     retention_expired_count: int = 0
+    retention_expired_count_stale: bool = False
     # Age of the most recently *updated* row, and of the oldest *created* one.
     newest_age_seconds: float | None = None
     oldest_age_seconds: float | None = None

@@ -136,6 +136,8 @@ class _ApiRunReadout:
         now: float,
         pid_exists: Callable[[int], bool],
         process_start_times: Callable[[Sequence[int]], Mapping[int, float]],
+        *,
+        source_failed: bool = False,
     ) -> ApiRunReservationsState:
         pids = sorted(
             {
@@ -153,6 +155,7 @@ class _ApiRunReadout:
                     if self.retention_epochs is not None
                     else self.summary.retention_expired_count
                 ),
+                "retention_expired_count_stale": source_failed and self.retention_epochs is None,
                 "newest_age_seconds": _age_seconds(self.newest_epoch, now),
                 "oldest_age_seconds": _age_seconds(self.oldest_epoch, now),
             }

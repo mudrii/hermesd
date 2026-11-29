@@ -5866,13 +5866,22 @@ class Collector:
         cached = self._api_run_cache
         if cached is None:
             return operations
-        return self._project_api_runs(operations, cached[1], self._clock())
+        return self._project_api_runs(operations, cached[1], self._clock(), source_failed=True)
 
     def _project_api_runs(
-        self, operations: OperationsState, readout: _ApiRunReadout, now: float
+        self,
+        operations: OperationsState,
+        readout: _ApiRunReadout,
+        now: float,
+        *,
+        source_failed: bool = False,
     ) -> OperationsState:
         return operations.model_copy(
-            update={"api_runs": readout.at(now, self._pid_exists, self._process_start_times)}
+            update={
+                "api_runs": readout.at(
+                    now, self._pid_exists, self._process_start_times, source_failed=source_failed
+                )
+            }
         )
 
     def _with_delegation_live(self, operations: OperationsState) -> OperationsState:

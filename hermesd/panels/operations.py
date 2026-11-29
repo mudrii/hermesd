@@ -859,10 +859,11 @@ def _api_run_summary_table(api_runs: ApiRunReservationsState, theme: Theme) -> T
         table.add_row("Closed Tombstones", str(api_runs.closed_tombstone_count))
     if api_runs.owner_recorded_count:
         table.add_row("Owners", f"{api_runs.owner_recorded_count} with a pid recorded")
-    if api_runs.retention_expired_count:
+    if api_runs.retention_expired_count or api_runs.retention_expired_count_stale:
+        as_of = " at last read" if api_runs.retention_expired_count_stale else ""
         table.add_row(
             "Past Retention",
-            f"{api_runs.retention_expired_count} past retention deadline",
+            f"{api_runs.retention_expired_count} past retention deadline{as_of}",
         )
     if api_runs.reservations_truncated:
         table.add_row(

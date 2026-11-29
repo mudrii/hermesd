@@ -8,6 +8,9 @@ import pytest
 
 import hermesd.collector as collector_module
 from hermesd.collector import Collector
+from hermesd.panels.operations import render_operations
+from hermesd.theme import Theme
+from tests.conftest import render_to_str
 from tests.test_collector_api_runs import create_runs_db, insert_reservation
 
 _NOW = 1_800_000_000.0
@@ -170,6 +173,10 @@ def test_failed_api_run_read_refreshes_last_good_deadlines_and_owners(
     assert runs.newest_age_seconds == first.newest_age_seconds + 90
     # An oversized retention set preserves its last exact aggregate.
     assert runs.retention_expired_count == (0 if oversized else 1)
+    text = render_to_str(render_operations(state, Theme(), detail=True), width=160, no_color=True)
+    assert ("0 past retention deadline at last read" in text) is oversized
+    assert not first.retention_expired_count_stale
+    assert runs.retention_expired_count_stale is oversized
 
 
 def test_legacy_text_retention_preserves_sqlite_comparison(hermes_home: Path) -> None:
