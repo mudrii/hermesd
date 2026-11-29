@@ -961,6 +961,7 @@ def _cron_ticker_health(
     heartbeat_age: float | None,
     last_success_age: float | None,
     *,
+    heartbeat_pid_alive: bool | None = None,
     ticker_error_recorded: bool = False,
 ) -> CronTickerHealth:
     """Ticker health from the two stamp ages; UNKNOWN when no heartbeat exists.
@@ -976,7 +977,7 @@ def _cron_ticker_health(
     """
     if heartbeat_age is None:
         return CronTickerHealth.UNKNOWN
-    if heartbeat_age > _TICKER_HEARTBEAT_STALE_SECONDS:
+    if heartbeat_pid_alive is False or heartbeat_age > _TICKER_HEARTBEAT_STALE_SECONDS:
         return CronTickerHealth.STALE
     if last_success_age is None or last_success_age > _TICKER_LAST_SUCCESS_STALE_SECONDS:
         return CronTickerHealth.FAILING
@@ -1601,6 +1602,8 @@ def _cron_job_unreachable_retry(job: dict[str, Any]) -> int:
     """Retry attempt count from ``jobs.json`` ``unreachable_retry``."""
     raw = job.get("unreachable_retry")
     if isinstance(raw, dict):
+        if "attempt" in raw:
+            return max(0, _coerce_int(raw.get("attempt")))
         count = _coerce_int(raw.get("attempts") or raw.get("count") or raw.get("retry_count"))
         return max(1, count) if raw else 0
     if isinstance(raw, bool):
@@ -1690,18 +1693,25 @@ def _read_cron_admissions(cron_dir: Path, root: Path, *, now: float) -> dict[str
     }
 
 
-def _read_cron_cancels(cron_dir: Path, root: Path) -> int:
-    """Stat-only count of pending cancellation markers in ``cron/cancels/``."""
+def _read_cron_cancels(cron_dir: Path, root: Path, *, now: float) -> int:
+    """Stat-only count of recent cancellation markers in ``cron/cancels/``."""
     cancels_dir = cron_dir / "cancels"
     if not _safe_child_path(cancels_dir, root) or not cancels_dir.is_dir():
         return 0
     count = 0
+    # Agent prunes markers older than one day when publishing a cancellation.
+    cutoff = now - 24 * 3600
     with contextlib.suppress(OSError):
         for entry in islice(cancels_dir.iterdir(), _CRON_DEPTH_SCAN_LIMIT):
-            if entry.is_symlink() or not _path_resolves_under(entry, cancels_dir):
+            if (
+                entry.suffix != ".cancel"
+                or entry.is_symlink()
+                or not _path_resolves_under(entry, cancels_dir)
+            ):
                 continue
             if entry.is_file():
-                count += 1
+                mtime = _mtime(entry)
+                count += mtime is not None and mtime >= cutoff
     return count
 
 

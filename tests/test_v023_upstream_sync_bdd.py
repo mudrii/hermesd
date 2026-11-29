@@ -2711,7 +2711,9 @@ def test_bdd_p2_4_cron_depth_kanban_depth_and_telegram_flood_cooldowns(
     # cron/cancels/ & dispatch_held.json
     cancels_dir = cron_dir / "cancels"
     cancels_dir.mkdir(exist_ok=True)
-    (cancels_dir / "exec-1.cancel").write_text("", encoding="utf-8")
+    marker = cancels_dir / "exec-1.cancel"
+    marker.touch()
+    os.utime(marker, (now - 30, now - 30))
     (cron_dir / "dispatch_held.json").write_text(
         json.dumps({"since": now - 45.0, "last": now - 5.0}), encoding="utf-8"
     )

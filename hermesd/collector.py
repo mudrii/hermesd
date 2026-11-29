@@ -4369,6 +4369,9 @@ class Collector:
         heartbeat_age, last_success_age, heartbeat_pid = _cron_ticker_status(
             cron_dir, now=now, root=root
         )
+        heartbeat_pid_alive = (
+            self._process_alive(heartbeat_pid) if heartbeat_pid is not None else None
+        )
         ticker_error, ticker_error_age = _cron_ticker_last_error(cron_dir, now=now, root=root)
         catch_up_count, catch_up_recorded = _cron_catch_up_occurrences(cron_dir, root)
         catch_up_missed, catch_up_missed_set = _cron_catch_up_policy(cron_cfg)
@@ -4388,13 +4391,12 @@ class Collector:
             last_tick_ago_seconds=last_tick,
             ticker_heartbeat_age_seconds=heartbeat_age,
             ticker_heartbeat_pid=heartbeat_pid,
-            ticker_heartbeat_pid_alive=(
-                self._process_alive(heartbeat_pid) if heartbeat_pid is not None else None
-            ),
+            ticker_heartbeat_pid_alive=heartbeat_pid_alive,
             ticker_last_success_age_seconds=last_success_age,
             ticker_health=_cron_ticker_health(
                 heartbeat_age,
                 last_success_age,
+                heartbeat_pid_alive=heartbeat_pid_alive,
                 ticker_error_recorded=bool(ticker_error),
             ),
             ticker_last_error=ticker_error,
@@ -4419,7 +4421,7 @@ class Collector:
             disk_free_bytes=disk_free_bytes,
             disk_low_space=disk_low_space,
             **_read_cron_admissions(cron_dir, root, now=now),
-            cancel_pending_count=_read_cron_cancels(cron_dir, root),
+            cancel_pending_count=_read_cron_cancels(cron_dir, root, now=now),
             dispatch_held=dispatch_held,
             dispatch_held_age_seconds=dispatch_held_age,
             jobs=jobs,
