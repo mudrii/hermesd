@@ -52,6 +52,38 @@ def test_json_fallback_respects_the_current_callers_byte_limit(tmp_path: Path) -
     assert cache.last_read_was_stale(path) is True
 
 
+@pytest.mark.parametrize("warm_broad_cache", [False, True])
+def test_json_limits_keep_separate_last_good_values_after_file_grows(
+    tmp_path: Path,
+    warm_broad_cache: bool,
+) -> None:
+    cache = LastGoodFileCache()
+    path = tmp_path / "data.json"
+    small, large = {"version": 1}, {"version": 2, "padding": "x" * 64}
+    path.write_text(json.dumps(small), encoding="utf-8")
+    if warm_broad_cache:
+        assert cache.read_json_mapping(path, max_bytes=128) == small
+    assert cache.read_json_mapping(path, max_bytes=32) == small
+
+    path.write_text(json.dumps(large), encoding="utf-8")
+    assert cache.read_json_mapping(path, max_bytes=128) == large
+    assert cache.read_json_mapping(path, max_bytes=32) == small
+    assert cache.last_read_was_stale(path)
+    assert cache.read_json_mapping(path, max_bytes=128) == large
+    assert not cache.last_read_failed(path)
+
+    path.write_text("{", encoding="utf-8")
+    assert cache.read_json_mapping(path, max_bytes=128) == large
+    assert cache.read_json_mapping(path, max_bytes=32) == small
+    assert cache.last_read_was_stale(path)
+
+    path.unlink()
+    assert cache.read_json_mapping(path, max_bytes=128) == {}
+    path.write_text("{", encoding="utf-8")
+    assert cache.read_json_mapping(path, max_bytes=32) == {}
+    assert not cache.last_read_was_stale(path)
+
+
 def test_json_mapping_invalid_shape_reuses_bad_mtime(tmp_path, monkeypatch):
     cache = LastGoodFileCache()
     path = tmp_path / "data.json"

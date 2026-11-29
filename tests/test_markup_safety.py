@@ -50,8 +50,10 @@ from hermesd.models import (
     DiscoveredRepoSummary,
     DiskUsageState,
     DuplicatePlatformCredential,
+    FleetRelayState,
     ForensicFile,
     GatewayBackendGroup,
+    GatewayConnectionSummary,
     GatewayHygieneState,
     GatewayRouteState,
     GatewayState,
@@ -67,6 +69,8 @@ from hermesd.models import (
     KanbanState,
     KanbanTaskLink,
     KanbanTaskSummary,
+    LocalRuntimePresetDecision,
+    LocalRuntimeState,
     LogFileUsage,
     LogHealthCounter,
     LogLine,
@@ -96,6 +100,8 @@ from hermesd.models import (
     ProfilesState,
     ProfileSummary,
     ProjectSummary,
+    PromptCacheRouteEntry,
+    PromptCacheRoutesState,
     ProviderInfo,
     RateLimitHold,
     RepoActivity,
@@ -942,6 +948,84 @@ def test_panel_preserves_literal_brackets(panel_num: int, detail: bool) -> None:
     # "\\[xy]" also contains PAIR: escape() applied to text that never goes
     # through the markup parser (Text/Text.append) shows a literal backslash.
     assert "\\[" not in rendered, f"panel {panel_num} {view} shows an escaped bracket"
+
+
+def test_v023_runtime_fleet_and_prompt_cache_fields_keep_literal_markup() -> None:
+    def tagged(value: str) -> str:
+        return f"{PAIR}{value}{CLOSER}"
+
+    state = DashboardState(
+        operations=OperationsState(
+            local_runtime=LocalRuntimeState(
+                present=True,
+                server_base_url=tagged("local"),
+                presets=[LocalRuntimePresetDecision(model_id=tagged("id"), refusal=tagged("why"))],
+            ),
+            fleet_relay=FleetRelayState(
+                connections_present=True,
+                connection_count=1,
+                launch_mode=tagged("launch"),
+                connections=[
+                    GatewayConnectionSummary(
+                        label=tagged("label"),
+                        kind=tagged("kind"),
+                        auth_mode=tagged("auth"),
+                        url=tagged("target"),
+                        header_names=[tagged("header")],
+                    )
+                ],
+                live_delivery_present=True,
+                live_delivery_status_counts={tagged("delivery"): 1},
+            ),
+        ),
+        token_analytics=TokenAnalytics(
+            prompt_cache_routes=PromptCacheRoutesState(
+                present=True,
+                active_route_count=1,
+                rule_counts={tagged("count"): 1},
+                routes=[
+                    PromptCacheRouteEntry(
+                        provider=tagged("provider"),
+                        endpoint=tagged("endpoint"),
+                        model=tagged("model"),
+                        mode=tagged("mode"),
+                        rule=tagged("rule"),
+                    )
+                ],
+            ),
+        ),
+        config=ConfigSummary(
+            approvals_smart_policy=tagged("policy"),
+            webapp_enabled=True,
+            webapp_host=tagged("bind"),
+            lsp_installed_servers=[tagged("binary")],
+        ),
+        integrations=IntegrationsState(vault_present=True, vault_key_storage=tagged("vault")),
+    )
+    panels = {
+        3: ("count", "provider", "endpoint", "model", "mode", "rule"),
+        5: ("policy", "bind", "binary"),
+        7: ("vault",),
+        12: (
+            "local",
+            "id",
+            "why",
+            "launch",
+            "label",
+            "kind",
+            "auth",
+            "target",
+            "header",
+            "delivery",
+        ),
+    }
+
+    for panel_id, labels in panels.items():
+        panel = render_panel(panel_id, state, Theme(), detail=True)
+        rendered = render_to_str(panel, width=200, no_color=True)
+        for label in labels:
+            assert tagged(label) in rendered, (panel_id, label)
+        assert "\\[" not in rendered
 
 
 @pytest.mark.parametrize(

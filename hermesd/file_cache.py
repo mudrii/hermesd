@@ -27,6 +27,9 @@ _MAX_PARSED_FILE_BYTES = 8 * 1024 * 1024
 # Upper bound on distinct paths retained per cache table so ephemeral/rotated
 # files cannot accumulate unboundedly in a long-running TUI session.
 _MAX_CACHED_PATHS = 1024
+# A path can serve callers with different read limits. Bound the number of
+# observed limits so an older usable projection cannot grow without limit.
+_MAX_JSON_LIMITS_PER_PATH = 4
 
 
 class _OversizedFileError(OSError):
@@ -42,6 +45,7 @@ class LastGoodFileCache:
         self._json_list_signatures: dict[str, _Signature] = {}
         self._yaml_signatures: dict[str, _Signature] = {}
         self._json_values: dict[str, JsonMapping] = {}
+        self._json_values_by_limit: dict[str, dict[int, JsonMapping]] = {}
         self._json_lists: dict[str, JsonObjectList] = {}
         self._yaml_values: dict[str, JsonMapping] = {}
         self._json_bad_signatures: dict[str, _Signature] = {}
@@ -67,21 +71,33 @@ class LastGoodFileCache:
             if max_bytes is None
             else (lambda: _load_json(path, max_bytes=limit))
         )
-        return self._cached_read(
-            path,
-            signatures=self._json_signatures,
-            values=self._json_values,
-            bad_signatures=self._json_bad_signatures,
-            load=load_fn,
-            # RecursionError is how the decoder refuses a nesting bomb. It is a
-            # deterministic content failure like a parse error, so it must be
-            # caught here: uncaught, it escapes the signature bookkeeping and the
-            # file is re-parsed on every single refresh.
-            load_errors=(OSError, UnicodeError, json.JSONDecodeError, RecursionError),
-            is_valid=_is_json_mapping,
-            default_factory=dict,
-            max_bytes=limit,
-        )
+        with self._lock:
+            key = str(path)
+            previous = self._json_values_by_limit.get(key)
+            value = self._cached_read(
+                path,
+                signatures=self._json_signatures,
+                values=self._json_values,
+                bad_signatures=self._json_bad_signatures,
+                load=load_fn,
+                # The decoder's depth error is a deterministic content failure.
+                load_errors=(OSError, UnicodeError, json.JSONDecodeError, RecursionError),
+                is_valid=_is_json_mapping,
+                default_factory=dict,
+                max_bytes=limit,
+                prior=previous.get(limit) if previous is not None else None,
+            )
+            if key not in self._failed_reads:
+                if key in self._json_signatures:
+                    by_limit = self._json_values_by_limit.setdefault(key, {})
+                    by_limit[limit] = value
+                    if len(by_limit) > _MAX_JSON_LIMITS_PER_PATH:
+                        by_limit.pop(next(iter(by_limit)))
+                    self._trim_dict(self._json_values_by_limit)
+                else:
+                    # A confirmed deletion invalidates every limit's history.
+                    self._json_values_by_limit.pop(key, None)
+            return value
 
     def read_json_list(self, path: Path) -> JsonObjectList:
         return self._cached_read(
@@ -122,6 +138,7 @@ class LastGoodFileCache:
         *,
         follow_symlinks: bool = False,
         max_bytes: int = _MAX_PARSED_FILE_BYTES,
+        prior: T | None = None,
     ) -> T:
         with self._lock:
             key = str(path)
@@ -129,7 +146,7 @@ class LastGoodFileCache:
             cached = (
                 values.get(key)
                 if cached_signature is not None and cached_signature[1] <= max_bytes
-                else None
+                else prior
             )
             try:
                 stat = path.stat() if follow_symlinks else path.lstat()
