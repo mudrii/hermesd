@@ -613,6 +613,17 @@ _GATEWAY_UPDATE_MARKER_FIELDS = (
     "bootstrap_pending_count",
     "bootstrap_failed_count",
 )
+_GATEWAY_VERSION_FIELDS = (
+    "hermes_version",
+    "updates_behind",
+    "update_available",
+    "update_channel",
+    "update_source_version",
+    "update_ahead_of_release",
+    "update_rollback",
+    "update_held",
+    "update_dirty",
+)
 _FLEET_RELAY_FIELDS = ("fleet_relay",)
 _FLEET_CONNECTION_FIELDS = (
     "connections_present",
@@ -2239,14 +2250,17 @@ class Collector:
                 ),
             ),
             _SourceSpec(
-                "version_behind",
+                "gateway",
                 "version_check",
                 lambda: (
-                    self._collect_version_check()
+                    self._with_version_check(results["gateway"])
                     if "gateway" in health.failed_sources
-                    else (results["gateway"].updates_behind, results["gateway"].update_available)
+                    else results["gateway"]
                 ),
-                lambda: (0, False),
+                lambda: results["gateway"],
+                fallback=lambda: self._last_source_fields(
+                    "version_check", results["gateway"], _GATEWAY_VERSION_FIELDS
+                ),
             ),
             # Without a last good read the fallback is the shipped skin name,
             # not the "" that the str default factory would yield.
@@ -2383,7 +2397,7 @@ class Collector:
                 self._last_good_by_source[source_name] = value
 
         tool_count, tool_names = results.pop("available_tools")
-        version_behind, update_available = results.pop("version_behind")
+        gateway: GatewayState = results["gateway"]
         model_usage = results.pop("model_usage")
         active_surface_readout = results.pop("active_surface_readout")
         results["token_analytics"] = results["token_analytics"].model_copy(
@@ -2413,8 +2427,8 @@ class Collector:
         # Every remaining `results` key is a DashboardState field name by
         # construction: _SourceSpec.field is what this expansion keys off.
         return DashboardState(
-            version_behind=version_behind,
-            update_available=update_available,
+            version_behind=gateway.updates_behind,
+            update_available=gateway.update_available,
             hermes_home=self._paths.root_home,
             selected_profile=self._paths.profile_name,
             profile_mode_label=self._paths.profile_mode_label,
@@ -7892,12 +7906,12 @@ class Collector:
         self._cron_excerpt_cache[cache_key] = (actual_signature, redacted)
         return redacted
 
-    def _collect_version_check(self) -> tuple[int, bool]:
-        """Return the update count and separate availability when the gateway read fails."""
-        _, status = self._collect_hermes_version_and_source_check(
+    def _with_version_check(self, gateway: GatewayState) -> GatewayState:
+        """Refresh version evidence independently when the runtime read fails."""
+        version, status = self._collect_hermes_version_and_source_check(
             launch_home=self._gateway_launch_home()[0]
         )
-        return int(status["updates_behind"]), bool(status["update_available"])
+        return gateway.model_copy(update={"hermes_version": version, **status})
 
     def _collect_skin(self) -> str:
         cfg = self._read_yaml_reporting_stale()

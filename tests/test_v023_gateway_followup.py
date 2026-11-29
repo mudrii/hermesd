@@ -12,6 +12,9 @@ import pytest
 from hermesd import collector as collector_module
 from hermesd.collect.system import _read_confined_git
 from hermesd.collector import Collector
+from hermesd.panels.gateway import render_gateway
+from hermesd.theme import Theme
+from tests.conftest import render_to_str
 
 _NOW = 1_800_000_000.0
 _PID = 23456
@@ -205,22 +208,47 @@ def test_legacy_rendezvous_predating_boot_is_not_the_launch_home(
         assert collector.collect().gateway.gateway_launch_profile == ""
 
 
-def test_version_fallback_reports_an_update_after_gateway_read_failure(hermes_home: Path) -> None:
+@pytest.mark.parametrize(
+    ("previous_behind", "current_behind", "expected_banner"),
+    [
+        (0, -1, "update available → v0.23.5"),
+        (2, 0, "up to date"),
+    ],
+)
+def test_fresh_version_evidence_reaches_gateway_after_runtime_read_failure(
+    hermes_home: Path, previous_behind: int, current_behind: int, expected_banner: str
+) -> None:
     runtime = hermes_home / "gateway_state.json"
     cache = hermes_home / ".update_check"
+    install = hermes_home / "hermes-agent"
+    install.mkdir()
+    (install / "pyproject.toml").write_text('[project]\nversion = "0.23.4"\n', encoding="utf-8")
     _write_json(runtime, gateway_state="stopped")
-    _write_json(cache, behind=0)
+    _write_json(cache, behind=previous_behind, channel="previous", sourceVersion="0.23.4")
 
     with closing(Collector(hermes_home)) as collector:
-        assert not collector.collect().update_available
+        assert collector.collect().version_behind == previous_behind
         runtime.write_text("{", encoding="utf-8")
-        _write_json(cache, behind=-1, updateAvailable=True)
+        _write_json(
+            cache,
+            behind=current_behind,
+            updateAvailable=current_behind == -1,
+            channel="stable",
+            sourceVersion="0.23.5",
+        )
         snapshot = collector.collect()
 
     assert "gateway" in snapshot.health.failed_sources
     assert "version_check" not in snapshot.health.failed_sources
+    assert snapshot.gateway.state == "stopped"
     assert snapshot.version_behind == 0
-    assert snapshot.update_available
+    assert snapshot.update_available is (current_behind == -1)
+    assert snapshot.gateway.updates_behind == snapshot.version_behind
+    assert snapshot.gateway.update_available is snapshot.update_available
+    assert snapshot.gateway.update_channel == "stable"
+    assert snapshot.gateway.update_source_version == "0.23.5"
+    detail = render_to_str(render_gateway(snapshot, Theme(), detail=True), width=145, no_color=True)
+    assert expected_banner in detail
 
 
 def test_relay_discloses_truncated_mirrored_profiles_without_urls(hermes_home: Path) -> None:
