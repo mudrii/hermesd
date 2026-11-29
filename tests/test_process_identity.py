@@ -26,11 +26,12 @@ from tests.conftest import create_kanban_db_tables, render_to_str
 
 _NOW = 1_790_000_000.0
 _START = 1_789_990_000.25
+_EPOCH = "boot-abc:1"
 
 
 def _fingerprint(start: float) -> str:
     # psutil create_time() in centiseconds off Linux (gateway/status.py:458-468).
-    return f"boot-abc:1|{round(start * 100)}"
+    return f"{_EPOCH}|{round(start * 100)}"
 
 
 def _make_kanban(home: Path, rows: list[tuple[str, int | None, object]]) -> None:
@@ -66,7 +67,8 @@ def _collect(home: Path, *, alive: set[int], starts: dict[int, float]):
         collector.close()
 
 
-def test_kanban_worker_identity_verdicts(hermes_home: Path):
+def test_kanban_worker_identity_verdicts(hermes_home: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(collector_module, "_current_instantiation_epoch", lambda: _EPOCH)
     _make_kanban(
         hermes_home,
         [
@@ -121,6 +123,7 @@ def test_unparseable_fingerprint_is_unverified():
 def test_kanban_identity_failure_keeps_last_good(
     hermes_home: Path, monkeypatch: pytest.MonkeyPatch
 ):
+    monkeypatch.setattr(collector_module, "_current_instantiation_epoch", lambda: _EPOCH)
     _make_kanban(hermes_home, [("t_reused", 102, _fingerprint(_START))])
     alive = {102}
     starts = {102: _START + 3600.0}
@@ -228,7 +231,8 @@ def test_legacy_processes_json_entries_get_no_ledger_verdict(hermes_home: Path):
     assert process.orphaned is False
 
 
-def test_orphans_and_reused_pids_render(hermes_home: Path):
+def test_orphans_and_reused_pids_render(hermes_home: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(collector_module, "_current_instantiation_epoch", lambda: _EPOCH)
     _write_ledger(hermes_home, [_ledger_entry(202, 302), _ledger_entry(204, 304)])
     _make_kanban(hermes_home, [("t_reused", 102, _fingerprint(_START))])
     state = _collect(

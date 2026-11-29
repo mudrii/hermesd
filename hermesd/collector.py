@@ -5138,8 +5138,11 @@ class Collector:
         } | {(run.worker_pid, run.worker_started_at) for run in state.recent_runs}
         pids = sorted({pid for pid, _ in pairs if pid > 0})
         observed = self._process_start_times(pids) if pids else {}
+        epoch = _current_instantiation_epoch() if any("|" in item for _, item in pairs) else ""
         verdicts = {
-            pair: _kanban_worker_identity(pair[0], pair[1], observed, self._pid_exists)
+            pair: _kanban_worker_identity(
+                pair[0], pair[1], observed, self._pid_exists, current_epoch=epoch
+            )
             for pair in pairs
         }
         return self._kanban_with_verdicts(

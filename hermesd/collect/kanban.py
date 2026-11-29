@@ -143,6 +143,10 @@ def _read_kanban_state(
         selected_task_cols = ", ".join(_select_columns(task_cols, _TASK_SELECT_COLUMNS)) or "id"
         run_cols = _table_columns(conn, "task_runs")
         selected_run_cols = ", ".join(_select_columns(run_cols, _TASK_RUN_SELECT_COLUMNS)) or "id"
+        claim_counts = _claim_attention_counts(conn, now)
+        task_order = ", ".join(
+            _claim_epoch_sql(column) for column in ("last_heartbeat_at", "started_at", "created_at")
+        )
         status_counts = _count_by(conn, "SELECT status, COUNT(*) FROM tasks GROUP BY status")
         assignee_counts = _count_by(
             conn,
@@ -154,18 +158,19 @@ def _read_kanban_state(
             f"SELECT {selected_task_cols} FROM tasks "
             f"WHERE status IN ({_ACTIVE_TASK_STATUS_SQL}) "
             "OR current_run_id IS NOT NULL OR worker_pid IS NOT NULL "
-            "ORDER BY COALESCE(last_heartbeat_at, started_at, created_at, 0) DESC LIMIT 10",
+            f"ORDER BY COALESCE({task_order}, 0) DESC LIMIT 10",
         )
         problem_rows = _query_rows(
             conn,
             f"SELECT {selected_task_cols} FROM tasks "
             "WHERE status IN ('blocked', 'failed', 'error') "
             "OR consecutive_failures > 0 OR COALESCE(last_failure_error, '') != '' "
-            "ORDER BY COALESCE(last_heartbeat_at, started_at, created_at, 0) DESC LIMIT 10",
+            f"ORDER BY COALESCE({task_order}, 0) DESC LIMIT 10",
         )
         run_rows = _query_rows(
             conn,
-            f"SELECT {selected_run_cols} FROM task_runs ORDER BY started_at DESC, id DESC LIMIT 10",
+            f"SELECT {selected_run_cols} FROM task_runs "
+            f"ORDER BY {_claim_epoch_sql('started_at')} DESC, id DESC LIMIT 10",
         )
         recent_task_rows = _read_recent_enriched_tasks(conn, selected_task_cols)
         worker_lost_count = 0
@@ -182,7 +187,6 @@ def _read_kanban_state(
             pr_accepted_count = int(event_counts.get("pr_acceptance") or 0)
         task_count = _table_count(conn, "tasks")
         run_count = _table_count(conn, "task_runs")
-        claim_counts = _claim_attention_counts(conn, now)
         block_kind_counts: dict[str, int] = {}
         with contextlib.suppress(sqlite3.Error, OSError):
             block_kind_counts = _board_block_kind_counts(conn)
@@ -295,16 +299,16 @@ def _claim_epoch(value: object) -> int:
 
 def _claim_epoch_sql(column: str) -> str:
     return (
-        f"CASE WHEN typeof({column}) = 'text' THEN kanban_claim_epoch({column}) "
+        f"CASE WHEN typeof({column}) = 'text' THEN NULLIF(kanban_claim_epoch({column}), 0) "
         f"WHEN typeof({column}) IN ('integer', 'real') THEN CAST({column} AS INTEGER) END"
     )
 
 
 def _claim_attention_counts(conn: sqlite3.Connection, now_epoch: float) -> dict[str, int]:
+    conn.create_function("kanban_claim_epoch", 1, _claim_epoch, deterministic=True)
     columns = _table_columns(conn, "tasks")
     if not {"status"}.issubset(columns) or not {"claim_expires", "last_heartbeat_at"} & columns:
         return {}
-    conn.create_function("kanban_claim_epoch", 1, _claim_epoch, deterministic=True)
     now = int(now_epoch)
     expired = (
         f"status = 'running' AND ({_claim_epoch_sql('claim_expires')}) BETWEEN 1 AND {now - 1}"
@@ -396,13 +400,14 @@ def _read_recent_enriched_tasks(
     )
     if not conditions:
         return []
+    conn.create_function("kanban_claim_epoch", 1, _claim_epoch, deterministic=True)
     order_columns.extend(("last_heartbeat_at", "started_at", "created_at"))
-    # Column names are module-level constants, never caller-supplied text.
+    normalized_order = ", ".join(_claim_epoch_sql(column) for column in order_columns)
     return _query_rows(
         conn,
         f"SELECT {selected_task_cols} FROM tasks WHERE "
         + " OR ".join(conditions)
-        + f" ORDER BY COALESCE({', '.join(order_columns)}, 0) DESC LIMIT 10",
+        + f" ORDER BY COALESCE({normalized_order}, 0) DESC LIMIT 10",
     )
 
 
@@ -430,7 +435,7 @@ def _kanban_task_from_row(row: dict[str, Any], *, failure_limit: int = 0) -> Kan
         reasoning_effort=_redact_url_capped(row.get("reasoning_effort"), 64),
         branch_name=str(row.get("branch_name") or ""),
         skills=str(row.get("skills") or ""),
-        completed_at=_coerce_int(row.get("completed_at")),
+        completed_at=_claim_epoch(row.get("completed_at")),
         workspace_path=str(row.get("workspace_path") or ""),
         goal_mode=str(row.get("goal_mode") or ""),
         current_step_key=str(row.get("current_step_key") or ""),
@@ -463,8 +468,8 @@ def _kanban_run_from_row(row: dict[str, Any]) -> KanbanRunSummary:
         outcome=str(row.get("outcome") or ""),
         worker_pid=_coerce_int(row.get("worker_pid")),
         worker_started_at=_fingerprint_text(row.get("worker_started_at")),
-        started_at=_coerce_int(row.get("started_at")),
-        ended_at=_coerce_int(row.get("ended_at")),
+        started_at=_claim_epoch(row.get("started_at")),
+        ended_at=_claim_epoch(row.get("ended_at")),
         error=_redact_secret_text(str(row.get("error") or "")[:4096])[:400],
         summary=_redact_secret_text(str(row.get("summary") or "")[:4096])[:400],
     )

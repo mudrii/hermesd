@@ -632,8 +632,8 @@ def _fingerprint_start_epoch(fingerprint: str) -> float | None:
     (``hermes_cli/kanban_db_dispatch.py:367-378,396-413``), where ``<start>`` is
     ``gateway.status.get_process_start_time``: ``/proc`` clock ticks since boot
     on Linux, psutil ``create_time() * 100`` elsewhere
-    (``gateway/status.py:458-468``). The instantiation-epoch half (boot id plus
-    PID 1 start) cannot be recomputed here, so only the start time is compared.
+    (``gateway/status.py:458-468``). The caller compares an instantiation
+    epoch when presented with a modern fingerprint.
     None when the value is unparseable or cannot be placed on the epoch.
     """
     raw = fingerprint.rsplit("|", 1)[-1].strip()
@@ -696,6 +696,8 @@ def _kanban_worker_identity(
     fingerprint: str,
     observed: Mapping[int, float],
     pid_exists: Callable[[int], bool],
+    *,
+    current_epoch: str,
 ) -> WorkerIdentity:
     """Verdict for one kanban ``worker_pid``/``worker_started_at`` pair."""
     if fingerprint == _UNVERIFIED_FINGERPRINT:
@@ -703,10 +705,20 @@ def _kanban_worker_identity(
         if pid <= 0:
             return WorkerIdentity.NONE
         return WorkerIdentity.UNVERIFIED if pid_exists(pid) else WorkerIdentity.DEAD
-    return _worker_identity(
+    identity = _worker_identity(
         pid,
         _fingerprint_start_epoch(fingerprint) if fingerprint else None,
         observed,
         pid_exists,
         legacy=not fingerprint,
     )
+    stored_epoch, separator, _ = fingerprint.partition("|")
+    if (
+        separator
+        and identity not in {WorkerIdentity.NONE, WorkerIdentity.DEAD}
+        and stored_epoch != current_epoch
+    ):
+        return (
+            WorkerIdentity.REUSED if stored_epoch and current_epoch else WorkerIdentity.UNVERIFIED
+        )
+    return identity

@@ -55,6 +55,66 @@ def test_legacy_claim_dates_match_epoch_dates_and_keep_strict_boundaries(hermes_
     assert tasks["malformed"].claim_expires == 0
 
 
+def test_kanban_orders_mixed_timestamps_before_limiting_rows(hermes_home: Path) -> None:
+    older = datetime.fromtimestamp(_NOW - 7200, UTC).isoformat()
+    heartbeats = [_NOW - index for index in range(10)] + [older]
+    with closing(sqlite3.connect(hermes_home / "kanban.db")) as db, db:
+        create_kanban_db_tables(db)
+        db.executemany(
+            "INSERT INTO tasks (id,title,status,created_at,last_heartbeat_at,"
+            "consecutive_failures,completed_at) VALUES (?,?,'running',1,?,1,?)",
+            [(f"task-{i}", "Task", stamp, stamp) for i, stamp in enumerate(heartbeats)],
+        )
+        db.executemany(
+            "INSERT INTO task_runs (task_id,status,started_at,ended_at) VALUES (?,'done',?,?)",
+            [(f"task-{i}", stamp, stamp) for i, stamp in enumerate(heartbeats)],
+        )
+    with closing(Collector(hermes_home, clock=lambda: _NOW)) as collector:
+        kanban = collector.collect().kanban
+
+    for rows in (
+        kanban.active_tasks,
+        kanban.problem_tasks,
+        kanban.recent_tasks,
+        kanban.recent_runs,
+    ):
+        assert [row.task_id for row in rows] == [f"task-{index}" for index in range(10)]
+
+
+def test_modern_worker_fingerprint_requires_the_current_boot(
+    hermes_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hermesd.collector as collector_module
+
+    monkeypatch.setattr(collector_module, "_current_instantiation_epoch", lambda: "boot:current")
+    with closing(sqlite3.connect(hermes_home / "kanban.db")) as db, db:
+        create_kanban_db_tables(db)
+        db.execute("ALTER TABLE tasks ADD COLUMN worker_started_at INTEGER")
+        db.executemany(
+            "INSERT INTO tasks (id,title,status,created_at,worker_pid,worker_started_at) "
+            "VALUES (?,?,'running',1,?,?)",
+            [
+                ("matching", "Current", 101, f"boot:current|{_NOW * 100}"),
+                ("reused", "Prior", 102, f"boot:prior|{_NOW * 100}"),
+            ],
+        )
+    with closing(
+        Collector(
+            hermes_home,
+            clock=lambda: _NOW,
+            pid_exists=lambda pid: pid in {101, 102},
+            process_start_times=lambda pids: dict.fromkeys(pids, float(_NOW)),
+        )
+    ) as collector:
+        kanban = collector.collect().kanban
+
+    assert {row.task_id: row.worker_identity for row in kanban.active_tasks} == {
+        "matching": "live",
+        "reused": "reused",
+    }
+    assert kanban.worker_pid_reused_count == 1
+
+
 def _create_board_logs(hermes_home: Path, name: str, byte_count: int) -> Path:
     board = hermes_home / "kanban" / "boards" / name
     logs = board / "logs"
