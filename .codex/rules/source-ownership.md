@@ -139,7 +139,7 @@ persistence, checkpoint, and Bot Chat references below are pinned to
 | `config_backups` | ROOT | `config.config_backups_present`, `config.config_backup_groups`, `config.config_backup_groups_truncated` | `backups/config/config.yaml.<reason>.<YYYYMMDD-HHMMSS>` | `shared_path` | `backups_dir(config_path)` = `config_path.parent/"backups"/"config"` — `hermes_cli/config_backups.py:22,31-32,45-69`, with `config_path` = `get_config_path()` — `hermes_constants.py:1430-1432` | diverges — **intentional, see register** | `test_profiled_collector_keeps_config_backups_on_the_shared_root` |
 | `config_profile_posture` | PROFILE | `config.security_advisory_banner_seen`, `config.webapp_sign_in_registered`, `config.lsp_installed_servers` | `cache/advisory_banner_seen`, `webapp/sign-in-registration.json`, `lsp/bin/` (never reads `webapp/session-token`) | `profile_path` | `hermes_cli/webapp_access.py:33`; `agent/lsp/servers.py:242` | agrees | `test_bdd_p2_3_security_posture_managed_scope_shell_hooks_vault_yolo_webapp_and_paid_mcp` |
 | `cron` | ROOT | `cron` | `cron/jobs.json`, `cron/.tick.lock`, `cron/output/`, `cron/ticker_heartbeat`, `cron/ticker_last_success`, `cron/ticker_last_error`, `cron/catch_up_occurrences`, `cron/suggestions.json`, `channel_directory.json`, `config.yaml` | `shared_path` | `cron/jobs.py:60-74,98` + `_current_cron_store()` `cron/jobs.py:150-167`; `cron/scheduler.py:1251-1255`; `cron/suggestions.py:31,45-46` — all `get_hermes_home()`, "Cron is per-profile by design (#4707) … Do NOT change this to the default root" | diverges | `test_profiled_collector_reads_root_scoped_cron_kanban_and_gateway` (behaviour pin), `test_cron_catch_up_markers_are_read_from_the_root_store_under_a_profile` (marker pin) |
-| `cron_executions` | ROOT | `cron_executions` | `cron/executions.db` | `shared_path` | `cron/executions.py:47`; `cron/incidents.py:55` | diverges | UNPINNED |
+| `cron_executions` | ROOT | `cron_executions` | `cron/executions.db`, root `config.yaml`, bounded root `.env` (literal values for the two Cron timeout keys only) | `shared_path` | `cron/executions.py:47,185-205`; `cron/env_settings.py`; `hermes_cli/env_loader.py` | Reads the default Cron store. Root `.env` takes precedence over the dashboard environment for these keys. Runtime and managed overrides in the Agent remain outside the observation. Unreadable settings leave claims age-only. | `test_cron_wedge_requires_current_owner_and_effective_progress_timeout` |
 | `cron_usage_audit` | ROOT | `cron_usage` | `cron/usage_audit.jsonl` (capped tail) | `shared_path` | `_get_hermes_home()/"cron"/"usage_audit.jsonl"` — `cron/scheduler.py:1196-1197`; writer `_write_usage_audit` `:1206-1216`, record keys `_FireAudit.write` `:2415-2433` | diverges | UNPINNED |
 | `cron_deliveries` | ROOT | `cron_deliveries` | `cron/deliveries.db` (`deliveries`) | `shared_path` | `queue_path()` = `get_hermes_home()/"cron"/"deliveries.db"` — `cron/delivery_queue.py:74-80`; schema `:108-128` | diverges | UNPINNED |
 | `cron_admissions` | ROOT | `cron.admission_*` | `cron/admissions/*.json` (counts and file age) | `shared_path` | `cron/scheduler_authority.py:11-14,62-79,96-103` uses `get_hermes_home()` | Reads the default Cron store. Journal payloads are discarded after counting. | `test_cron_journal_failure_keeps_last_good_without_freezing_siblings` |
@@ -235,7 +235,7 @@ single upstream enforcement point corresponds to.
 - `shared-state.db` is ROOT even under `--profile`. Each gateway's own rooms are in its profile `state.db`. The default gateway imports rooms from the standalone store. In a named profile, hermesd includes the matching handed-off rooms from the default database and keeps other default-gateway rooms private. Room-specific records that were copied count once, and standalone records outside the import still contribute to totals.
 - `runs_idempotency.db` is PROFILE, matching upstream's `get_hermes_home()`. With no `--profile` that resolves to the root copy, so reservations made by a profile-scoped API server are invisible in root mode — the same shape as every other PROFILE row here.
 
-Neither store's emptiness means what it looks like. `hosted_room*` is empty on any install that has never hosted a room. `run_idempotency` is a **replay window, not an activity ledger**: `_prune_stale_terminal_locked` (`api_server_run_idempotency.py:169-187`) runs inside every `reserve`/`lookup` and deletes an aged row only once its stored status is terminal, long room runs extend `retention_until`, and when the file cannot be opened upstream falls back to `":memory:"` (`:64-81`) — a fallback hermesd cannot detect, because the `durable` capability is advertised only over HTTP (`api_server_runs.py:198`) and never written to disk. Panel 12 says all of this in words rather than leaving the operator to infer it from a zero.
+`hosted_room*` is empty on an install that has never hosted a room. `run_idempotency` covers the replay window. The upstream store prunes aged terminal rows during reserve or lookup, and long room runs extend `retention_until`. If the file cannot be opened, upstream falls back to an in-memory store. The `durable` capability is advertised over HTTP, so the dashboard's file read cannot verify that fallback. [Upstream store](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/gateway/platforms/api_server_run_idempotency.py) · [Upstream capability](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/gateway/platforms/api_server_runs.py)
 
 **`db_recovery` (PROFILE) reports one database's artifacts.** Every recovery
 artifact is a sibling of the `state.db` upstream repairs, and that database is
@@ -321,7 +321,7 @@ the question first.
 | path | evidence |
 | --- | --- |
 | `~/.hermes/gateway_state.json`, `~/.hermes/gateway.pid` | The *writer* uses the process home (`gateway/status.py:33,296-297,304-305`), which is the profile home for a profile-launched gateway. But the root-anchored readers are deliberate (`hermes_cli/gateway_multiplex_served.py:30,42,59`), and `gateway/status.py:1265-1266` records that "a served profile owns no `gateway.pid`/`gateway_state.json` (#97120)" — so under the multiplexer the root copy is the only one that exists. Per-profile copies are nonetheless read at `hermes_cli/web_routers/status.py:283` and `hermes_cli/gateway.py:799,803`. hermesd's root-only read is correct for the multiplexed case and blind for a standalone profile gateway. |
-| `~/.hermes/BOOT.md` | No path builder anywhere in the upstream tree. The only reference is prose — `hermes_cli/tips.py:334`: "Drop a `~/.hermes/BOOT.md` checklist…" — which names the root. hermesd's `shared_path("BOOT.md")` follows that prose. |
+| `~/.hermes/BOOT.md` | hermesd reads this optional file from the root in every profile via `shared_path("BOOT.md")`. [Reader](../../hermesd/collector.py#L6492) |
 | `~/.hermes/logs/dashboard.log`, `logs/dashboard.error.log`, `logs/workspace.log`, `logs/workspace.error.log` | No writer for these four names anywhere in the upstream checkout (searched `.py`, `.ts`, `.mjs` and `.sh`), yet all four exist in the root `~/.hermes/logs/` on the maintainer's machine, so something outside this checkout produces them. hermesd discovers them opportunistically and shows a stream only when its file exists. They are `ROOT` by observation, not by decision. `logs/audit.log` had no writer either and is no longer read: the real audit trails are `skills/.hub/audit.log` (`tools/skills_hub.py:63`) and `logs/dashboard-auth.log` (`hermes_cli/dashboard_auth/audit.py:48`), both `get_hermes_home()` and read `PROFILE` as the `skills.audit` / `auth.audit` streams. |
 
 ## Mixed-model register
@@ -334,7 +334,7 @@ so they are recorded here instead. `LogStream` is the exception: it now carries
 | model | what it mixes |
 | --- | --- |
 | `LogStream` | **Labelled.** `scope` per stream; panel 8's detail view renders `Scope: root` / `Scope: profile` for the selected stream, and `--snapshot-format json` carries it. The scope names the resolver that *owns* the stream, not the directory it resolved to — in root mode a profile-owned stream reads the root copy and is still labelled `profile`. |
-| `RuntimeStatus` | `agent_running` / `last_activity_age_seconds` come from profile `state.db`, `sessions/sessions.json` and `logs/agent.log`, but also from root `gateway_state.json` (`collect/system.py:313-323`). A "runtime idle" banner can therefore mix one profile's activity with the root gateway's. The `estop_*` fields (source `estop`) come from whichever `ESTOP` sentinel was found first — profile, then root — and `estop_scope` names it. |
+| `RuntimeStatus` | The running verdict uses gateway state, active sessions, and evidence of recent activity. The age calculation compares profile `state.db`, `state.db-wal`, `sessions/sessions.json`, and `logs/agent.log` with root `gateway_state.json`. The `estop_*` fields (source `estop`) come from the first `ESTOP` sentinel found, profile then root. `estop_scope` names its scope. [Activity reader](../../hermesd/collect/system.py#L741) |
 | `LogState` | The `logs` row lists the profile-owned and root-owned streams. `agent_lines`, `gateway_lines`, and `error_lines` inherit the selected profile; `cron_lines` follows the default Cron store. |
 | `SkillsMemory` | Skills, memory files, plugin update checks, and integration journals use the selected profile. The root supplies provider authentication, hooks, the shared plugin inventory, default-plugin preflight, Desktop inventory, and `BOOT.md`. |
 | `OperationsState` | Projects, verification, sessions and authority metadata, recovery, API runs, response-store counts, process receipts, pending actions, and model cache summaries are profile-owned. The root supplies snapshots, build stamps, local model inventory, and shared coordination files. Hosted Rooms and package-manager inventory combine both scopes. |
@@ -344,9 +344,9 @@ so they are recorded here instead. `LogStream` is the exception: it now carries
 
 ### Process-environment values (`PROCESS-ENV`)
 
-Read in `collector.py::_collect_config` / `_collect_tool_gateway_routes` from
-`self._env` (hermesd's own process environment, injectable for tests). These are
-not Hermes state and never come from `~/.hermes`. Checked against the code by
+Dashboard environment values come from `self._env` and can be injected in tests.
+For the two Cron timeout settings, a literal assignment in the root Hermes
+`.env` takes precedence. Environment reads are checked by
 `test_source_ownership_doc_covers_every_process_env_read`.
 
 | env var | ConfigSummary field |
@@ -362,6 +362,8 @@ not Hermes state and never come from `~/.hermes`. Checked against the code by
 | `XDG_STATE_HOME` | host rendezvous state root for `host-gateway.json` (default-home only) |
 | `HERMES_CONFIG_BACKEND` | `config_backend_remote` (flags `remote` backend where local `config.yaml` is inactive) |
 | `HERMES_MANAGED_DIR` | IT-managed scope directory override for `config.yaml` (default-home only) |
+| `HERMES_CRON_TIMEOUT` | Inactivity bound for the default Cron claim diagnostic. A literal root `.env` assignment takes precedence. |
+| `HERMES_CRON_SCRIPT_TIMEOUT` | Script bound for the default Cron claim diagnostic. A literal root `.env` assignment takes precedence. |
 | `PYTEST_CURRENT_TEST` | pytest guard preventing default `/etc/hermes/config.yaml` bleed in tests |
 
 Two further environment variables are read at the CLI layer, not by the collector,

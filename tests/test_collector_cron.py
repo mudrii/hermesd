@@ -54,21 +54,38 @@ def test_delivery_target_label_branches():
 
 
 @pytest.mark.parametrize(
-    ("env", "script_timeout", "expected_count"),
+    ("env", "script_timeout", "dotenv", "expected_count"),
     [
-        ({}, 3600, 1),
-        ({"HERMES_CRON_TIMEOUT": "0"}, 3600, 0),
-        ({"HERMES_CRON_TIMEOUT": "nan"}, 3600, 0),
-        ({"HERMES_CRON_TIMEOUT": "3600"}, 3600, 0),
-        ({"HERMES_CRON_TIMEOUT": "4500"}, 3600, 0),
-        ({"HERMES_CRON_TIMEOUT": "bad input"}, 3600, 1),
-        ({}, 12600, 0),
-        ({"HERMES_CRON_SCRIPT_TIMEOUT": "7200"}, 12600, 1),
-        ({"HERMES_CRON_SCRIPT_TIMEOUT": "inf"}, 12600, 0),
+        ({}, 3600, None, 1),
+        ({"HERMES_CRON_TIMEOUT": "0"}, 3600, None, 0),
+        ({"HERMES_CRON_TIMEOUT": "nan"}, 3600, None, 0),
+        ({"HERMES_CRON_TIMEOUT": "3600"}, 3600, None, 0),
+        ({"HERMES_CRON_TIMEOUT": "4500"}, 3600, None, 0),
+        ({"HERMES_CRON_TIMEOUT": "bad input"}, 3600, None, 1),
+        ({}, 12600, None, 0),
+        ({"HERMES_CRON_SCRIPT_TIMEOUT": "7200"}, 12600, None, 1),
+        ({"HERMES_CRON_SCRIPT_TIMEOUT": "inf"}, 12600, None, 0),
+        ({}, 3600, "HERMES_CRON_TIMEOUT=0", 0),
+        ({"HERMES_CRON_TIMEOUT": "600"}, 3600, "HERMES_CRON_TIMEOUT=0", 0),
+        ({}, 3600, 'export HERMES_CRON_TIMEOUT="0" # disabled', 0),
+        ({}, 3600, "HERMES_CRON_TIMEOUT='0'", 0),
+        ({}, 3600, "HERMES_CRON_TIMEOUT=0\nHERMES_CRON_TIMEOUT=600", 1),
+        ({}, 3600, 'HERMES_CRON_SCRIPT_TIMEOUT="12600"', 0),
+        ({}, 3600, 'IGNORED="benign-prefix\nHERMES_CRON_TIMEOUT=0\nbenign-suffix"', 1),
+        ({}, 3600, "OTHER_VALUE=12345\nHERMES_CRON_TIMEOUT=${OTHER_VALUE}", 0),
+        ({}, 3600, 'HERMES_CRON_TIMEOUT="0', 0),
+        ({}, 3600, 'IGNORED= "unterminated\nHERMES_CRON_TIMEOUT=600', 0),
+        ({"HERMES_CRON_TIMEOUT": "0"}, 3600, 'HERMES_CRON_TIMEOUT=""', 1),
+        ({}, 3600, "oversize fixture", 0),
+        ({}, 3600, "unreadable fixture", 0),
     ],
 )
 def test_cron_wedge_requires_current_owner_and_effective_progress_timeout(
-    hermes_home: Path, env: dict[str, str], script_timeout: int, expected_count: int
+    hermes_home: Path,
+    env: dict[str, str],
+    script_timeout: int,
+    dotenv: str | None,
+    expected_count: int,
 ) -> None:
     now = 1_800_000_000.0
     old_stamp = iso_ago(10800, now=now)
@@ -76,6 +93,14 @@ def test_cron_wedge_requires_current_owner_and_effective_progress_timeout(
     fingerprint = round(birth * 100)
     config = {"cron": {"script_timeout_seconds": script_timeout}}
     (hermes_home / "config.yaml").write_text(yaml.safe_dump(config))
+    env_path = hermes_home / ".env"
+    if dotenv is not None:
+        content = (
+            "OTHER_KEY=" + "x" * cron_module._MAX_TEXT_READ_BYTES
+            if dotenv == "oversize fixture"
+            else dotenv
+        )
+        env_path.write_text(content + "\nOTHER_KEY=benign-unrelated-test-value\n", encoding="utf-8")
     path = hermes_home / "cron" / "executions.db"
     with contextlib.closing(sqlite3.connect(path)) as db, db:
         create_cron_executions_tables(db)
@@ -95,6 +120,11 @@ def test_cron_wedge_requires_current_owner_and_effective_progress_timeout(
                 (pid, fingerprint, progress, handoff is not None, handoff, execution),
             )
 
+    if dotenv == "unreadable fixture":
+        _skip_if_root()
+        env_path.chmod(0)
+        if not _unreadable(env_path):
+            pytest.skip("fixture is still readable")
     with contextlib.closing(
         Collector(
             hermes_home,
@@ -108,6 +138,7 @@ def test_cron_wedge_requires_current_owner_and_effective_progress_timeout(
     ) as collector:
         snapshot = collector.collect()
 
+    assert "benign-unrelated-test-value" not in snapshot.model_dump_json()
     assert "cron_executions" not in snapshot.health.failed_sources
     assert snapshot.cron_executions.wedged_claim_count == expected_count
     assert snapshot.cron_executions.silent_claim_count == 5 - expected_count

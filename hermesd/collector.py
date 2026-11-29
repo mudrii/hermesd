@@ -135,6 +135,7 @@ from hermesd.collect.cron import (
     _read_cron_dispatch_held,
     _read_cron_executions_state,
     _read_cron_notepad,
+    _read_cron_timeout_env,
     _read_recovery_ledger,
     _read_usage_audit_records,
     _recovery_ledger,
@@ -4835,22 +4836,27 @@ class Collector:
         job_names = {job.job_id: job.name for job in cron.jobs if job.job_id}
         db_path = self._paths.shared_path("cron", "executions.db")
         # A symlink is an unsafe replacement even when its target is absent.
-        if db_path.is_symlink() or (
-            _exists_strict(db_path) and not _safe_child_path(db_path, self._paths.root_home)
-        ):
+        if not db_path.is_symlink() and not _exists_strict(db_path):
+            return CronExecutionsState()
+        if not _safe_child_path(db_path, self._paths.root_home):
             last = self._last_good_by_source.get("cron_executions")
             if last is not None and last.db_present:
                 raise RuntimeError("cron/executions.db replaced by unsafe path")
             return CronExecutionsState()
         config = self._read_config_yaml()
+        env_settings = (
+            None
+            if config.error
+            else _read_cron_timeout_env(self._paths.shared_path(".env"), self._paths.root_home)
+        )
         return _read_cron_executions_state(
             db_path,
             job_names,
             now=self._clock(),
             root=self._paths.root_home,
             wedge_timeout=None
-            if config.error
-            else _cron_wedge_timeout(self._env, _as_dict(config.data.get("cron"))),
+            if env_settings is None
+            else _cron_wedge_timeout(self._env, _as_dict(config.data.get("cron")), env_settings),
             pid_exists=self._pid_exists,
             process_start_times=self._process_start_times,
         )

@@ -8,6 +8,7 @@ import heapq
 import json
 import math
 import os
+import re
 import sqlite3
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -647,17 +648,73 @@ def _execution_retention_fields(
     }
 
 
-def _cron_wedge_timeout(env: Mapping[str, str], cron_config: Mapping[str, Any]) -> float | None:
+_CRON_TIMEOUT_ENV_KEYS = ("HERMES_CRON_TIMEOUT", "HERMES_CRON_SCRIPT_TIMEOUT")
+# Consume whole records so unrelated multiline values cannot supply settings.
+# Use possessive runs to keep matching bounded on malformed input.
+_CRON_DOTENV_RECORD = re.compile(
+    r"[ \t]*+(?:(?:export[ \t]++)?(?P<key>'[^'\n]++'|[^ \t\n=#']++)"
+    r"[ \t]*+(?:=[ \t]*+(?P<value>'(?:\\.|[^'\\])*+'|\"(?:\\.|[^\"\\])*+\"|[^ \t'\"\n][^\n]*+|))?)?"
+    r"[ \t]*+(?:#[^\n]*+)?(?:\n|\Z)"
+)
+
+
+def _read_cron_timeout_env(path: Path, root: Path) -> dict[str, str] | None:
+    """Return only literal timeout settings, or None when the file is uncertain."""
+    try:
+        if path.is_symlink() or not _path_resolves_under(path, root):
+            return None
+        with _open_regular_file(path) as handle:
+            raw = handle.read(_MAX_TEXT_READ_BYTES + 1)
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        return None
+    if len(raw) > _MAX_TEXT_READ_BYTES:
+        return None
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("latin-1")
+    if "\x00" in text:
+        return None
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    settings: dict[str, str] = {}
+    offset = 0
+    while offset < len(text):
+        record = _CRON_DOTENV_RECORD.match(text, offset)
+        if record is None:
+            return None
+        offset = record.end()
+        key = (record["key"] or "").strip("'")
+        value = record["value"]
+        if key not in _CRON_TIMEOUT_ENV_KEYS or value is None:
+            continue
+        value = (
+            value[1:-1]
+            if value.startswith(("'", '"'))
+            else re.split(r"(?<=\s)#", value, maxsplit=1)[0]
+        ).strip()
+        try:
+            settings[key] = str(float(value)) if value else ""
+        except ValueError:
+            return None
+    return settings
+
+
+def _cron_wedge_timeout(
+    env: Mapping[str, str], cron_config: Mapping[str, Any], file_env: Mapping[str, str]
+) -> float | None:
     # The scheduler's environment is independent of hermesd. Interpret the
     # available settings using its defaults and precedence (cron/executions.py).
+    settings = {key: file_env.get(key, env.get(key, "")) for key in _CRON_TIMEOUT_ENV_KEYS}
     try:
-        inactivity = float(env.get("HERMES_CRON_TIMEOUT") or 600)
+        inactivity = float(settings["HERMES_CRON_TIMEOUT"] or 600)
     except ValueError:
         inactivity = 600.0
     if not math.isfinite(inactivity) or inactivity <= 0:
         return None
     script_timeout = (
-        max(0, int(_coerce_float(env.get("HERMES_CRON_SCRIPT_TIMEOUT"))))
+        max(0, int(_coerce_float(settings["HERMES_CRON_SCRIPT_TIMEOUT"])))
         or max(0, int(_coerce_float(cron_config.get("script_timeout_seconds"))))
         or 3600
     )
