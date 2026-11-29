@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from hermesd.collect.common import (
+    _MAX_TEXT_READ_BYTES,
     _age_seconds,
     _as_dict,
     _as_list,
@@ -40,13 +41,16 @@ from hermesd.collect.common import (
     _read_text_capped_strict,
     _safe_capped_file,
     _safe_child_path,
+    _safe_or_absent_child_path,
 )
+from hermesd.collect.plugins import catalog_provenance_from_install
 from hermesd.collect.redaction import _redact_url_capped
-from hermesd.collect.system import _worker_identity
+from hermesd.collect.system import _fingerprint_start_epoch, _worker_identity
 from hermesd.file_cache import JsonMapping, JsonObjectList
 from hermesd.models import FleetRelayState, GatewayConnectionSummary, WorkerIdentity
 
 _SCAN_LIMIT = 200
+_PROCESS_MARKER_CLAIM = re.compile(r".+\.json\.[1-9][0-9]*\.reporting")
 _CONNECTION_LIMIT = 32
 _HEADER_NAME_LIMIT = 16
 _BOOTSTRAP_INSTALL_LIMIT = 32
@@ -63,6 +67,7 @@ _DEFAULT_PLUGIN_RESULTS_TO_TRY = 8
 _PLUGIN_LOCK_STAMP_MAX_BYTES = 64
 _LIVE_PENDING_STATUSES = frozenset({"pending", "queued", "claimed", "canonical"})
 _LIVE_FAILED_STATUSES = frozenset({"failed", "ambiguous"})
+_LIVE_KNOWN_STATUSES = _LIVE_PENDING_STATUSES | _LIVE_FAILED_STATUSES | {"settled", "cancelled"}
 
 
 def _token_is_set(raw: object) -> bool:
@@ -88,10 +93,29 @@ def _read_ephemeral_json(path: Path, confinement_root: Path) -> JsonMapping:
     return {}
 
 
-def _read_fleet_connections(
-    root_home: Path,
-    read_json: Callable[[Path], JsonMapping],
-) -> dict[str, Any]:
+def _read_ephemeral_json_strict(path: Path, root: Path, *, description: str) -> JsonMapping:
+    """Read a bounded JSON object without storing the raw payload or exposing parse details."""
+    if not _safe_child_path(path, root):
+        raise OSError(f"{description} is unsafe")
+    try:
+        with _open_regular_file(path) as handle:
+            raw = handle.read(_MAX_TEXT_READ_BYTES + 1)
+    except FileNotFoundError:
+        raise
+    except OSError:
+        raise OSError(f"{description} is unreadable") from None
+    if len(raw) > _MAX_TEXT_READ_BYTES:
+        raise ValueError(f"{description} exceeds the read limit")
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (ValueError, RecursionError):
+        raise ValueError(f"{description} is malformed") from None
+    if not isinstance(data, dict):
+        raise ValueError(f"{description} is not a JSON object")
+    return data
+
+
+def _read_fleet_connections(root_home: Path) -> dict[str, Any]:
     """Public metadata from ROOT ``gateway-connections.json`` + ``.corrupt-*`` count."""
     corrupt_count = 0
     if root_home.is_dir():
@@ -104,12 +128,10 @@ def _read_fleet_connections(
                 ):
                     corrupt_count += 1
     path = root_home / "gateway-connections.json"
-    if not _safe_child_path(path, root_home) or not _exists_strict(path):
+    try:
+        data = _read_ephemeral_json_strict(path, root_home, description="Gateway connections store")
+    except FileNotFoundError:
         return {"corrupt_connections_backup_count": corrupt_count}
-    # Parse directly (never via LastGoodFileCache) so raw tokens/headers are never retained in memory.
-    data = _read_ephemeral_json(path, root_home)
-    if not data:
-        return {"connections_present": True, "corrupt_connections_backup_count": corrupt_count}
     raw_conns = _as_list(data.get("connections"))
     summaries: list[GatewayConnectionSummary] = []
     remote_count = 0
@@ -235,33 +257,36 @@ def _read_bot_live_delivery(
     profile_home: Path,
     *,
     now: float,
-    read_json: Callable[[Path], JsonMapping],
 ) -> dict[str, Any]:
     """PROFILE ``runtime/bot_live_delivery/`` receipt status counts (zero bodies retained)."""
-    if (
-        live_dir.is_symlink()
-        or not _path_resolves_under(live_dir, profile_home)
-        or not live_dir.is_dir()
-    ):
+    if not _safe_child_path(live_dir, profile_home):
+        raise OSError("Bot live delivery directory is unsafe")
+    try:
+        scan = os.scandir(live_dir)
+    except FileNotFoundError:
         return {}
     status_counts: dict[str, int] = {}
     pending_count = 0
     failed_count = 0
     oldest_pending: float | None = None
-    with contextlib.suppress(OSError), os.scandir(live_dir) as entries:
+    with scan as entries:
         for entry in islice(entries, _SCAN_LIMIT):
-            if not entry.name.endswith(".json") or entry.name.startswith(".") or entry.is_symlink():
+            if (
+                not entry.name.endswith(".json")
+                or entry.name.startswith(".")
+                or not entry.is_file(follow_symlinks=False)
+            ):
                 continue
             path = Path(entry.path)
-            if not _safe_capped_file(path, profile_home):
+            try:
+                status, created = _read_live_delivery_receipt(path, profile_home, now)
+            except FileNotFoundError:
+                # The producer can consume a receipt between listing and opening it.
                 continue
-            # Parse directly so ephemeral message bodies never enter LastGoodFileCache.
-            data = _read_ephemeral_json(path, profile_home)
-            status = _printable_capped(data.get("status") or "unknown", 32).lower() or "unknown"
             status_counts[status] = status_counts.get(status, 0) + 1
             if status in _LIVE_PENDING_STATUSES:
                 pending_count += 1
-                stamp = _receipt_created_epoch(data.get("created_at"), now) or _mtime(path)
+                stamp = created or _mtime(path)
                 if stamp is not None and (oldest_pending is None or stamp < oldest_pending):
                     oldest_pending = stamp
             elif status in _LIVE_FAILED_STATUSES:
@@ -275,22 +300,28 @@ def _read_bot_live_delivery(
     }
 
 
+def _read_live_delivery_receipt(
+    path: Path, profile_home: Path, now: float
+) -> tuple[str, float | None]:
+    data = _read_ephemeral_json_strict(path, profile_home, description="Bot live delivery receipt")
+    status = data.get("status")
+    if not isinstance(status, str) or not status.strip():
+        raise ValueError("Bot live delivery receipt has no valid status")
+    status = status.strip().lower()
+    return (
+        status if status in _LIVE_KNOWN_STATUSES else "unknown",
+        _receipt_created_epoch(data.get("created_at"), now),
+    )
+
+
 def _read_fleet_relay(
     *,
     root_home: Path,
-    profile_home: Path,
     now: float,
     read_json: Callable[[Path], JsonMapping],
 ) -> FleetRelayState:
     return FleetRelayState(
-        **_read_fleet_connections(root_home, read_json),
-        **_read_bot_relay(root_home / "bot_relay", root_home, now=now, read_json=read_json),
-        **_read_bot_live_delivery(
-            profile_home / "runtime" / "bot_live_delivery",
-            profile_home,
-            now=now,
-            read_json=read_json,
-        ),
+        **_read_bot_relay(root_home / "bot_relay", root_home, now=now, read_json=read_json)
     )
 
 
@@ -299,41 +330,53 @@ def _read_process_markers(
     profile_home: Path,
     *,
     pid_exists: Callable[[int], bool],
+    process_start_times: Callable[[Sequence[int]], dict[int, float]],
     read_json: Callable[[Path], JsonMapping],
 ) -> dict[str, int]:
-    """Count running/killed/crash/watchdog markers under PROFILE ``telemetry/shared_metrics/process_markers/``."""
-    running = killed = crash = watchdog = 0
-    if (
-        not markers_dir.is_symlink()
-        and _path_resolves_under(markers_dir, profile_home)
-        and markers_dir.is_dir()
-    ):
-        with contextlib.suppress(OSError), os.scandir(markers_dir) as entries:
+    """Count profile exits, including markers already claimed by a reporter."""
+    owners: list[tuple[int, float | None]] = []
+    killed = crash = watchdog = 0
+    if _safe_or_absent_child_path(markers_dir, profile_home):
+        with contextlib.suppress(FileNotFoundError), os.scandir(markers_dir) as entries:
             for entry in islice(entries, _SCAN_LIMIT):
+                claimed = _PROCESS_MARKER_CLAIM.fullmatch(entry.name) is not None
                 if (
-                    not entry.name.endswith(".json")
+                    not (entry.name.endswith(".json") or claimed)
                     or entry.name.startswith(".")
-                    or entry.is_symlink()
+                    or not entry.is_file(follow_symlinks=False)
                 ):
                     continue
                 path = Path(entry.path)
-                if not _safe_capped_file(path, profile_home):
+                if not _safe_child_path(path, profile_home):
                     continue
                 data = read_json(path)
                 state = str(data.get("state") or "").strip().lower()
                 if state == "running":
-                    pid = _coerce_pid(data.get("pid"))
-                    if pid > 0 and pid_exists(pid):
-                        running += 1
-                    else:
+                    if claimed:
                         killed += 1
+                    else:
+                        owners.append(
+                            (
+                                _coerce_pid(data.get("pid")),
+                                _fingerprint_start_epoch(str(data.get("start_time") or "")),
+                            )
+                        )
                 elif state == "crash":
                     crash += 1
                 elif state == "watchdog":
                     watchdog += 1
+    live = {pid for pid, _ in owners if pid > 0 and pid_exists(pid)}
+    with_birth = sorted({pid for pid, birth in owners if pid in live and birth is not None})
+    observed = process_start_times(with_birth) if with_birth else {}
+    # Hermes' exit reporter falls back to PID existence when a start time is unavailable.
+    running = sum(
+        _worker_identity(pid, birth, observed, live.__contains__)
+        in {WorkerIdentity.LIVE, WorkerIdentity.UNVERIFIED}
+        for pid, birth in owners
+    )
     return {
         "process_marker_running": running,
-        "process_marker_killed": killed,
+        "process_marker_killed": killed + len(owners) - running,
         "process_marker_crash": crash,
         "process_marker_watchdog": watchdog,
     }
@@ -522,11 +565,47 @@ def _plugin_lock_has_live_stamp(path: Path, root: Path, pid_exists: Callable[[in
     return False
 
 
+def _matches_plugin_update_install(row: JsonMapping, install: JsonMapping) -> bool:
+    """Check the cadence fingerprint against the current installer-owned row."""
+    kind = row.get("class")
+    latest = row.get("latest")
+    if (
+        kind not in ("git", "catalog")
+        or row.get("update_available") is not True
+        or not isinstance(latest, str)
+        or not latest.strip()
+    ):
+        return False
+    source = install.get("source")
+    revision = install.get("revision")
+    pinned = install.get("pinned") is True
+    checked = _as_dict(row.get("checked_install"))
+    if (
+        not isinstance(source, str)
+        or not source.strip()
+        or not isinstance(revision, str)
+        or not revision.strip()
+        or checked.get("pinned") is not pinned
+        or checked != {"source": source, "revision": revision, "pinned": pinned}
+    ):
+        return False
+    if kind == "git":
+        return not pinned
+    # A catalog install held at a user-selected ref has no catalog pin.
+    catalog = catalog_provenance_from_install(install)
+    return (
+        catalog is not None
+        and bool(catalog.pin)
+        and latest.strip().lower() not in (catalog.sha, catalog.pin, revision.strip().lower())
+    )
+
+
 def _read_plugin_update_checks(
     profile_home: Path,
     *,
     now: float,
     read_json_list: Callable[[Path], JsonObjectList],
+    read_install_metadata: Callable[[], JsonMapping],
     pid_exists: Callable[[int], bool],
 ) -> dict[str, Any]:
     """PROFILE ``plugin-update-checks/{last-run,results.json}`` and ``cache/plugin-update-locks/``."""
@@ -540,9 +619,13 @@ def _read_plugin_update_checks(
     available: list[str] = []
     results_path = checks_dir / "results.json"
     if _safe_capped_file(results_path, profile_home) and _exists_strict(results_path):
+        installs = read_install_metadata()
         for row in read_json_list(results_path):
-            if row.get("update_available") is True:
-                name = _printable_capped(row.get("name"), 80)
+            raw_name = row.get("name")
+            if isinstance(raw_name, str) and _matches_plugin_update_install(
+                row, _as_dict(installs.get(raw_name))
+            ):
+                name = _printable_capped(raw_name, 80)
                 if name and name not in available:
                     available.append(name)
                     if len(available) >= _UPDATE_AVAILABLE_LIMIT:

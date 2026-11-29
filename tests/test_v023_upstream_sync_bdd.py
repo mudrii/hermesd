@@ -2133,11 +2133,25 @@ def test_bdd_p1_5_plugin_auto_update_default_plugins_and_desktop_plugin_halves(
     )
 
     # plugin-update-checks + lock
+    install = {"source": "https://example.test/my-plug.git", "revision": "a" * 40, "pinned": False}
+    (hermes_home / "plugins" / ".install-metadata.json").write_text(
+        json.dumps({"my-plug": install}), encoding="utf-8"
+    )
     puc = hermes_home / "plugin-update-checks"
     puc.mkdir(parents=True)
     (puc / "last-run").write_text(str(int(now - 600)), encoding="utf-8")
     (puc / "results.json").write_text(
-        json.dumps([{"name": "my-plug", "update_available": True, "latest": "1.2.0"}]),
+        json.dumps(
+            [
+                {
+                    "name": "my-plug",
+                    "class": "git",
+                    "update_available": True,
+                    "latest": "1.2.0",
+                    "checked_install": install,
+                }
+            ]
+        ),
         encoding="utf-8",
     )
     locks_dir = hermes_home / "cache" / "plugin-update-locks"

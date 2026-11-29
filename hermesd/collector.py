@@ -144,7 +144,9 @@ from hermesd.collect.curator import (
 from hermesd.collect.desktop_plugins import read_desktop_installed_app_count, read_desktop_plugins
 from hermesd.collect.fleet import (
     _project_backend_migration,
+    _read_bot_live_delivery,
     _read_default_plugins_preflight,
+    _read_fleet_connections,
     _read_fleet_relay,
     _read_plugin_update_checks,
     _read_process_markers,
@@ -584,6 +586,22 @@ _PROCESS_MARKER_FIELDS = (
     "process_marker_watchdog",
 )
 _FLEET_RELAY_FIELDS = ("fleet_relay",)
+_FLEET_CONNECTION_FIELDS = (
+    "connections_present",
+    "launch_mode",
+    "connection_count",
+    "remote_connection_count",
+    "quarantined_connection_count",
+    "corrupt_connections_backup_count",
+    "connections",
+)
+_BOT_LIVE_DELIVERY_FIELDS = (
+    "live_delivery_present",
+    "live_delivery_status_counts",
+    "live_delivery_pending_count",
+    "live_delivery_oldest_pending_age_seconds",
+    "live_delivery_failed_count",
+)
 _LOCAL_RUNTIME_FIELDS = ("local_runtime",)
 _PACKAGE_MANAGER_FIELDS = ("package_manager",)
 _INVENTORY_ENTRIES_PER_REFRESH = 12000
@@ -1870,6 +1888,24 @@ class Collector:
                 lambda: results["operations"],
                 fallback=lambda: self._last_source_fields(
                     "fleet_relay", results["operations"], _FLEET_RELAY_FIELDS
+                ),
+            ),
+            _SourceSpec(
+                "operations",
+                "fleet_connections",
+                lambda: self._with_fleet_connections(results["operations"]),
+                lambda: results["operations"],
+                fallback=lambda: self._last_fleet_fields(
+                    "fleet_connections", results["operations"], _FLEET_CONNECTION_FIELDS
+                ),
+            ),
+            _SourceSpec(
+                "operations",
+                "bot_live_delivery",
+                lambda: self._with_bot_live_delivery(results["operations"]),
+                lambda: results["operations"],
+                fallback=lambda: self._last_fleet_fields(
+                    "bot_live_delivery", results["operations"], _BOT_LIVE_DELIVERY_FIELDS
                 ),
             ),
             _SourceSpec(
@@ -5590,24 +5626,49 @@ class Collector:
                 markers_dir,
                 self._paths.profile_home,
                 pid_exists=self._pid_exists,
-                read_json=self._read_json_cached,
+                process_start_times=self._process_start_times,
+                read_json=lambda path: self._read_json_reporting_stale(
+                    path, max_bytes=_MAX_TEXT_READ_BYTES
+                ),
             )
         )
 
     def _with_fleet_relay(self, operations: OperationsState) -> OperationsState:
-        """Read ROOT ``gateway-connections.json`` + ``bot_relay/`` and PROFILE
-        ``runtime/bot_live_delivery/``."""
-        root_home = self._paths.shared_path()
-        profile_home = self._paths.profile_path()
+        """Read ROOT ``bot_relay/``."""
         return operations.model_copy(
             update={
                 "fleet_relay": _read_fleet_relay(
-                    root_home=root_home,
-                    profile_home=profile_home,
+                    root_home=self._paths.shared_path(),
                     now=self._clock(),
                     read_json=self._read_json_cached,
                 )
             }
+        )
+
+    def _with_fleet_connections(self, operations: OperationsState) -> OperationsState:
+        fields = _read_fleet_connections(self._paths.shared_path())
+        return operations.model_copy(
+            update={"fleet_relay": operations.fleet_relay.model_copy(update=fields)}
+        )
+
+    def _with_bot_live_delivery(self, operations: OperationsState) -> OperationsState:
+        profile_home = self._paths.profile_path()
+        fields = _read_bot_live_delivery(
+            profile_home / "runtime" / "bot_live_delivery", profile_home, now=self._clock()
+        )
+        return operations.model_copy(
+            update={"fleet_relay": operations.fleet_relay.model_copy(update=fields)}
+        )
+
+    def _last_fleet_fields(
+        self, source_name: str, operations: OperationsState, fields: tuple[str, ...]
+    ) -> OperationsState:
+        previous: OperationsState | None = self._last_good_by_source.get(source_name)
+        if previous is None:
+            return operations
+        updates = {name: getattr(previous.fleet_relay, name) for name in fields}
+        return operations.model_copy(
+            update={"fleet_relay": operations.fleet_relay.model_copy(update=updates)}
         )
 
     def _gguf_inventory(self) -> GGUFInventory:
@@ -6168,12 +6229,15 @@ class Collector:
         )
 
     def _with_plugin_updates(self, current: SkillsMemory) -> SkillsMemory:
-        """Read PROFILE ``plugin-update-checks/`` and ``cache/plugin-update-locks/``."""
+        """Read PROFILE update checks against the installs in the same home."""
         return current.model_copy(
             update=_read_plugin_update_checks(
                 self._paths.profile_path(),
                 now=self._clock(),
                 read_json_list=self._read_json_list_cached,
+                read_install_metadata=lambda: self._read_install_metadata(
+                    self._paths.profile_path("plugins"), root=self._paths.profile_home
+                ),
                 pid_exists=self._pid_exists,
             )
         )
@@ -6654,7 +6718,7 @@ class Collector:
             manifest_shadowed=list(choice.shadowed),
         )
 
-    def _read_install_metadata(self, plugins_dir: Path) -> JsonMapping:
+    def _read_install_metadata(self, plugins_dir: Path, *, root: Path | None = None) -> JsonMapping:
         """``plugins/.install-metadata.json`` — one read per pass, keyed by name.
 
         Upstream raises ``PluginOperationError`` on a copy it cannot parse
