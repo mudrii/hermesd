@@ -130,7 +130,7 @@ def _scan_gguf_inventory(
         asset_bytes, assets_truncated = _bounded_tree_bytes(assets, budget=budget)
         total_bytes += asset_bytes
         truncated = truncated or assets_truncated
-    split_counts: dict[tuple[str, int], int] = {}
+    split_indices: dict[tuple[str, int], set[int]] = {}
     single_count = 0
     for name in filenames:
         part = _SPLIT_PART_RE.search(name)
@@ -140,8 +140,8 @@ def _scan_gguf_inventory(
         index, total = int(part[1]), int(part[2])
         if 1 <= index <= total:
             key = (name[: part.start()], total)
-            split_counts[key] = split_counts.get(key, 0) + 1
-    complete_splits = sum(count == total for (_, total), count in split_counts.items())
+            split_indices.setdefault(key, set()).add(index)
+    complete_splits = sum(len(indices) == total for (_, total), indices in split_indices.items())
     return GGUFInventory(len(filenames), single_count + complete_splits, total_bytes, truncated)
 
 

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from rich.console import Console
@@ -104,6 +106,38 @@ def test_uppercase_gguf_suffixes_count_complete_models(hermes_home: Path) -> Non
 
     assert inventory.gguf_file_count == 3
     assert inventory.gguf_model_count == 2
+
+
+def test_split_gguf_models_require_distinct_shard_indices(
+    hermes_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    names = ["fixture-00001-of-00002.gguf", "fixture-00001-of-00002.GGUF"]
+
+    def directory_entries(_: Path):
+        return nullcontext(
+            SimpleNamespace(
+                name=name,
+                is_symlink=lambda: False,
+                stat=lambda *, follow_symlinks: SimpleNamespace(
+                    st_mode=0o100644, st_dev=1, st_ino=1, st_size=1
+                ),
+            )
+            for name in names
+        )
+
+    monkeypatch.setattr(local_runtime.os, "scandir", directory_entries)
+    inventory = local_runtime._scan_gguf_inventory(
+        hermes_home / "models", hermes_home, InventoryBudget(10)
+    )
+    assert inventory.file_count == 2
+    assert inventory.model_count == 0
+
+    names.append("fixture-00002-of-00002.gguf")
+    inventory = local_runtime._scan_gguf_inventory(
+        hermes_home / "models", hermes_home, InventoryBudget(10)
+    )
+    assert inventory.file_count == 3
+    assert inventory.model_count == 1
 
 
 def test_package_environment_partial_tree_is_retried_when_budget_recovers(
