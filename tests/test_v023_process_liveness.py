@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import sqlite3
 import subprocess
 import sys
@@ -42,21 +43,23 @@ def test_exited_unreaped_process_is_not_a_live_gateway_or_api_owner(hermes_home:
             assert live.operations.api_runs.reservations[0].owner_alive
 
             assert child.stdin is not None
-            child.stdin.close()
-            deadline = time.monotonic() + 5
-            while True:
-                if sys.platform == "linux":
+            if sys.platform == "darwin":
+                with closing(select.kqueue()) as queue:
+                    event = select.kevent(
+                        pid, filter=select.KQ_FILTER_PROC, fflags=select.KQ_NOTE_EXIT
+                    )
+                    queue.control([event], 0)
+                    child.stdin.close()
+                    assert queue.control(None, 1, 5), "child did not exit"
+            else:
+                child.stdin.close()
+                deadline = time.monotonic() + 5
+                while True:
                     child_exit = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
-                    zombie = child_exit is not None and child_exit.si_pid == pid
-                else:
-                    status = subprocess.check_output(
-                        ["/bin/ps", "-p", str(pid), "-o", "stat="], text=True, timeout=2
-                    ).strip()
-                    zombie = status.startswith("Z")
-                if zombie:
-                    break
-                assert time.monotonic() < deadline, "child did not exit"
-                time.sleep(0.01)
+                    if child_exit is not None and child_exit.si_pid == pid:
+                        break
+                    assert time.monotonic() < deadline, "child did not exit"
+                    time.sleep(0.01)
 
             exited = collector.collect()
             assert (
