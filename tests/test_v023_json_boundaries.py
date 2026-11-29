@@ -117,6 +117,55 @@ def test_retargeted_home_alias_switches_both_sources_on_restart(
     assert not restarted.health.failed_sources
 
 
+@pytest.mark.parametrize("redirect", [False, True], ids=["replacement-directory", "redirect"])
+def test_pinned_home_replacement_never_returns_a_mixed_dashboard(
+    tmp_path: Path, redirect: bool
+) -> None:
+    original = tmp_path / "original"
+    replacement = tmp_path / "replacement"
+    for home, count in ((original, 1), (replacement, 2)):
+        home.mkdir()
+        _write_minimal_state_db(home / "state.db", home.name, "cli")
+        (home / "gateway-connections.json").write_text(
+            json.dumps({"connections": [{"kind": "remote"}] * count})
+        )
+
+    with closing(Collector(original)) as collector:
+        initial = collector.collect()
+        assert [row.session_id for row in initial.sessions] == ["original"]
+        assert initial.operations.fleet_relay.connection_count == 1
+        assert not initial.health.failed_sources
+
+        original.rename(tmp_path / "retired")
+        if redirect:
+            original.symlink_to(replacement, target_is_directory=True)
+            with pytest.raises(OSError, match="Hermes home changed"):
+                collector.collect()
+        else:
+            replacement.rename(original)
+            refreshed = collector.collect()
+            assert [row.session_id for row in refreshed.sessions] == ["replacement"]
+            assert refreshed.operations.fleet_relay.connection_count == 2
+            assert not refreshed.health.failed_sources
+
+    with closing(Collector(original)) as collector:
+        restarted = collector.collect()
+    assert [row.session_id for row in restarted.sessions] == ["replacement"]
+    assert restarted.operations.fleet_relay.connection_count == 2
+    assert not restarted.health.failed_sources
+
+
+def test_collector_accepts_a_home_directory_created_after_startup(tmp_path: Path) -> None:
+    home = tmp_path / "new-home"
+    with closing(Collector(home)) as collector:
+        assert not collector.collect().sessions
+        assert not home.exists()
+
+        home.mkdir()
+        _write_minimal_state_db(home / "state.db", "new-session", "cli")
+        assert [row.session_id for row in collector.collect().sessions] == ["new-session"]
+
+
 def test_desktop_registry_detects_an_atomic_same_timestamp_replacement(hermes_home: Path) -> None:
     record = hermes_home / "desktop-installed-apps.json"
     record.write_text('["demo"] ')

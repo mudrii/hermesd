@@ -1417,6 +1417,8 @@ class Collector:
         with self._lock:
             if self._closed or self._closing.is_set():
                 raise RuntimeError("collector is closed")
+            if _resolve_path_or_oserror(self.root_home) != self.root_home:
+                raise OSError("Hermes home changed. Restart hermesd to read the new home.")
             self._prune_stale_caches()
             self._collect_pass += 1
             self._inventory_budget.remaining = _INVENTORY_ENTRIES_PER_REFRESH
