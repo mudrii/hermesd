@@ -35,6 +35,7 @@ from hermesd.collect.system import (
     _PROCESS_START_TOLERANCE_SECONDS,
     _darwin_boot_epoch,
     _fingerprint_start_epoch,
+    _WholeSecondStart,
 )
 from hermesd.models import CuratorLedgerAction, CuratorRun, SkillCurationWindow
 
@@ -148,7 +149,7 @@ def _read_run_claim(
         return None, False
     fresh = age is not None and age <= _CURATOR_CLAIM_STALE_SECONDS
     if owner is None:
-        return pid, fresh and pid_exists(pid)
+        return pid, fresh
     start, machine = owner.get("start"), owner.get("machine")
     if type(start) is not int or not machine or machine != _curator_machine():
         return pid, fresh
@@ -162,7 +163,7 @@ def _read_run_claim(
         return pid, fresh
     # The ps fallback reports whole seconds, so it cannot support the same
     # centisecond comparison as a native start-time sample.
-    if observed % 1 == 0:
+    if isinstance(observed, _WholeSecondStart):
         return pid, abs(observed - expected) <= _PROCESS_START_TOLERANCE_SECONDS
     if start >= _EPOCH_CENTISECONDS_FLOOR:
         return pid, round(observed * 100) == start

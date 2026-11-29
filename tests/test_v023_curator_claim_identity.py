@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from hermesd.collect import curator
+from hermesd.collect import curator, system
 from hermesd.collector import Collector
 
 _NOW = 1_800_000_000.0
@@ -23,7 +23,7 @@ _MACHINE = "host:fixture:boot:100"
     ("machine", "age", "observed", "exists", "held"),
     [
         (_MACHINE, 3601, _START, True, True),
-        (_MACHINE, 3601, _START - 1, True, True),
+        (_MACHINE, 3601, _START - 1, True, False),
         (_MACHINE, 10, _START - 3, True, False),
         (_MACHINE, 10, _START + 0.02, True, False),
         (_MACHINE, 10, None, False, False),
@@ -86,3 +86,36 @@ def test_macos_curator_machine_rereads_the_boot_identity(monkeypatch: pytest.Mon
     monkeypatch.setattr(curator.socket, "gethostname", lambda: "fixture")
     assert curator._curator_machine() == "host:fixture:boot:100"
     assert curator._curator_machine() == "host:fixture:boot:102"
+
+
+@pytest.mark.parametrize("native", [True, False], ids=["native", "ps-fallback"])
+def test_integral_process_birth_keeps_its_observed_precision(
+    hermes_home: Path, monkeypatch: pytest.MonkeyPatch, native: bool
+) -> None:
+    monkeypatch.setattr(curator, "_curator_machine", lambda: _MACHINE)
+    observed = {_PID: _START - 1}
+    monkeypatch.setattr(
+        system, "_proc_start_times", lambda _pids: observed.copy() if native else {}
+    )
+    monkeypatch.setattr(system, "_darwin_start_times", lambda _pids: {})
+    monkeypatch.setattr(system, "_ps_start_times", lambda _pids: observed.copy())
+    claim = hermes_home / "skills" / ".locks" / "curator-run"
+    claim.parent.mkdir(parents=True)
+    claim.write_text(
+        json.dumps({"pid": _PID, "start": round(_START * 100), "machine": _MACHINE}),
+        encoding="utf-8",
+    )
+    os.utime(claim, (_NOW - 7200, _NOW - 7200))
+
+    with closing(
+        Collector(
+            hermes_home,
+            clock=lambda: _NOW,
+            pid_exists=lambda pid: pid == _PID,
+            process_start_times=system._observed_process_start_times,
+        )
+    ) as collector:
+        state = collector.collect().curator
+
+    assert state.run_claim_present
+    assert state.run_claim_live is (not native)

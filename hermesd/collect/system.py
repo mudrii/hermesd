@@ -228,6 +228,10 @@ def _darwin_start_times(pids: Sequence[int]) -> dict[int, float | None]:
     return observed
 
 
+class _WholeSecondStart(float):
+    """A process start time whose precision comes from the ps fallback."""
+
+
 def _observed_process_start_times(pids: Sequence[int]) -> dict[int, float]:
     """Observed start time per pid as epoch seconds, best effort.
 
@@ -247,7 +251,9 @@ def _observed_process_start_times(pids: Sequence[int]) -> dict[int, float]:
         # A pid the kernel says does not exist needs no ps round-trip either.
         missing = [pid for pid in missing if pid not in kernel]
     if missing:
-        observed.update(_ps_start_times(missing))
+        observed.update(
+            {pid: _WholeSecondStart(start) for pid, start in _ps_start_times(missing).items()}
+        )
     return observed
 
 

@@ -160,7 +160,7 @@ def test_curator_run_claim_live_when_pid_alive_and_fresh(hermes_home: Path):
     assert cur.run_claim_live is True
 
 
-def test_curator_run_claim_stale_after_an_hour_or_dead_pid(hermes_home: Path):
+def test_legacy_curator_run_claim_uses_age_without_a_verified_owner(hermes_home: Path):
     locks = hermes_home / "skills" / ".locks"
     locks.mkdir(parents=True)
     claim = locks / "curator-run"
@@ -171,8 +171,9 @@ def test_curator_run_claim_stale_after_an_hour_or_dead_pid(hermes_home: Path):
     assert stale.curator.run_claim_live is False
 
     os.utime(claim, (_NOW - 10, _NOW - 10))
-    dead = _collect(hermes_home, pid_exists=lambda pid: False)
-    assert dead.curator.run_claim_live is False
+    unknown = _collect(hermes_home, pid_exists=lambda pid: False)
+    assert unknown.curator.run_claim_pid == 4242
+    assert unknown.curator.run_claim_live is True
 
     claim.write_text("not-a-pid")
     garbage = _collect(hermes_home)
