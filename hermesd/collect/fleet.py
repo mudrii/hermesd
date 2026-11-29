@@ -14,6 +14,7 @@ or drops secret-bearing fields before anything enters a Pydantic model:
 from __future__ import annotations
 
 import contextlib
+import heapq
 import json
 import os
 import re
@@ -57,6 +58,8 @@ _UPDATE_LOCK_CREATION = re.compile(r"ct:([0-9]+(?:\.[0-9]+)?)")
 _UPDATE_LOCK_DELEGATE = re.compile(r"delegate:([0-9]+) ct:([0-9]+(?:\.[0-9]+)?)")
 _UPDATE_AVAILABLE_LIMIT = 64
 _OWED_LIMIT = 32
+_DEFAULT_PLUGIN_RESULT_ENTRY_LIMIT = 4096
+_DEFAULT_PLUGIN_RESULTS_TO_TRY = 8
 _PLUGIN_LOCK_STAMP_MAX_BYTES = 64
 _LIVE_PENDING_STATUSES = frozenset({"pending", "queued", "claimed", "canonical"})
 _LIVE_FAILED_STATUSES = frozenset({"failed", "ambiguous"})
@@ -585,24 +588,27 @@ def _read_default_plugins_preflight(
     rerun = _safe_child_path(cache_dir / "default-plugins.rerun", root_home) and _exists_strict(
         cache_dir / "default-plugins.rerun"
     )
-    newest_result: tuple[float, Path] | None = None
+    results: list[tuple[int, Path]] = []
     with contextlib.suppress(OSError), os.scandir(cache_dir) as entries:
-        for entry in islice(entries, _SCAN_LIMIT):
-            if (
-                entry.name.startswith("default-plugins.result-")
-                and entry.name.endswith(".json")
-                and not entry.is_symlink()
+        # This directory also holds unrelated caches. Budget name checks
+        # separately from the number of result payloads actually read.
+        for entry in islice(entries, _DEFAULT_PLUGIN_RESULT_ENTRY_LIMIT):
+            if not (
+                entry.name.startswith("default-plugins.result-") and entry.name.endswith(".json")
             ):
-                try:
-                    mtime = entry.stat(follow_symlinks=False).st_mtime
-                except OSError:
-                    continue
-                if newest_result is None or mtime > newest_result[0]:
-                    newest_result = (mtime, Path(entry.path))
+                continue
+            with contextlib.suppress(OSError):
+                if entry.is_file(follow_symlinks=False):
+                    info = entry.stat(follow_symlinks=False)
+                    results.append((info.st_mtime_ns, Path(entry.path)))
     owed: list[str] = []
-    if newest_result is not None and _safe_capped_file(newest_result[1], root_home):
-        data = read_json(newest_result[1])
-        owed = [_excerpt(item, 80) for item in _as_list(data.get("owed"))[:_OWED_LIMIT] if item]
+    for _mtime_ns, candidate in heapq.nlargest(_DEFAULT_PLUGIN_RESULTS_TO_TRY, results):
+        if not _safe_capped_file(candidate, root_home):
+            continue
+        items = read_json(candidate).get("owed")
+        if isinstance(items, list):
+            owed = [_excerpt(item, 80) for item in items[:_OWED_LIMIT] if item]
+            break
     return {
         "default_plugins_settled": settled,
         "default_plugins_lock_present": lock_present,

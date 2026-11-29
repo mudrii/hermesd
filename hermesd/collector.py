@@ -25,6 +25,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path, PurePath
+from stat import S_ISDIR
 from typing import Any, Literal, NamedTuple, Never, TypeVar
 
 from pydantic import BaseModel
@@ -977,37 +978,21 @@ def _is_memory_drift_backup(name: str) -> bool:
     return ".bak." in name or name.endswith(".bak")
 
 
-def _memory_file_names(memories_dir: Path, *, root: Path | None = None) -> list[str]:
-    """Sorted active memory documents, excluding locks, dotfiles and drift backups."""
-    if memories_dir.is_symlink() or (root is not None and not _safe_child_path(memories_dir, root)):
-        return []
-    if not memories_dir.is_dir():
-        return []
-    return sorted(
-        path.name
-        for path in islice(memories_dir.iterdir(), _BOUNDED_SCAN_LIMIT)
-        if not path.is_symlink()
-        and path.is_file()
-        and not path.name.startswith(".")
-        and path.suffix != ".lock"
-        and not _is_memory_drift_backup(path.name)
-    )
-
-
-def _memory_drift_backup_names(memories_dir: Path, *, root: Path | None = None) -> list[str]:
-    """Sorted drift-protection backup files under ``memories/``."""
-    if memories_dir.is_symlink() or (root is not None and not _safe_child_path(memories_dir, root)):
-        return []
-    if not memories_dir.is_dir():
-        return []
-    return sorted(
-        path.name
-        for path in islice(memories_dir.iterdir(), _BOUNDED_SCAN_LIMIT)
-        if not path.is_symlink()
-        and path.is_file()
-        and not path.name.startswith(".")
-        and _is_memory_drift_backup(path.name)
-    )
+def _scan_memory_dir(memories_dir: Path, *, root: Path) -> tuple[list[str], list[str]]:
+    """Active memory files and drift backups from the same bounded listing."""
+    if not _safe_child_path(memories_dir, root) or not memories_dir.is_dir():
+        return [], []
+    active: list[str] = []
+    backups: list[str] = []
+    with os.scandir(memories_dir) as entries:
+        for entry in islice(entries, _BOUNDED_SCAN_LIMIT):
+            if entry.name.startswith(".") or not entry.is_file(follow_symlinks=False):
+                continue
+            if _is_memory_drift_backup(entry.name):
+                backups.append(entry.name)
+            elif not entry.name.endswith(".lock"):
+                active.append(entry.name)
+    return sorted(active), sorted(backups)
 
 
 def _pr_monitor_summary(filename: str, data: Mapping[str, Any]) -> PRMonitorSummary:
@@ -1233,6 +1218,9 @@ class Collector:
         # the same failure instead of re-reading the database, while the next
         # pass retries.
         self._collect_pass = 0
+        self._memory_listing_pass: tuple[int, Path] | None = None
+        self._memory_listing: tuple[list[str], list[str]] = ([], [])
+        self._plugin_idle_task_cache: dict[Path, tuple[tuple[int, int, int], int]] = {}
         self._state_db_pass_readout: tuple[int, _StateDbReadout | sqlite3.Error] | None = None
         # kanban.db's shared WAL snapshots, keyed by source path: each entry is
         # (source mtime, path to read, temp-dir owner). One per database, so the
@@ -5855,6 +5843,51 @@ class Collector:
                 deduped[key] = summary
         return sorted(deduped.values(), key=lambda s: (s.repo, s.filename))
 
+    def _profile_memory_listing(
+        self, memories_dir: Path, root: Path
+    ) -> tuple[list[str], list[str]]:
+        key = (self._collect_pass, memories_dir)
+        if self._memory_listing_pass != key:
+            self._memory_listing = _scan_memory_dir(memories_dir, root=root)
+            self._memory_listing_pass = key
+        return self._memory_listing
+
+    def _count_plugin_idle_tasks(self, plugin_data: Path, profile_home: Path) -> int:
+        previous = self._plugin_idle_task_cache
+        counts: dict[Path, tuple[tuple[int, int, int], int]] = {}
+        if _safe_child_path(plugin_data, profile_home) and plugin_data.is_dir():
+            with os.scandir(plugin_data) as plugins:
+                for plugin in islice(plugins, _PLUGIN_DIR_ENTRY_LIMIT):
+                    if not plugin.is_dir(follow_symlinks=False):
+                        continue
+                    idle_dir = Path(plugin.path) / "idle-tasks"
+                    if not _safe_child_path(idle_dir, plugin_data):
+                        continue
+                    try:
+                        info = idle_dir.lstat()
+                    except FileNotFoundError:
+                        continue
+                    if not S_ISDIR(info.st_mode):
+                        continue
+                    signature = (info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+                    cached = previous.get(idle_dir)
+                    if cached is not None and cached[0] == signature:
+                        counts[idle_dir] = cached
+                        continue
+                    try:
+                        with os.scandir(idle_dir) as items:
+                            count = sum(
+                                not item.name.startswith(".")
+                                and item.name.endswith(".json")
+                                and item.is_file(follow_symlinks=False)
+                                for item in islice(items, _PLUGIN_DIR_ENTRY_LIMIT)
+                            )
+                    except FileNotFoundError:
+                        continue
+                    counts[idle_dir] = (signature, count)
+        self._plugin_idle_task_cache = counts
+        return sum(count for _signature, count in counts.values())
+
     def _collect_skills_memory(self) -> SkillsMemory:
         categories: set[str] = set()
         skills: list[SkillInfo] = []
@@ -5871,7 +5904,7 @@ class Collector:
             skills.append(SkillInfo(name=entry.name, category=entry.category, description=desc))
 
         mem_dir = self._paths.profile_path("memories")
-        mem_count = len(_memory_file_names(mem_dir, root=profile_home))
+        memory_files, _ = self._profile_memory_listing(mem_dir, profile_home)
 
         auth_data = self._read_json_confined(self._paths.shared_path("auth.json"))
         cfg = self._read_yaml_reporting_stale()
@@ -5881,24 +5914,11 @@ class Collector:
         plugins, plugin_scan_truncated = self._collect_plugins(cfg)
         plugins_cfg = _as_dict(cfg.get("plugins"))
         check_hours = _coerce_finite_float_or_none(plugins_cfg.get("auto_update_check_hours"))
-        plugin_idle_task_count = 0
         plugin_data_dir = self._paths.profile_path("plugin-data")
-        if _safe_child_path(plugin_data_dir, profile_home) and plugin_data_dir.is_dir():
-            with contextlib.suppress(OSError):
-                for pdir in islice(plugin_data_dir.iterdir(), _PLUGIN_DIR_ENTRY_LIMIT):
-                    if pdir.is_symlink() or not pdir.is_dir():
-                        continue
-                    idle_dir = pdir / "idle-tasks"
-                    if not _safe_child_path(idle_dir, plugin_data_dir) or not idle_dir.is_dir():
-                        continue
-                    with contextlib.suppress(OSError):
-                        for item in islice(idle_dir.iterdir(), _PLUGIN_DIR_ENTRY_LIMIT):
-                            if not item.is_symlink() and item.is_file():
-                                plugin_idle_task_count += 1
         return SkillsMemory(
             skill_count=len(skills),
             skill_categories=len(categories),
-            memory_file_count=mem_count,
+            memory_file_count=len(memory_files),
             providers=providers,
             credential_pools=self._collect_credential_pools(auth_data),
             hooks=self._collect_hooks(),
@@ -5907,7 +5927,7 @@ class Collector:
             plugin_auto_apply=plugins_cfg.get("auto_apply") is True,
             plugin_auto_update_check_hours=check_hours,
             plugin_isolation=_printable_capped(plugins_cfg.get("isolation"), 32),
-            plugin_idle_task_count=plugin_idle_task_count,
+            plugin_idle_task_count=self._count_plugin_idle_tasks(plugin_data_dir, profile_home),
             mcp_servers=self._collect_mcp_servers(cfg),
             boot_md_present=boot_safe and boot_md.exists(),
             boot_md_mtime=_mtime(boot_md) if boot_safe else None,
@@ -5958,8 +5978,7 @@ class Collector:
         soul_path = self._paths.profile_path("SOUL.md")
         root = self._paths.profile_home
 
-        memory_files = _memory_file_names(memories_dir, root=root)
-        drift_backups = _memory_drift_backup_names(memories_dir, root=root)
+        memory_files, drift_backups = self._profile_memory_listing(memories_dir, root)
         memory_md = memories_dir / "MEMORY.md"
         user_md = memories_dir / "USER.md"
         learning_summary = _learning_summary(

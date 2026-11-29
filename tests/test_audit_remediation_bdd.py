@@ -660,10 +660,10 @@ def test_bdd_collector_confinement_and_transient_error_guards(
     with pytest.raises(RuntimeError, match="unsafe"):
         collector_module._read_blocked_scripts(blocked, home, now=100.0, had_last_good=True)
 
-    # _memory_file_names rejects symlinked memories/
+    # The memory listing rejects a symlinked memories/ directory.
     mem_link = home / "memories"
     mem_link.symlink_to(outside)
-    assert collector_module._memory_file_names(mem_link, root=home) == []
+    assert collector_module._scan_memory_dir(mem_link, root=home) == ([], [])
 
     # Collector helpers refuse symlinked spawn-ledger, model cache, skills/
     (home / "spawn-ledger.json").symlink_to(outside / "s.json")
