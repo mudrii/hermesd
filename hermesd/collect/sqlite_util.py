@@ -13,10 +13,10 @@ from typing import Any
 
 from hermesd.collect.common import (
     _coerce_int,
-    _db_source_signature,
     _DbSourceSignature,
     _exists_strict,
     _optional_epoch,
+    _read_db_source_signature,
     _resolve_path_or_oserror,
 )
 from hermesd.db import (
@@ -113,12 +113,9 @@ class _SnapshotEntry:
 class _SnapshotCache:
     """Private snapshots reused until the source db or its -wal changes.
 
-    Readers poll every refresh, and copying each WAL database into a fresh temp
-    dir every time rewrote the same bytes over and over. An entry is keyed on the
-    (mtime, size, inode) signature of the db and its -wal; the signature is taken
-    before copying, so a write racing the copy only ever makes the entry *newer*
-    than its key, which the next refresh re-copies. A superseded entry that a
-    reader still holds open is deleted when that reader releases it.
+    The database and sidecar signature must match before and after copying to
+    make the snapshot reusable. A superseded entry stays on disk until the
+    last reader releases it.
     """
 
     def __init__(self, limit: int = 16) -> None:
@@ -140,10 +137,10 @@ class _SnapshotCache:
                 if key in self._entries:
                     self._retire(key)
             return None
-        signature = _db_source_signature(db_path)
+        signature = _read_db_source_signature(db_path)
         with self._lock:
             entry = self._entries.get(key)
-            if entry is not None and signature is not None and entry.signature == signature:
+            if entry is not None and entry.signature == signature:
                 entry.users += 1
                 return entry
             if entry is not None:
@@ -151,10 +148,16 @@ class _SnapshotCache:
         owner, snapshot_db = snapshot_wal_database(
             db_path, prefix="hermesd-sqlite-", protected_home=home
         )
-        fresh = _SnapshotEntry(signature or (), owner, snapshot_db, users=1)
+        fresh = _SnapshotEntry(signature, owner, snapshot_db, users=1)
         with self._lock:
-            if signature is None:
-                # Unknown signature: never reuse, drop on release.
+            try:
+                unchanged = _read_db_source_signature(db_path) == signature
+            except OSError:
+                owner.cleanup()
+                raise
+            if not unchanged:
+                # A valid copy can predate a concurrent append. Use it for
+                # this read without memoizing it under a changed signature.
                 fresh.superseded = True
                 return fresh
             if key in self._entries:

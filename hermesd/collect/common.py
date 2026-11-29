@@ -343,31 +343,36 @@ def _file_signature(path: Path) -> _FileSignature | None:
     return str(path), metadata.st_mtime_ns, metadata.st_size, metadata.st_ino
 
 
-_DbSourceSignature = tuple[tuple[int, int, int] | None, ...]
+_DbFileSignature = tuple[int, int, int, int, int]
+_DbSourceSignature = tuple[_DbFileSignature, _DbFileSignature | None, _DbFileSignature | None]
+
+
+def _db_file_signature(path: Path, label: str) -> _DbFileSignature:
+    info = path.lstat()
+    if not S_ISREG(info.st_mode):
+        raise OSError(f"{label} is not a regular file: {path.name}")
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _read_db_source_signature(db_path: Path) -> _DbSourceSignature:
+    """Fingerprint the database and both sidecars, propagating unreadable input."""
+    main = _db_file_signature(db_path, "SQLite input")
+    sidecars: list[_DbFileSignature | None] = []
+    for suffix in ("-wal", "-journal"):
+        path = db_path.with_name(db_path.name + suffix)
+        try:
+            sidecars.append(_db_file_signature(path, "unsafe SQLite sidecar"))
+        except FileNotFoundError:
+            sidecars.append(None)
+    return main, sidecars[0], sidecars[1]
 
 
 def _db_source_signature(db_path: Path) -> _DbSourceSignature | None:
-    """(st_mtime_ns, st_size, st_ino) of a SQLite db and its -wal/-journal sidecars.
-
-    Stricter change key than mtime alone: a same-timestamp write on a
-    coarse-granularity filesystem still changes the size or inode, and
-    tracking -journal catches active or committed rollback transactions even
-    when the main db file's stat is unchanged within a tick. None when none
-    of the paths can be stat'd ("unknown", not "unchanged").
-    """
-    signature: list[tuple[int, int, int] | None] = []
-    for candidate in (
-        db_path,
-        db_path.with_name(f"{db_path.name}-wal"),
-        db_path.with_name(f"{db_path.name}-journal"),
-    ):
-        try:
-            stat = candidate.stat()
-        except OSError:
-            signature.append(None)
-            continue
-        signature.append((stat.st_mtime_ns, stat.st_size, stat.st_ino))
-    return tuple(signature) if any(entry is not None for entry in signature) else None
+    """Return an unknown cache key when a source cannot be fully fingerprinted."""
+    try:
+        return _read_db_source_signature(db_path)
+    except OSError:
+        return None
 
 
 # Confinement roots (the Hermes home, a profile home) are checked ~200 times a

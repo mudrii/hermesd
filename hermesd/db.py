@@ -13,10 +13,12 @@ from typing import Any, TypeVar
 
 from hermesd.collect.common import (
     _db_source_signature,
+    _DbFileSignature,
     _DbSourceSignature,
     _exists_strict,
     _open_regular_file,
     _path_is_within,
+    _read_db_source_signature,
     _resolve_path_or_oserror,
     _safe_child_path,
 )
@@ -836,16 +838,9 @@ def readonly_sqlite_uri(path: Path, *, immutable: bool) -> str:
 _SNAPSHOT_ATTEMPTS = 2
 
 
-def _snapshot_stability_key(
-    db_path: Path, wal_path: Path
-) -> tuple[tuple[int, int, int] | None, int | None]:
-    signature = _db_source_signature(db_path)
-    db_key = signature[0] if signature is not None else None
-    try:
-        wal_inode: int | None = wal_path.stat().st_ino
-    except FileNotFoundError:
-        wal_inode = None
-    return db_key, wal_inode
+def _snapshot_stability_key(db_path: Path) -> tuple[_DbFileSignature, tuple[int, int] | None]:
+    main, wal, _journal = _read_db_source_signature(db_path)
+    return main, (wal[0], wal[1]) if wal is not None else None
 
 
 def _assert_regular_sqlite_file(path: Path) -> None:
@@ -929,7 +924,7 @@ def snapshot_wal_database(
     snapshot_wal = snapshot_root / wal_path.name
     try:
         for _attempt in range(_SNAPSHOT_ATTEMPTS):
-            before = _snapshot_stability_key(db_path, wal_path)
+            before = _snapshot_stability_key(db_path)
             _assert_no_active_rollback_journal(db_path)
             _copy_regular_file(db_path, snapshot_db)
             snapshot_wal.unlink(missing_ok=True)
@@ -940,7 +935,7 @@ def snapshot_wal_database(
                     raise OSError(f"Refusing to snapshot unsafe SQLite sidecar: {wal_path}")
                 _copy_regular_file(wal_path, snapshot_wal)
             _assert_no_active_rollback_journal(db_path)
-            if _snapshot_stability_key(db_path, wal_path) == before:
+            if _snapshot_stability_key(db_path) == before:
                 return snapshot_dir, snapshot_db
         raise OSError(f"SQLite database changed during snapshot: {db_path}")
     except BaseException:

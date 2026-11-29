@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -10,6 +11,34 @@ import hermesd.collector as collector_module
 from hermesd.collect import cron as cron_module
 from hermesd.collector import Collector
 from hermesd.db import HermesDB
+
+
+def test_response_summary_refreshes_after_an_in_place_update_preserves_mtime(
+    hermes_home: Path,
+) -> None:
+    source = hermes_home / "response_store.db"
+    with closing(sqlite3.connect(source)) as writer, closing(Collector(hermes_home)) as collector:
+        writer.execute("CREATE TABLE responses (response_id TEXT)")
+        writer.execute("INSERT INTO responses VALUES ('first')")
+        writer.commit()
+        before = source.stat()
+        assert collector.collect().operations.response_count == 1
+
+        writer.execute("INSERT INTO responses VALUES ('second')")
+        writer.commit()
+        os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = source.stat()
+        assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
+            before.st_ino,
+            before.st_size,
+            before.st_mtime_ns,
+        )
+        assert after.st_ctime_ns != before.st_ctime_ns
+
+        current = collector.collect()
+        assert "operations" not in current.health.failed_sources
+        assert current.operations.response_count == 2
+        assert collector.collect().operations.response_count == 2
 
 
 @pytest.mark.parametrize(

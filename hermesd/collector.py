@@ -25,7 +25,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path, PurePath
-from stat import S_ISDIR, S_ISREG
+from stat import S_ISDIR
 from typing import Any, Literal, NamedTuple, Never, TypeVar
 
 from pydantic import BaseModel
@@ -58,6 +58,7 @@ from hermesd.collect.common import (
     _optional_epoch,
     _path_resolves_under,
     _printable_capped,
+    _read_db_source_signature,
     _read_tail_text,
     _read_text_capped,
     _read_text_capped_strict,
@@ -467,7 +468,6 @@ from hermesd.paths import HermesPaths, default_hermes_home
 from hermesd.theme import normalize_skin_name
 
 T = TypeVar("T")
-_SqliteSummarySignature = tuple[tuple[int, int, int, int, int] | None, ...]
 M = TypeVar("M", bound=BaseModel)
 
 
@@ -962,7 +962,7 @@ class _StandaloneRoomsReadout:
 
 @dataclass(frozen=True, slots=True)
 class _StandaloneRoomsCache:
-    signature: _SqliteSummarySignature
+    signature: _DbSourceSignature
     include_standalone_ids: bool
     raw: _HostedRoomsRaw
     db_size_bytes: int
@@ -1054,29 +1054,6 @@ def _read_blocked_scripts(
             for _, name in entries[:_BLOCKED_SCRIPT_NAME_LIMIT]
         ],
     }
-
-
-def _sqlite_summary_signature(db_path: Path) -> _SqliteSummarySignature:
-    """Fingerprint local SQLite input without treating an I/O failure as absence."""
-    signature: list[tuple[int, int, int, int, int] | None] = []
-    for path in (
-        db_path,
-        db_path.with_name(f"{db_path.name}-wal"),
-        db_path.with_name(f"{db_path.name}-journal"),
-    ):
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            if path == db_path:
-                raise
-            signature.append(None)
-            continue
-        if not S_ISREG(info.st_mode):
-            raise OSError(f"Unsafe SQLite summary input: {path.name}")
-        signature.append(
-            (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-        )
-    return tuple(signature)
 
 
 def _path_confirmed_gone(path: Path) -> bool:
@@ -1370,11 +1347,9 @@ class Collector:
         # telemetry/shared_metrics/metrics.sqlite3 readout keyed on the db+WAL
         # signature, so an idle store is not re-queried every refresh.
         self._shared_metrics_cache: tuple[_DbSourceSignature, dict[str, Any]] | None = None
-        self._sqlite_summary_cache: dict[Path, tuple[_SqliteSummarySignature, dict[str, Any]]] = {}
-        self._api_run_cache: tuple[_SqliteSummarySignature, _ApiRunReadout] | None = None
-        self._cron_delivery_cache: tuple[_SqliteSummarySignature, _CronDeliveryReadout] | None = (
-            None
-        )
+        self._sqlite_summary_cache: dict[Path, tuple[_DbSourceSignature, dict[str, Any]]] = {}
+        self._api_run_cache: tuple[_DbSourceSignature, _ApiRunReadout] | None = None
+        self._cron_delivery_cache: tuple[_DbSourceSignature, _CronDeliveryReadout] | None = None
         self._process_receipt_cache: ProcessReceiptCache = {}
         self._plugin_catalog_cache: (
             tuple[
@@ -4814,7 +4789,7 @@ class Collector:
             return CronDeliveryQueueState()
         if not _safe_child_path(db_path, self._paths.root_home) or not db_path.is_file():
             raise RuntimeError("cron/deliveries.db replaced by unsafe path")
-        signature = _sqlite_summary_signature(db_path)
+        signature = _read_db_source_signature(db_path)
         now = self._clock()
         cached = self._cron_delivery_cache
         if cached is not None and cached[0] == signature:
@@ -4822,7 +4797,7 @@ class Collector:
         readout = _read_cron_delivery_readout(
             db_path, now=now, protected_home=self._paths.root_home
         )
-        if readout.failure_epochs is not None and _sqlite_summary_signature(db_path) == signature:
+        if readout.failure_epochs is not None and _read_db_source_signature(db_path) == signature:
             self._cron_delivery_cache = (signature, readout)
         return readout.at(now)
 
@@ -5339,12 +5314,12 @@ class Collector:
         self, db_path: Path, read: Callable[[], dict[str, Any]]
     ) -> dict[str, Any]:
         """Reuse only content-derived aggregates from an unchanged local DB and its sidecars."""
-        signature = _sqlite_summary_signature(db_path)
+        signature = _read_db_source_signature(db_path)
         cached = self._sqlite_summary_cache.get(db_path)
         if cached is not None and cached[0] == signature:
             return cached[1]
         fields = read()
-        if _sqlite_summary_signature(db_path) == signature:
+        if _read_db_source_signature(db_path) == signature:
             self._sqlite_summary_cache[db_path] = (signature, fields)
         return fields
 
@@ -5746,7 +5721,7 @@ class Collector:
             if had_last_good:
                 raise RuntimeError("shared-state.db replaced by unsafe path")
             return None
-        signature = _sqlite_summary_signature(db_path)
+        signature = _read_db_source_signature(db_path)
         cached = self._hosted_rooms_shared_cache
         if (
             cached is not None
@@ -5771,7 +5746,7 @@ class Collector:
                 if include_standalone_ids
                 else frozenset(),
             )
-        if raw.peer_counts_at_read is None and _sqlite_summary_signature(db_path) == signature:
+        if raw.peer_counts_at_read is None and _read_db_source_signature(db_path) == signature:
             self._hosted_rooms_shared_cache = readout
         return readout.at(now)
 
@@ -5825,7 +5800,7 @@ class Collector:
             if last is not None and last.api_runs.db_present:
                 raise RuntimeError("runs_idempotency.db replaced by unsafe path")
             return operations
-        signature = _sqlite_summary_signature(db_path)
+        signature = _read_db_source_signature(db_path)
         now = self._clock()
         cached = self._api_run_cache
         if cached is not None and cached[0] == signature:
@@ -5834,7 +5809,7 @@ class Collector:
             conn.row_factory = sqlite3.Row
             conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
             readout = _read_api_run_readout(conn, now=now, db_size_bytes=_file_size(db_path))
-        if readout.retention_epochs is not None and _sqlite_summary_signature(db_path) == signature:
+        if readout.retention_epochs is not None and _read_db_source_signature(db_path) == signature:
             self._api_run_cache = (signature, readout)
         return operations.model_copy(update={"api_runs": readout.at(now, self._pid_exists)})
 
