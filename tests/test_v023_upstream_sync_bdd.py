@@ -1257,8 +1257,11 @@ def test_bdd_migration_standalone_s6_windows_and_log_supervisor_rotation(
     from hermesd.collect.operations import _UPSTREAM_ROTATED_LOGS, _is_dashboard_process
     from hermesd.models import MigrationProfileRecord
 
-    assert MigrationProfileRecord(profile="a", service_kind="s6").service_label == "s6"
-    assert MigrationProfileRecord(profile="b", service_kind="windows").service_label == "windows"
+    assert MigrationProfileRecord(profile="a", service_kind="s6").service_label == "s6 slot"
+    assert (
+        MigrationProfileRecord(profile="b", service_kind="windows").service_label
+        == "Windows scheduled task"
+    )
     assert _is_dashboard_process("hermes serve --port 8080") is True
     for name in (
         "dashboard-auth.log",
@@ -1311,8 +1314,8 @@ def test_bdd_migration_standalone_s6_windows_and_log_supervisor_rotation(
 
     assert state.migration.standalone_shim is True
     assert state.migration.auto_multiplex_migration_disabled is True
-    assert state.migration.default_profile.service_label == "s6"
-    assert state.migration.secondaries[0].service_label == "windows"
+    assert state.migration.default_profile.service_label == "s6 slot"
+    assert state.migration.secondaries[0].service_label == "Windows scheduled task"
 
 
 # ---------------------------------------------------------------------------

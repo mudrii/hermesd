@@ -504,11 +504,15 @@ class MigrationProfileRecord(BaseModel):
     @computed_field  # type: ignore[prop-decorator]
     @property
     def service_label(self) -> str:
-        """Upstream's ``_service_label`` wording (``gateway_migrate.py:88-92``)."""
+        """Upstream's ``_service_label`` wording (``gateway_migrate.py:90-96``)."""
         if not self.service_kind:
             return "none"
         if self.service_kind == "systemd":
             return f"systemd ({'system' if self.service_system else 'user'})"
+        if self.service_kind == "s6":
+            return "s6 slot"
+        if self.service_kind == "windows":
+            return "Windows scheduled task"
         return self.service_kind
 
 

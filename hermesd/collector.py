@@ -818,6 +818,13 @@ _GENERATION_FIELDS = (
 )
 _AUTHORITY_FIELDS = ("authority",)
 _PROMPT_CACHE_ROUTES_FIELDS = ("prompt_cache_routes",)
+_CRON_ADMISSION_FIELDS = (
+    "admission_count",
+    "admission_paused_count",
+    "admission_refused_count",
+    "admission_oldest_age_seconds",
+)
+_CRON_DISPATCH_HOLD_FIELDS = ("dispatch_held", "dispatch_held_age_seconds")
 _CRON_NOTEPAD_FIELDS = (
     "notepad_present",
     "notepad_job_count",
@@ -1660,6 +1667,33 @@ class Collector:
                 ),
             ),
             _SourceSpec("cron", "cron", self._collect_cron, CronState),
+            _SourceSpec(
+                "cron",
+                "cron_admissions",
+                lambda: self._with_cron_admissions(results["cron"]),
+                lambda: results["cron"],
+                fallback=lambda: self._last_source_fields(
+                    "cron_admissions", results["cron"], _CRON_ADMISSION_FIELDS
+                ),
+            ),
+            _SourceSpec(
+                "cron",
+                "cron_cancels",
+                lambda: self._with_cron_cancels(results["cron"]),
+                lambda: results["cron"],
+                fallback=lambda: self._last_source_fields(
+                    "cron_cancels", results["cron"], ("cancel_pending_count",)
+                ),
+            ),
+            _SourceSpec(
+                "cron",
+                "cron_dispatch_hold",
+                lambda: self._with_cron_dispatch_hold(results["cron"]),
+                lambda: results["cron"],
+                fallback=lambda: self._last_source_fields(
+                    "cron_dispatch_hold", results["cron"], _CRON_DISPATCH_HOLD_FIELDS
+                ),
+            ),
             _SourceSpec(
                 "cron",
                 "cron_notepad",
@@ -4419,7 +4453,6 @@ class Collector:
                     vfs = statvfs(stat_target)
                     disk_free_bytes = int(vfs.f_frsize) * int(vfs.f_bavail)
         disk_low_space = disk_free_bytes is not None and disk_free_bytes < 100 * 1024 * 1024
-        dispatch_held, dispatch_held_age = _read_cron_dispatch_held(cron_dir, root, now=now)
         return CronState(
             last_tick_ago_seconds=last_tick,
             ticker_heartbeat_age_seconds=heartbeat_age,
@@ -4453,12 +4486,27 @@ class Collector:
             suggestion_count=_cron_suggestion_count(cron_dir),
             disk_free_bytes=disk_free_bytes,
             disk_low_space=disk_low_space,
-            **_read_cron_admissions(cron_dir, root, now=now),
-            cancel_pending_count=_read_cron_cancels(cron_dir, root, now=now),
-            dispatch_held=dispatch_held,
-            dispatch_held_age_seconds=dispatch_held_age,
             jobs=jobs,
         )
+
+    def _with_cron_admissions(self, cron: CronState) -> CronState:
+        return cron.model_copy(
+            update=_read_cron_admissions(
+                self._paths.shared_path("cron"), self._paths.root_home, now=self._clock()
+            )
+        )
+
+    def _with_cron_cancels(self, cron: CronState) -> CronState:
+        count = _read_cron_cancels(
+            self._paths.shared_path("cron"), self._paths.root_home, now=self._clock()
+        )
+        return cron.model_copy(update={"cancel_pending_count": count})
+
+    def _with_cron_dispatch_hold(self, cron: CronState) -> CronState:
+        active, age = _read_cron_dispatch_held(
+            self._paths.shared_path("cron"), self._paths.root_home, now=self._clock()
+        )
+        return cron.model_copy(update={"dispatch_held": active, "dispatch_held_age_seconds": age})
 
     def _with_cron_notepad(self, cron: CronState) -> CronState:
         db_path = self._paths.shared_path("cron", "notepad.db")

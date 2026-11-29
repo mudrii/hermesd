@@ -7,11 +7,13 @@ import functools
 import heapq
 import json
 import math
+import os
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path, PurePath
+from stat import S_ISDIR, S_ISREG
 from typing import Any
 
 from hermesd.collect.common import (
@@ -28,6 +30,7 @@ from hermesd.collect.common import (
     _iso_to_epoch,
     _mtime,
     _open_regular_file,
+    _optional_epoch,
     _optional_int,
     _path_resolves_under,
     _read_tail_text,
@@ -1643,48 +1646,71 @@ def _read_cron_notepad(db_path: Path, root: Path) -> dict[str, Any]:
         }
 
 
+def _cron_journal_path(cron_dir: Path, root: Path, name: str) -> Path:
+    path = cron_dir / name
+    if not _safe_child_path(cron_dir, root) or not _safe_child_path(path, cron_dir):
+        raise RuntimeError(f"unsafe cron journal path: {name}")
+    return path
+
+
+def _cron_journal_entries(directory: Path, suffix: str) -> Iterator[Path]:
+    # A reader may race an atomic rename or the recovery sweep's unlink.
+    # Other errors leave the contents unknown and must reach the source.
+    with contextlib.suppress(FileNotFoundError):
+        if not S_ISDIR(directory.lstat().st_mode):
+            raise RuntimeError("cron journal path is not a directory")
+        for entry in islice(directory.iterdir(), _CRON_DEPTH_SCAN_LIMIT):
+            if entry.name.startswith(".") or entry.suffix != suffix:
+                continue
+            if not _safe_child_path(entry, directory):
+                raise RuntimeError("unsafe cron journal entry")
+            yield entry
+
+
+def _read_cron_journal_json(path: Path) -> tuple[dict[str, Any], float] | None:
+    try:
+        with _open_regular_file(path) as handle:
+            raw = handle.read(_MAX_TEXT_READ_BYTES + 1)
+            mtime = os.fstat(handle.fileno()).st_mtime
+    except FileNotFoundError:
+        return None
+    if len(raw) > _MAX_TEXT_READ_BYTES:
+        raise OSError("cron journal record exceeds read limit")
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (ValueError, RecursionError):
+        raise ValueError("malformed cron journal JSON") from None
+    if not isinstance(data, dict):
+        raise ValueError("cron journal record must be a JSON object")
+    return data, mtime
+
+
 def _read_cron_admissions(cron_dir: Path, root: Path, *, now: float) -> dict[str, Any]:
-    """Summarize ``cron/admissions/*.json`` by status & age — NEVER retains ``params.job`` or ``extra_prompt``."""
-    adm_dir = cron_dir / "admissions"
-    if not _safe_child_path(adm_dir, root) or not adm_dir.is_dir():
-        return {
-            "admission_count": 0,
-            "admission_paused_count": 0,
-            "admission_refused_count": 0,
-            "admission_oldest_age_seconds": None,
-        }
+    """Summarize admission status and age without retaining journal payloads."""
+    directory = _cron_journal_path(cron_dir, root, "admissions")
     total = 0
     paused = 0
     refused = 0
     oldest_mtime: float | None = None
-    with contextlib.suppress(OSError):
-        for entry in islice(adm_dir.iterdir(), _CRON_DEPTH_SCAN_LIMIT):
-            if not entry.name.endswith(".json") or entry.is_symlink():
-                continue
-            if not _path_resolves_under(entry, adm_dir) or not entry.is_file():
-                continue
-            total += 1
-            mtime = _mtime(entry)
-            if mtime is not None and (oldest_mtime is None or mtime < oldest_mtime):
-                oldest_mtime = mtime
-            raw = _read_text_capped(entry, root)
-            if not raw:
-                continue
-            with contextlib.suppress(json.JSONDecodeError, RecursionError):
-                data = json.loads(raw)
-                if not isinstance(data, dict):
-                    continue
-                if data.get("pause_recorded"):
-                    paused += 1
-                status = str(data.get("status") or "").strip().lower()
-                receipt = _as_dict(data.get("receipt"))
-                outcome = str(receipt.get("outcome") or "").strip().lower()
-                if (
-                    "refusal" in data
-                    or status in {"refused", "rejected"}
-                    or outcome in {"refused", "rejected"}
-                ):
-                    refused += 1
+    for entry in _cron_journal_entries(directory, ".json"):
+        record = _read_cron_journal_json(entry)
+        if record is None:
+            continue
+        data, mtime = record
+        total += 1
+        if oldest_mtime is None or mtime < oldest_mtime:
+            oldest_mtime = mtime
+        if data.get("pause_recorded"):
+            paused += 1
+        status = str(data.get("status") or "").strip().lower()
+        receipt = _as_dict(data.get("receipt"))
+        outcome = str(receipt.get("outcome") or "").strip().lower()
+        if (
+            "refusal" in data
+            or status in {"refused", "rejected"}
+            or outcome in {"refused", "rejected"}
+        ):
+            refused += 1
     return {
         "admission_count": total,
         "admission_paused_count": paused,
@@ -1695,23 +1721,18 @@ def _read_cron_admissions(cron_dir: Path, root: Path, *, now: float) -> dict[str
 
 def _read_cron_cancels(cron_dir: Path, root: Path, *, now: float) -> int:
     """Stat-only count of recent cancellation markers in ``cron/cancels/``."""
-    cancels_dir = cron_dir / "cancels"
-    if not _safe_child_path(cancels_dir, root) or not cancels_dir.is_dir():
-        return 0
+    cancels_dir = _cron_journal_path(cron_dir, root, "cancels")
     count = 0
     # Agent prunes markers older than one day when publishing a cancellation.
     cutoff = now - 24 * 3600
-    with contextlib.suppress(OSError):
-        for entry in islice(cancels_dir.iterdir(), _CRON_DEPTH_SCAN_LIMIT):
-            if (
-                entry.suffix != ".cancel"
-                or entry.is_symlink()
-                or not _path_resolves_under(entry, cancels_dir)
-            ):
-                continue
-            if entry.is_file():
-                mtime = _mtime(entry)
-                count += mtime is not None and mtime >= cutoff
+    for entry in _cron_journal_entries(cancels_dir, ".cancel"):
+        try:
+            stat = entry.lstat()
+        except FileNotFoundError:
+            continue
+        if not S_ISREG(stat.st_mode):
+            raise RuntimeError("cron cancellation marker is not a regular file")
+        count += stat.st_mtime >= cutoff
     return count
 
 
@@ -1719,18 +1740,17 @@ def _read_cron_dispatch_held(
     cron_dir: Path, root: Path, *, now: float
 ) -> tuple[bool, float | None]:
     """Report a recent held tick. Agent retains the marker after dispatch resumes."""
-    path = cron_dir / "dispatch_held.json"
-    if not _safe_child_path(path, root) or not _exists_strict(path) or not path.is_file():
+    path = _cron_journal_path(cron_dir, root, "dispatch_held.json")
+    record = _read_cron_journal_json(path)
+    if record is None:
         return False, None
-    raw = _read_text_capped(path, root)
-    try:
-        data = json.loads(raw)
-    except (ValueError, RecursionError):
-        return False, None
-    if not isinstance(data, dict):
-        return False, None
-    since = _coerce_float(data.get("since"))
-    last = _coerce_float(data.get("last"))
-    if 0 < since <= last <= now and now - last <= _CRON_DISPATCH_HOLD_MAX_AGE_SECONDS:
+    data, _ = record
+    raw_since = data.get("since")
+    raw_last = data.get("last")
+    since = None if isinstance(raw_since, bool) else _optional_epoch(raw_since)
+    last = None if isinstance(raw_last, bool) else _optional_epoch(raw_last)
+    if since is None or last is None or not (0 < since <= last):
+        raise ValueError("invalid cron dispatch hold timestamps")
+    if last <= now and now - last <= _CRON_DISPATCH_HOLD_MAX_AGE_SECONDS:
         return True, _age_seconds(since, now)
     return False, None
