@@ -6,11 +6,11 @@ import json
 import stat
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from itertools import islice
 from pathlib import Path
 
 from hermesd.collect.common import (
     _MAX_TEXT_READ_BYTES,
+    _bounded_directory_paths,
     _excerpt,
     _exists_strict,
     _open_regular_file,
@@ -125,7 +125,7 @@ def scan_desktop_plugins(
     if not _confined_directory(root, hermes_home):
         raise RuntimeError("desktop plugin root is not a confined directory")
 
-    entries = list(islice(root.iterdir(), DESKTOP_PLUGIN_LIMIT + 1))
+    entries = _bounded_directory_paths(root, DESKTOP_PLUGIN_LIMIT + 1)
     truncated = len(entries) > DESKTOP_PLUGIN_LIMIT
     plugins: dict[Path, DesktopPluginInfo] = {}
     metadata_error = ""

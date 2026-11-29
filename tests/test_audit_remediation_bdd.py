@@ -364,31 +364,31 @@ def test_bdd_cron_output_confinement_oserror_and_marker_toctou(
     # Regular output_root outside stop_at refused
     assert cron_collect._latest_cron_output_file(outside, "job1", stop_at=home) is None
 
-    # OSError during iterdir in _latest_cron_output_file and _tail_latest_cron_output
+    # OSError during a directory scan in _latest_cron_output_file and _tail_latest_cron_output
     real_out = home / "cron" / "output"
     job_dir = real_out / "job1"
     job_dir.mkdir(parents=True)
     f1 = job_dir / "run.log"
     f1.write_text("line\n", encoding="utf-8")
 
-    orig_iterdir = Path.iterdir
+    original_scan = os.scandir
 
-    def _boom_iterdir(self: Path) -> Any:
+    def _boom_scan(self: Path) -> Any:
         if self in (job_dir, real_out):
             raise OSError("unreadable dir")
-        return orig_iterdir(self)
+        return original_scan(self)
 
-    monkeypatch.setattr(Path, "iterdir", _boom_iterdir)
+    monkeypatch.setattr(os, "scandir", _boom_scan)
     assert cron_collect._latest_cron_output_file(real_out, "job1", stop_at=home) is None
     assert cron_collect._tail_latest_cron_output(real_out, 10, 1024, stop_at=home) == []
 
-    # Per-job iterdir OSError inside _tail_latest_cron_output
-    def _boom_job_iterdir(self: Path) -> Any:
+    # Per-job scan OSError inside _tail_latest_cron_output
+    def _boom_job_scan(self: Path) -> Any:
         if self == job_dir:
             raise OSError("unreadable job dir")
-        return orig_iterdir(self)
+        return original_scan(self)
 
-    monkeypatch.setattr(Path, "iterdir", _boom_job_iterdir)
+    monkeypatch.setattr(os, "scandir", _boom_job_scan)
     assert cron_collect._tail_latest_cron_output(real_out, 10, 1024, stop_at=home) == []
 
     # Marker vanish TOCTOU (FileNotFoundError after presence check)
@@ -533,17 +533,17 @@ def test_bdd_operations_helpers_cover_error_eviction_and_boundary_paths(
     outside = tmp_path / "outside"
     outside.mkdir()
 
-    # _count_delegation_live_logs and _read_delegation_live_manifests handle iterdir OSError
+    # _count_delegation_live_logs and _read_delegation_live_manifests handle directory scan errors
     live_root = home / "cache" / "delegation" / "live"
     live_root.mkdir(parents=True)
-    orig_iterdir = Path.iterdir
+    original_scan = os.scandir
 
     def _boom_live(self: Path) -> Any:
         if self == live_root:
             raise OSError("cannot list live")
-        return orig_iterdir(self)
+        return original_scan(self)
 
-    monkeypatch.setattr(Path, "iterdir", _boom_live)
+    monkeypatch.setattr(os, "scandir", _boom_live)
     assert ops_collect._count_delegation_live_logs(live_root, home) == 0
     assert ops_collect._read_delegation_live_manifests(live_root, home, now=100.0) == {
         "delegation_live_manifests": [],
@@ -552,7 +552,7 @@ def test_bdd_operations_helpers_cover_error_eviction_and_boundary_paths(
     }
     monkeypatch.undo()
 
-    # _read_process_receipts iterdir OSError, uncached path, unreadable cached hit, cache clear
+    # _read_process_receipts scan OSError, uncached path, unreadable cached hit, cache clear
     rec_dir = home / "logs" / "process-results"
     rec_dir.mkdir(parents=True)
     bad_rec = rec_dir / "proc_bad.json"
@@ -582,10 +582,10 @@ def test_bdd_operations_helpers_cover_error_eviction_and_boundary_paths(
     assert len(rcache) == 1
 
     monkeypatch.setattr(
-        Path,
-        "iterdir",
+        os,
+        "scandir",
         lambda self: (
-            (_ for _ in ()).throw(OSError("no perms")) if self == rec_dir else orig_iterdir(self)
+            (_ for _ in ()).throw(OSError("no perms")) if self == rec_dir else original_scan(self)
         ),
     )
     res_rec = ops_collect._read_process_receipts(rec_dir, home, now=20.0)

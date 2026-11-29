@@ -93,14 +93,14 @@ def test_cron_journal_failure_keeps_last_good_without_freezing_siblings(
                 outside.write_text(canary, encoding="utf-8")
                 cancel.symlink_to(outside)
             elif failure == "cancel_unreadable":
-                original_iterdir = Path.iterdir
+                original_scan = os.scandir
 
-                def fail_iterdir(path: Path):
+                def fail_scan(path: Path):
                     if path == cancels:
                         raise PermissionError("fixture directory read failed")
-                    return original_iterdir(path)
+                    return original_scan(path)
 
-                patch.setattr(Path, "iterdir", fail_iterdir)
+                patch.setattr(os, "scandir", fail_scan)
             else:
                 _record(hold, {"since": "malformed", "last": _NOW - 1})
             stale = collector.collect()

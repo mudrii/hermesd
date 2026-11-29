@@ -36,6 +36,7 @@ from hermesd.collect.common import (
     _age_seconds,
     _as_dict,
     _as_list,
+    _bounded_directory_paths,
     _coerce_bool,
     _coerce_finite_float_or_none,
     _coerce_float,
@@ -1050,7 +1051,7 @@ def _read_blocked_scripts(
             "blocked_script_names": [],
         }
     entries: list[tuple[float, str]] = []
-    for entry in sorted(islice(root.iterdir(), _BLOCKED_SCRIPT_SCAN_LIMIT)):
+    for entry in sorted(_bounded_directory_paths(root, _BLOCKED_SCRIPT_SCAN_LIMIT)):
         if entry.is_symlink() or not entry.is_file() or not _path_resolves_under(entry, home):
             continue
         entries.append((_mtime(entry) or 0.0, entry.name))
@@ -4059,7 +4060,7 @@ class Collector:
         # Bound the listing before sorting, like the config-backups scan: a
         # hostile directory must not be materialised whole, and one extra entry
         # is enough to know the scan was cut.
-        examined = list(islice(directory.iterdir(), _TERMINAL_SESSION_SCAN_LIMIT + 1))
+        examined = _bounded_directory_paths(directory, _TERMINAL_SESSION_SCAN_LIMIT + 1)
         truncated = len(examined) > _TERMINAL_SESSION_SCAN_LIMIT
         for entry in sorted(examined[:_TERMINAL_SESSION_SCAN_LIMIT], key=lambda path: path.name):
             if entry.name.startswith(".") or not entry.is_file():
@@ -4542,7 +4543,7 @@ class Collector:
             raise RuntimeError(f"unsafe config backups directory: {backups_dir.name}")
         # The directory scan is bounded before sorting: a hostile directory can
         # hold far more entries than the five-per-reason writer would leave.
-        examined = list(islice(backups_dir.iterdir(), _CONFIG_BACKUP_ENTRY_LIMIT + 1))
+        examined = _bounded_directory_paths(backups_dir, _CONFIG_BACKUP_ENTRY_LIMIT + 1)
         scan_truncated = len(examined) > _CONFIG_BACKUP_ENTRY_LIMIT
         entries = sorted(
             entry.name
@@ -5042,12 +5043,12 @@ class Collector:
             and not boards_dir.is_symlink()
             and _path_resolves_under(boards_dir, self._paths.root_home)
         ):
-            for board_dir in sorted(islice(boards_dir.iterdir(), _BOUNDED_SCAN_LIMIT)):
+            for board_dir in sorted(_bounded_directory_paths(boards_dir, _BOUNDED_SCAN_LIMIT)):
                 if not board_dir.is_dir() or board_dir.is_symlink():
                     continue
                 if board_dir.name == "_archived":
                     with contextlib.suppress(OSError):
-                        for child in islice(board_dir.iterdir(), _BOUNDED_SCAN_LIMIT):
+                        for child in _bounded_directory_paths(board_dir, _BOUNDED_SCAN_LIMIT):
                             if child.is_dir() and not child.is_symlink():
                                 archive = re.fullmatch(r"(.+)-[0-9]{9,}(?:-[0-9]+)?", child.name)
                                 archived_slugs.add(archive[1] if archive else child.name)
@@ -5412,10 +5413,15 @@ class Collector:
             return operations
         # Bounded like the sibling cache scans: the directory is untrusted and
         # listed every refresh.
+        try:
+            entries = _bounded_directory_paths(trace_dir, _BOUNDED_SCAN_LIMIT)
+        except PermissionError:
+            return operations
         traces = [
             path
-            for path in islice(trace_dir.glob("*.jsonl"), _BOUNDED_SCAN_LIMIT)
-            if path.is_file()
+            for path in entries
+            if path.name.endswith(".jsonl")
+            and path.is_file()
             and not path.is_symlink()
             and _path_resolves_under(path, self._paths.root_home)
         ]
@@ -6192,7 +6198,7 @@ class Collector:
         # escapes the Hermes home, matching the cron/checkpoint readers.
         newest_named = heapq.nlargest(
             _CURATOR_RUN_STAT_LIMIT,
-            islice(curator_dir.iterdir(), _CURATOR_RUN_LIST_LIMIT),
+            _bounded_directory_paths(curator_dir, _CURATOR_RUN_LIST_LIMIT),
             key=lambda p: p.name,
         )
         run_dirs = sorted(
@@ -6356,29 +6362,35 @@ class Collector:
 
     def _collect_pr_monitors(self) -> list[PRMonitorSummary]:
         base = self._paths.shared_path()
-        # The agent writes PR-monitor state under several naming families: flat
-        # hyphen/underscore files and per-repo files inside pr-monitor/pr_monitor
-        # subdirs. Read them all; sorted+dict-keyed paths keep the scan stable.
-        paths = sorted(
-            {
-                path
-                for pattern in (
-                    "pr-monitor-*.json",
-                    "pr_monitor_*.json",
-                    "pr-monitor/*.json",
-                    "pr_monitor/*.json",
-                    # hermes-agent >= 0.21 keeps PR-monitor state here, next to
-                    # a .bak and a .lock sibling that the *.json glob excludes.
-                    "cron/state/pr_monitor*.json",
-                )
-                for path in islice(base.glob(pattern), _BOUNDED_SCAN_LIMIT)
-                if path.is_file() and not path.is_symlink() and _path_resolves_under(path, base)
-            }
+        # Scan each Agent storage directory once, including the two flat
+        # naming families. Apply the visit limit before checking filenames.
+        locations = (
+            (base, ("pr-monitor-", "pr_monitor_")),
+            (base / "pr-monitor", ("",)),
+            (base / "pr_monitor", ("",)),
+            (base / "cron" / "state", ("pr_monitor",)),
         )
+        paths: list[Path] = []
+        for directory, prefixes in locations:
+            if not _path_resolves_under(directory, base):
+                continue
+            try:
+                entries = _bounded_directory_paths(directory, _BOUNDED_SCAN_LIMIT)
+            except (FileNotFoundError, NotADirectoryError, PermissionError):
+                continue
+            paths.extend(
+                path
+                for path in entries
+                if path.name.startswith(prefixes)
+                and path.name.endswith(".json")
+                and path.is_file()
+                and not path.is_symlink()
+                and _path_resolves_under(path, base)
+            )
         # Collapse the same repo (seen across families) to its newest state;
         # files without a repo stay distinct, keyed by filename.
         deduped: dict[str, PRMonitorSummary] = {}
-        for path in paths:
+        for path in sorted(paths):
             data = self._read_json_cached(path)
             if not data:
                 continue
@@ -6585,7 +6597,7 @@ class Collector:
             return []
 
         hooks: list[HookInfo] = []
-        for hook_dir in sorted(islice(hooks_dir.iterdir(), _BOUNDED_SCAN_LIMIT)):
+        for hook_dir in sorted(_bounded_directory_paths(hooks_dir, _BOUNDED_SCAN_LIMIT)):
             if not hook_dir.is_dir():
                 continue
             manifest_path = hook_dir / "HOOK.yaml"
@@ -6742,7 +6754,7 @@ class Collector:
         if _exists_strict(quarantine) and quarantine.is_dir():
             quarantined = sum(
                 1
-                for entry in islice(quarantine.iterdir(), _HUB_QUARANTINE_LIST_LIMIT)
+                for entry in _bounded_directory_paths(quarantine, _HUB_QUARANTINE_LIST_LIMIT)
                 if entry.is_dir() and not entry.is_symlink()
             )
         return current.model_copy(
@@ -6764,7 +6776,7 @@ class Collector:
         for path in (legacy, modern):
             if not _safe_or_absent_child_path(path, self._paths.profile_home):
                 raise RuntimeError(f"unsafe pairing directory: {path.name}")
-        if _exists_strict(legacy) and legacy.is_dir() and any(islice(legacy.iterdir(), 1)):
+        if _exists_strict(legacy) and legacy.is_dir() and _bounded_directory_paths(legacy, 1):
             return legacy
         return modern
 
@@ -6775,7 +6787,7 @@ class Collector:
             return current.model_copy(update={"pairing_platforms": []})
         files = {
             entry.name
-            for entry in islice(directory.iterdir(), _PAIRING_DIR_ENTRY_LIMIT)
+            for entry in _bounded_directory_paths(directory, _PAIRING_DIR_ENTRY_LIMIT)
             if entry.is_file() and not entry.is_symlink()
         }
         now = self._clock()
@@ -7036,7 +7048,7 @@ class Collector:
 
         def walk(scan: Path, prefix: str, depth: int) -> None:
             nonlocal truncated
-            entries = sorted(islice(scan.iterdir(), _PLUGIN_DIR_ENTRY_LIMIT + 1))
+            entries = sorted(_bounded_directory_paths(scan, _PLUGIN_DIR_ENTRY_LIMIT + 1))
             if len(entries) > _PLUGIN_DIR_ENTRY_LIMIT:
                 truncated = True
             for child in entries[:_PLUGIN_DIR_ENTRY_LIMIT]:
@@ -7292,7 +7304,7 @@ class Collector:
             self._checkpoint_v2_refs_cache = None
 
         # Legacy v1 per-workdir bare repos directly under checkpoints/<hash16>/
-        for repo_dir in sorted(islice(checkpoints_dir.iterdir(), _BOUNDED_SCAN_LIMIT)):
+        for repo_dir in sorted(_bounded_directory_paths(checkpoints_dir, _BOUNDED_SCAN_LIMIT)):
             if repo_dir.is_symlink() or not repo_dir.is_dir():
                 continue
             if repo_dir.name == "store" or repo_dir.name.startswith(("legacy-", ".")):
@@ -7326,7 +7338,7 @@ class Collector:
             and _path_resolves_under(projects_dir, store_dir)
         ):
             with contextlib.suppress(OSError):
-                for entry in sorted(islice(projects_dir.iterdir(), _BOUNDED_SCAN_LIMIT)):
+                for entry in sorted(_bounded_directory_paths(projects_dir, _BOUNDED_SCAN_LIMIT)):
                     if (
                         entry.suffix != ".json"
                         or entry.is_symlink()
@@ -7731,7 +7743,7 @@ class Collector:
         profiles_dir = self._paths.shared_path("profiles")
         if not _safe_child_path(profiles_dir, self._paths.root_home) or not profiles_dir.is_dir():
             return None
-        entries = sorted(islice(profiles_dir.iterdir(), _BOUNDED_SCAN_LIMIT + 1))
+        entries = sorted(_bounded_directory_paths(profiles_dir, _BOUNDED_SCAN_LIMIT + 1))
         directories = {
             entry.name: entry
             for entry in entries[:_BOUNDED_SCAN_LIMIT]
@@ -7746,7 +7758,9 @@ class Collector:
         if deleted_dir.is_symlink():
             raise RuntimeError("profile tombstone directory became unsafe")
         if _safe_child_path(deleted_dir, profiles_dir) and deleted_dir.is_dir():
-            names = {entry.name for entry in islice(deleted_dir.iterdir(), _BOUNDED_SCAN_LIMIT)}
+            names = {
+                entry.name for entry in _bounded_directory_paths(deleted_dir, _BOUNDED_SCAN_LIMIT)
+            }
             # Check every discovered dir's own tombstone even when the deleted
             # roster exceeded its scan limit.
             for name in sorted(names | directories.keys()):

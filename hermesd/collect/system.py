@@ -15,6 +15,7 @@ import sys
 import time
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
+from itertools import islice
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from typing import NamedTuple
@@ -338,16 +339,18 @@ def _git_ref_signature(repo_dir: Path) -> tuple[int, ...]:
     refs_dir = repo_dir / "refs"
     latest_ref = _mtime_ns(refs_dir)
     scanned = 0
-    with contextlib.suppress(OSError):
-        for root, dir_names, file_names in os.walk(refs_dir):
-            root_path = Path(root)
-            for name in (*dir_names, *file_names):
-                latest_ref = max(latest_ref, _mtime_ns(root_path / name))
+    pending = [refs_dir]
+    while pending and scanned < _GIT_REF_SCAN_LIMIT:
+        directory = pending.pop()
+        children: list[Path] = []
+        with contextlib.suppress(OSError), os.scandir(directory) as entries:
+            for entry in islice(entries, _GIT_REF_SCAN_LIMIT - scanned):
                 scanned += 1
-                if scanned >= _GIT_REF_SCAN_LIMIT:
-                    break
-            if scanned >= _GIT_REF_SCAN_LIMIT:
-                break
+                path = Path(entry.path)
+                latest_ref = max(latest_ref, _mtime_ns(path))
+                if entry.is_dir(follow_symlinks=False):
+                    children.append(path)
+        pending.extend(reversed(children))
     return (
         _mtime_ns(repo_dir / "HEAD"),
         _mtime_ns(repo_dir / "packed-refs"),

@@ -36,7 +36,6 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from itertools import islice
 from pathlib import Path
 from stat import S_ISREG
 from typing import Any
@@ -44,6 +43,7 @@ from typing import Any
 from hermesd.collect.common import (
     _age_seconds,
     _as_dict,
+    _bounded_directory_paths,
     _coerce_int,
     _exists_strict,
     _file_size,
@@ -93,8 +93,8 @@ def _read_db_recovery(db_path: Path, root: Path, *, now: float) -> DbRecoverySta
 
     ``root`` is the profile home: every matched entry is skipped when it is a
     symlink or resolves outside it, so a link swapped into the home cannot steer
-    a read. ``iterdir`` and ``stat`` errors propagate rather than reading as an
-    empty all-clear.
+    a read. Directory enumeration and ``stat`` errors propagate instead of
+    returning an empty all-clear.
     """
     parent = db_path.parent
     if not _exists_strict(parent):
@@ -119,7 +119,7 @@ def _read_db_recovery(db_path: Path, root: Path, *, now: float) -> DbRecoverySta
     maintenance_lock = False
     fts_rebuild_lock = False
     # Stat exact files directly so a busy home (>200 entries) never drops
-    # repair_ledger_present or lock flags due to the bounded iterdir() scan.
+    # repair_ledger_present or lock flags due to the bounded directory scan.
     ledger_candidate = parent / exact_names[0]
     if (
         not ledger_candidate.is_symlink()
@@ -162,7 +162,7 @@ def _read_db_recovery(db_path: Path, root: Path, *, now: float) -> DbRecoverySta
     abandoned_before = now - _PRE_UPDATE_ABANDONED_SECONDS
     truncated = False
 
-    for index, entry in enumerate(islice(parent.iterdir(), _RECOVERY_SCAN_LIMIT + 1)):
+    for index, entry in enumerate(_bounded_directory_paths(parent, _RECOVERY_SCAN_LIMIT + 1)):
         if index == _RECOVERY_SCAN_LIMIT:
             truncated = True
             break

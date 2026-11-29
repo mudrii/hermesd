@@ -23,6 +23,7 @@ from hermesd.collect.common import (
     _age_seconds,
     _as_dict,
     _as_list,
+    _bounded_directory_paths,
     _coerce_bool,
     _coerce_float,
     _coerce_int,
@@ -486,25 +487,29 @@ def _count_delegation_live_logs(live_root: Path, home: Path) -> int:
     count = 0
     scanned = 0
     try:
-        run_dirs = list(islice(live_root.iterdir(), _BOUNDED_SCAN_LIMIT))
+        with os.scandir(live_root) as runs:
+            for run in islice(runs, _BOUNDED_SCAN_LIMIT):
+                scanned += 1
+                run_dir = Path(run.path)
+                with contextlib.suppress(OSError):
+                    if (
+                        scanned < _BOUNDED_SCAN_LIMIT
+                        and run.is_dir(follow_symlinks=False)
+                        and _path_resolves_under(run_dir, home)
+                    ):
+                        for entry in _bounded_directory_paths(
+                            run_dir, _BOUNDED_SCAN_LIMIT - scanned
+                        ):
+                            scanned += 1
+                            if not (entry.name.startswith("task-") and entry.name.endswith(".log")):
+                                continue
+                            if entry.is_symlink() or not entry.is_file():
+                                continue
+                            count += 1
+                if scanned >= _BOUNDED_SCAN_LIMIT:
+                    break
     except OSError:
         return 0
-    for run_dir in run_dirs:
-        scanned += 1
-        with contextlib.suppress(OSError):
-            if run_dir.is_symlink() or not run_dir.is_dir():
-                continue
-            if not _path_resolves_under(run_dir, home):
-                continue
-            for entry in islice(run_dir.iterdir(), max(0, _BOUNDED_SCAN_LIMIT - scanned)):
-                scanned += 1
-                if not (entry.name.startswith("task-") and entry.name.endswith(".log")):
-                    continue
-                if entry.is_symlink() or not entry.is_file():
-                    continue
-                count += 1
-        if scanned >= _BOUNDED_SCAN_LIMIT:
-            break
     return count
 
 
@@ -590,7 +595,7 @@ def _read_delegation_live_manifests(
     candidates: list[tuple[float, Path]] = []
     count = 0
     try:
-        run_dirs = list(islice(live_root.iterdir(), _BOUNDED_SCAN_LIMIT))
+        run_dirs = _bounded_directory_paths(live_root, _BOUNDED_SCAN_LIMIT)
     except OSError:
         return empty
     for run_dir in run_dirs:
@@ -732,7 +737,7 @@ def _read_process_receipts(
     count = 0
     newest: float | None = None
     try:
-        entries = list(islice(receipts_dir.iterdir(), _BOUNDED_SCAN_LIMIT))
+        entries = _bounded_directory_paths(receipts_dir, _BOUNDED_SCAN_LIMIT)
     except OSError:
         entries = []
     for path in entries:
@@ -1118,7 +1123,7 @@ def _read_state_snapshots(
     loose: dict[str, tuple[int, float | None]] = {}
     walk_budget = 16
     if _safe_child_path(root, home) and root.is_dir():
-        for entry in islice(root.iterdir(), _BOUNDED_SCAN_LIMIT):
+        for entry in _bounded_directory_paths(root, _BOUNDED_SCAN_LIMIT):
             if entry.is_symlink() or not _path_resolves_under(entry, home):
                 continue
             if entry.is_dir():
@@ -1451,13 +1456,13 @@ def _read_pending_actions(
     subsystems: list[PendingActionSubsystem] = []
     if not _safe_child_path(pending_root, home) or not pending_root.is_dir():
         return {"pending_actions": [], "pending_action_total": 0}
-    for directory in sorted(islice(pending_root.iterdir(), _MAX_PENDING_SUBSYSTEMS)):
+    for directory in sorted(_bounded_directory_paths(pending_root, _MAX_PENDING_SUBSYSTEMS)):
         # The root is confined above, so a non-symlinked child dir stays under it.
         if directory.is_symlink() or not directory.is_dir():
             continue
         count = unreadable = 0
         oldest: float | None = None
-        for record in islice(directory.iterdir(), _BOUNDED_SCAN_LIMIT):
+        for record in _bounded_directory_paths(directory, _BOUNDED_SCAN_LIMIT):
             if record.suffix != ".json":
                 continue
             if record.is_symlink() or not record.is_file():
@@ -1672,7 +1677,7 @@ def _read_databases(
         )
     boards = root_home / "kanban" / "boards"
     if _safe_child_path(boards, root_home) and boards.is_dir():
-        for board in sorted(islice(boards.iterdir(), _BOUNDED_SCAN_LIMIT)):
+        for board in sorted(_bounded_directory_paths(boards, _BOUNDED_SCAN_LIMIT)):
             if board.is_symlink() or not board.is_dir():
                 continue
             candidates.append(
@@ -1789,7 +1794,7 @@ def _read_disk_usage(
             and gc_marker.is_file()
         )
         with contextlib.suppress(OSError):
-            for entry in sorted(islice(checkpoints_dir.iterdir(), _BOUNDED_SCAN_LIMIT)):
+            for entry in sorted(_bounded_directory_paths(checkpoints_dir, _BOUNDED_SCAN_LIMIT)):
                 if (
                     entry.name.startswith("legacy-")
                     and not entry.is_symlink()
@@ -1810,7 +1815,7 @@ def _read_disk_usage(
     )
     hogs: list[CacheDirUsage] = []
     if _safe_child_path(cache_dir, profile_home) and cache_dir.is_dir():
-        for entry in sorted(islice(cache_dir.iterdir(), _MAX_CACHE_DIRS)):
+        for entry in sorted(_bounded_directory_paths(cache_dir, _MAX_CACHE_DIRS)):
             if entry.is_symlink() or not entry.is_dir():
                 continue
             if entry.name != "scratch" and entry.name in _PRUNED_CACHE_DIRS:

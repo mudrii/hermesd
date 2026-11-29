@@ -7,7 +7,6 @@ import math
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
-from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +16,7 @@ from hermesd.collect.common import (
     _EXCERPT_MAX_CHARS,
     _as_dict,
     _as_list,
+    _bounded_directory_paths,
     _coerce_bool,
     _coerce_int,
     _exists_strict,
@@ -363,7 +363,7 @@ def _learned_skill_names(skills_dir: Path) -> list[str]:
         return []
     return [
         skill_dir.name
-        for skill_dir in sorted(islice(learned_dir.iterdir(), _LEARNED_SKILL_SCAN_LIMIT))
+        for skill_dir in sorted(_bounded_directory_paths(learned_dir, _LEARNED_SKILL_SCAN_LIMIT))
         if skill_dir.is_dir() and not skill_dir.is_symlink()
     ]
 

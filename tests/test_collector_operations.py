@@ -1921,14 +1921,14 @@ def test_state_snapshot_failure_preserves_latest_count_and_fresh_operations(
         if fail_at_reader:
             monkeypatch.setattr(collector_module, "_read_state_snapshots", fail_scan)
         else:
-            original = Path.iterdir
+            original = os.scandir
 
             def fail_directory(path):
                 if path == sample_state_snapshots:
                     raise OSError("temporary snapshot directory failure")
                 return original(path)
 
-            monkeypatch.setattr(Path, "iterdir", fail_directory)
+            monkeypatch.setattr(os, "scandir", fail_directory)
         after = c.collect()
         assert "state_snapshots" in after.health.failed_sources
         assert after.operations.snapshot_count == before.operations.snapshot_count

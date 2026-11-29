@@ -57,6 +57,12 @@ def _directory_entries(
             yield scanned
 
 
+def _bounded_directory_paths(path: Path, limit: int) -> list[Path]:
+    """Read only the requested prefix of a directory before filtering or sorting."""
+    with _directory_entries(path) as entries:
+        return [path / entry.name for entry in islice(entries, limit)]
+
+
 @contextlib.contextmanager
 def _shared_directory_entries(
     path: Path, limit: int

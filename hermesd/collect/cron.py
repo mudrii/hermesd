@@ -12,7 +12,6 @@ import sqlite3
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
-from itertools import islice
 from pathlib import Path, PurePath
 from stat import S_ISDIR, S_ISREG
 from typing import Any
@@ -22,6 +21,7 @@ from hermesd.collect.common import (
     _MAX_TEXT_READ_BYTES,
     _age_seconds,
     _as_dict,
+    _bounded_directory_paths,
     _coerce_bool,
     _coerce_float,
     _coerce_int,
@@ -161,7 +161,7 @@ def _newest_named_outputs(job_output_dir: Path) -> list[Path]:
     try:
         return heapq.nlargest(
             _CRON_OUTPUT_STAT_LIMIT,
-            islice(job_output_dir.iterdir(), _CRON_OUTPUT_LIST_LIMIT),
+            _bounded_directory_paths(job_output_dir, _CRON_OUTPUT_LIST_LIMIT),
             key=lambda path: path.name,
         )
     except OSError:
@@ -210,7 +210,7 @@ def _tail_latest_cron_output(
     latest_file: Path | None = None
     latest_mtime = 0.0
     try:
-        job_dirs = list(islice(output_root.iterdir(), _CRON_OUTPUT_LIST_LIMIT))
+        job_dirs = _bounded_directory_paths(output_root, _CRON_OUTPUT_LIST_LIMIT)
     except OSError:
         return []
     for job_dir in job_dirs:
@@ -257,7 +257,7 @@ def _cron_suggestion_count(cron_dir: Path) -> int:
             with contextlib.suppress(OSError):
                 total += sum(
                     1
-                    for child in islice(path.iterdir(), 500)
+                    for child in _bounded_directory_paths(path, 500)
                     if not child.is_symlink()
                     and child.is_file()
                     and child.suffix.lower() in {".json", ".yaml", ".yml", ".md"}
@@ -1496,7 +1496,7 @@ def _read_cron_bot_chat(
     inode), and is rewritten to the files seen this scan. The caller confines
     ``root_dir``; a listing error propagates so the source keeps its last-good.
     """
-    entries = list(islice(root_dir.iterdir(), _BOT_CHAT_SCAN_LIMIT + 1))
+    entries = _bounded_directory_paths(root_dir, _BOT_CHAT_SCAN_LIMIT + 1)
     truncated = len(entries) > _BOT_CHAT_SCAN_LIMIT
     counts: dict[str, int] = {}
     unsettled_count = 0
@@ -1713,7 +1713,7 @@ def _cron_journal_entries(directory: Path, suffix: str) -> Iterator[Path]:
     with contextlib.suppress(FileNotFoundError):
         if not S_ISDIR(directory.lstat().st_mode):
             raise RuntimeError("cron journal path is not a directory")
-        for entry in islice(directory.iterdir(), _CRON_DEPTH_SCAN_LIMIT):
+        for entry in _bounded_directory_paths(directory, _CRON_DEPTH_SCAN_LIMIT):
             if entry.name.startswith(".") or entry.suffix != suffix:
                 continue
             if not _safe_child_path(entry, directory):

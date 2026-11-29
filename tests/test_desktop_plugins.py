@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -167,16 +168,16 @@ def test_desktop_read_failure_keeps_last_good_inventory_and_has_own_health_sourc
     _write_desktop_plugin(hermes_home, "weather")
     desktop_root = hermes_home / "desktop-plugins"
     collector = Collector(hermes_home)
-    original_iterdir = Path.iterdir
+    original_scan = os.scandir
     try:
         first = collector.collect()
 
         def fail_desktop_root(path: Path):
             if path == desktop_root:
                 raise PermissionError("desktop inventory temporarily unreadable")
-            return original_iterdir(path)
+            return original_scan(path)
 
-        monkeypatch.setattr(Path, "iterdir", fail_desktop_root)
+        monkeypatch.setattr(os, "scandir", fail_desktop_root)
         second = collector.collect()
     finally:
         collector.close()
