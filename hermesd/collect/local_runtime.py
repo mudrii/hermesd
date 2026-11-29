@@ -20,6 +20,7 @@ from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
 from hermesd.collect.common import (
+    _MAX_TEXT_READ_BYTES,
     _age_seconds,
     _as_dict,
     _coerce_float,
@@ -27,11 +28,11 @@ from hermesd.collect.common import (
     _coerce_pid,
     _excerpt,
     _exists_strict,
+    _open_regular_file,
     _optional_epoch,
     _path_resolves_under,
     _printable_capped,
     _read_text_capped,
-    _read_text_capped_strict,
     _safe_capped_file,
     _safe_child_path,
 )
@@ -156,16 +157,116 @@ def _server_port(base_url: object, legacy_port: object) -> int:
     return port if 0 < port <= 65535 else 0
 
 
+def _read_runtime_artifact(
+    path: Path, root: Path, description: str
+) -> JsonMapping | list[object] | None:
+    """Read bounded JSON ephemerally and distinguish absence from failure."""
+    if not _safe_child_path(path, root):
+        raise OSError(f"{description} path is unsafe")
+    try:
+        with _open_regular_file(path) as handle:
+            raw = handle.read(_MAX_TEXT_READ_BYTES + 1)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise OSError(f"{description} is unreadable") from None
+    if len(raw) > _MAX_TEXT_READ_BYTES:
+        raise ValueError(f"{description} exceeds the read limit")
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (ValueError, RecursionError):
+        raise ValueError(f"{description} is malformed") from None
+    if not isinstance(data, (dict, list)):
+        raise ValueError(f"{description} has an invalid shape")
+    return data
+
+
+def _read_local_runtime_server(
+    root_home: Path,
+    *,
+    pid_exists: Callable[[int], bool],
+    process_start_times: Callable[[Sequence[int]], dict[int, float]],
+) -> dict[str, Any]:
+    path = root_home / "runtimes" / "llamacpp" / "server.json"
+    record = _read_runtime_artifact(path, root_home, "Local runtime server record")
+    if record is None:
+        return {}
+    if not isinstance(record, dict):
+        raise ValueError("Local runtime server record is not a JSON object")
+
+    pid = _coerce_pid(record.get("pid"))
+    base_url = record.get("base_url")
+    port = _server_port(base_url, record.get("port"))
+    if not pid and not port:
+        raise ValueError("Local runtime server record has no endpoint or PID")
+
+    identity = WorkerIdentity.NONE
+    if pid > 0 and pid_exists(pid):
+        birth = _fingerprint_start_epoch(str(record.get("start_time") or ""))
+        if birth is None:
+            birth = _optional_epoch(record.get("create_time"))
+        observed = process_start_times((pid,)) if birth is not None else {}
+        identity = _worker_identity(pid, birth, observed, pid_exists)
+    elif pid > 0:
+        identity = WorkerIdentity.DEAD
+    return {
+        "server_pid": pid,
+        "server_port": port,
+        "server_identity": identity,
+        "server_running": identity is WorkerIdentity.LIVE,
+        "server_base_url": _redact_url_capped(base_url, 200),
+    }
+
+
+def _read_package_facts(root_home: Path) -> dict[str, Any]:
+    facts = _read_runtime_artifact(root_home / "tools" / "facts.json", root_home, "Tool facts")
+    if facts is not None and not isinstance(facts, dict):
+        raise ValueError("Tool facts are not a JSON object")
+    packages = facts or {}
+    if "schema" in packages or "packages" in packages:
+        nested = packages.get("packages")
+        if not isinstance(nested, dict):
+            raise ValueError("Tool facts contain no package mapping")
+        packages = nested
+    corrupt_path = root_home / "tools" / "facts.corrupt"
+    return {
+        "tools_facts_present": facts is not None,
+        "tools_facts_count": len(packages),
+        "tools_facts_corrupt": _safe_child_path(corrupt_path, root_home)
+        and _exists_strict(corrupt_path),
+    }
+
+
+def _read_pending_pastes(profile_home: Path, *, now: float) -> dict[str, int]:
+    path = profile_home / "pastes" / "pending.json"
+    data = _read_runtime_artifact(path, profile_home, "Pending paste journal")
+    if data is None:
+        return {}
+    if isinstance(data, list):
+        pending = [
+            entry
+            for entry in data
+            if isinstance(entry, dict) and {"url", "expire_at"} <= entry.keys()
+        ]
+    else:
+        pending = [entry for entry in data.values() if isinstance(entry, dict)]
+    expired = 0
+    for item in pending:
+        raw_expiry = item["expire_at"] if "expire_at" in item else item.get("expires_at")
+        expiry = _coerce_float(raw_expiry)
+        if 0 < expiry <= now:
+            expired += 1
+    return {"pastes_pending_count": len(pending), "pastes_expired_pending_count": expired}
+
+
 def _read_local_runtime(
     root_home: Path,
     *,
     cfg: Mapping[str, Any],
-    pid_exists: Callable[[int], bool],
-    process_start_times: Callable[[Sequence[int]], dict[int, float]],
     read_json: Callable[[Path], JsonMapping],
     inventory: GGUFInventory,
 ) -> LocalRuntimeState:
-    """Read ROOT ``runtimes/llamacpp/`` + ``local_runtime.*`` config."""
+    """Read root runtime presets, model inventory, and configuration."""
     lr_cfg = _as_dict(cfg.get("local_runtime"))
     cfg_enabled = lr_cfg.get("enabled") is True
     cfg_models_max = max(0, _coerce_int(lr_cfg.get("models_max")))
@@ -175,35 +276,9 @@ def _read_local_runtime(
     if not dir_ok and not cfg_enabled and not cfg_models_max and not any(inventory):
         return LocalRuntimeState()
 
-    server_identity = WorkerIdentity.NONE
-    server_pid = 0
-    server_port = 0
-    server_base_url = ""
     presets: list[LocalRuntimePresetDecision] = []
     window_override_count = 0
     if dir_ok:
-        server_path = rt_dir / "server.json"
-        if _safe_capped_file(server_path, root_home) and _exists_strict(server_path):
-            # Parse directly (never via LastGoodFileCache) so api_key is dropped immediately.
-            raw_srv: dict[str, Any] = {}
-            with contextlib.suppress(json.JSONDecodeError, ValueError, RecursionError):
-                loaded = json.loads(_read_text_capped(server_path, root_home).lstrip("\ufeff"))
-                if isinstance(loaded, dict):
-                    raw_srv = loaded
-            server_pid = _coerce_pid(raw_srv.get("pid"))
-            native_birth = raw_srv.get("start_time")
-            recorded_birth = _fingerprint_start_epoch(str(native_birth or ""))
-            if recorded_birth is None:
-                recorded_birth = _optional_epoch(raw_srv.get("create_time"))
-            if server_pid > 0 and pid_exists(server_pid):
-                observed = process_start_times((server_pid,)) if recorded_birth else {}
-                server_identity = _worker_identity(server_pid, recorded_birth, observed, pid_exists)
-            elif server_pid > 0:
-                server_identity = WorkerIdentity.DEAD
-            base_url = raw_srv.get("base_url")
-            server_port = _server_port(base_url, raw_srv.get("port"))
-            server_base_url = _redact_url_capped(base_url, 200)
-
         presets_path = rt_dir / "presets.ini"
         if _safe_capped_file(presets_path, root_home) and _exists_strict(presets_path):
             text = _read_text_capped(presets_path, root_home)
@@ -229,21 +304,10 @@ def _read_local_runtime(
             window_override_count = len(read_json(overrides_path))
 
     present = bool(
-        cfg_enabled
-        or cfg_models_max
-        or server_pid
-        or server_port
-        or presets
-        or window_override_count
-        or any(inventory)
+        cfg_enabled or cfg_models_max or presets or window_override_count or any(inventory)
     )
     return LocalRuntimeState(
         present=present,
-        server_running=server_identity is WorkerIdentity.LIVE,
-        server_identity=server_identity,
-        server_pid=server_pid,
-        server_port=server_port,
-        server_base_url=server_base_url,
         presets=presets,
         spilled_model_count=sum(1 for p in presets if p.spilled),
         refused_model_count=sum(1 for p in presets if p.refusal),
@@ -271,16 +335,6 @@ def _read_package_manager(
     def walk(directory: Path) -> tuple[int, bool]:
         snapshot = _cached_tree_bytes(directory, now=now, cache=tree_cache, budget=budget)
         return (0, True) if snapshot is None else snapshot[:2]
-
-    facts_path = root_home / "tools" / "facts.json"
-    facts_present = _safe_capped_file(facts_path, root_home) and _exists_strict(facts_path)
-    facts = read_json(facts_path) if facts_present else {}
-    packages = (
-        _as_dict(facts.get("packages")) if "schema" in facts or "packages" in facts else facts
-    )
-    facts_count = len(packages)
-    corrupt_path = root_home / "tools" / "facts.corrupt"
-    facts_corrupt = _safe_child_path(corrupt_path, root_home) and _exists_strict(corrupt_path)
 
     install_count = 0
     env_count = 0
@@ -345,8 +399,6 @@ def _read_package_manager(
 
     pastes_count = 0
     pastes_bytes = 0
-    pastes_pending = 0
-    pastes_expired = 0
     pastes_dir = profile_home / "pastes"
     if _safe_child_path(pastes_dir, profile_home) and pastes_dir.is_dir():
         with contextlib.suppress(OSError), os.scandir(pastes_dir) as entries:
@@ -362,29 +414,6 @@ def _read_package_manager(
                 with contextlib.suppress(OSError):
                     pastes_bytes += entry.stat(follow_symlinks=False).st_size
                     pastes_count += 1
-        pending_path = pastes_dir / "pending.json"
-        if _safe_capped_file(pending_path, profile_home) and _exists_strict(pending_path):
-            # Pending records contain deletion URLs. Keep only the aggregate.
-            pdata = json.loads(
-                _read_text_capped_strict(pending_path, profile_home).lstrip("\ufeff")
-            )
-            if isinstance(pdata, list):
-                pending_entries = [
-                    entry
-                    for entry in pdata
-                    if isinstance(entry, dict) and {"url", "expire_at"} <= entry.keys()
-                ]
-            elif isinstance(pdata, dict):
-                pending_entries = [entry for entry in pdata.values() if isinstance(entry, dict)]
-            else:
-                raise ValueError("invalid pending paste journal")
-            pastes_pending = len(pending_entries)
-            for item in pending_entries:
-                raw_expiry = item["expire_at"] if "expire_at" in item else item.get("expires_at")
-                exp = _coerce_float(raw_expiry)
-                if exp > 0 and exp <= now:
-                    pastes_expired += 1
-
     prune_stuck_path = profile_home / "cache" / "scratch" / ".prune_stuck.json"
     prune_stuck = False
     prune_stuck_age: float | None = None
@@ -418,22 +447,16 @@ def _read_package_manager(
                     inc_backups += 1
 
     present = bool(
-        facts_present
-        or facts_corrupt
-        or install_count
+        install_count
         or partials_files
         or sandboxes_backends
         or pastes_count
-        or pastes_pending
         or prune_stuck
         or inc_backups
         or inventory_truncated
     )
     return PackageManagerState(
         present=present,
-        tools_facts_present=facts_present,
-        tools_facts_count=facts_count,
-        tools_facts_corrupt=facts_corrupt,
         install_count=install_count,
         env_count=env_count,
         env_total_bytes=env_bytes,
@@ -445,8 +468,6 @@ def _read_package_manager(
         sandboxes_backend_count=sandboxes_backends,
         pastes_count=pastes_count,
         pastes_bytes=pastes_bytes,
-        pastes_pending_count=pastes_pending,
-        pastes_expired_pending_count=pastes_expired,
         scratch_prune_stuck=prune_stuck,
         scratch_prune_stuck_age_seconds=prune_stuck_age,
         incomplete_backup_count=inc_backups,

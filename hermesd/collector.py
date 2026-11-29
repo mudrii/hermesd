@@ -222,7 +222,10 @@ from hermesd.collect.local_runtime import (
     GGUFInventory,
     GGUFInventoryCache,
     _read_local_runtime,
+    _read_local_runtime_server,
+    _read_package_facts,
     _read_package_manager,
+    _read_pending_pastes,
 )
 from hermesd.collect.logs import (
     _ERROR_LOG_TAIL_LINES,
@@ -602,7 +605,16 @@ _BOT_LIVE_DELIVERY_FIELDS = (
     "live_delivery_failed_count",
 )
 _LOCAL_RUNTIME_FIELDS = ("local_runtime",)
+_LOCAL_RUNTIME_SERVER_FIELDS = (
+    "server_pid",
+    "server_port",
+    "server_identity",
+    "server_running",
+    "server_base_url",
+)
 _PACKAGE_MANAGER_FIELDS = ("package_manager",)
+_PACKAGE_FACT_FIELDS = ("tools_facts_present", "tools_facts_count", "tools_facts_corrupt")
+_PENDING_PASTE_FIELDS = ("pastes_pending_count", "pastes_expired_pending_count")
 _INVENTORY_ENTRIES_PER_REFRESH = 12000
 _INSTALLED_GIT_PROBE_TTL_SECONDS = 15.0
 # skills/.hub — the fields the `skills_hub` source owns on SkillsMemory.
@@ -1920,11 +1932,47 @@ class Collector:
             ),
             _SourceSpec(
                 "operations",
+                "local_runtime_server",
+                lambda: self._with_local_runtime_server(results["operations"]),
+                lambda: results["operations"],
+                fallback=lambda: self._last_runtime_package_fields(
+                    "local_runtime_server",
+                    results["operations"],
+                    "local_runtime",
+                    _LOCAL_RUNTIME_SERVER_FIELDS,
+                ),
+            ),
+            _SourceSpec(
+                "operations",
                 "package_manager",
                 lambda: self._with_package_manager(results["operations"]),
                 lambda: results["operations"],
                 fallback=lambda: self._last_source_fields(
                     "package_manager", results["operations"], _PACKAGE_MANAGER_FIELDS
+                ),
+            ),
+            _SourceSpec(
+                "operations",
+                "package_manager_facts",
+                lambda: self._with_package_facts(results["operations"]),
+                lambda: results["operations"],
+                fallback=lambda: self._last_runtime_package_fields(
+                    "package_manager_facts",
+                    results["operations"],
+                    "package_manager",
+                    _PACKAGE_FACT_FIELDS,
+                ),
+            ),
+            _SourceSpec(
+                "operations",
+                "pending_pastes",
+                lambda: self._with_pending_pastes(results["operations"]),
+                lambda: results["operations"],
+                fallback=lambda: self._last_runtime_package_fields(
+                    "pending_pastes",
+                    results["operations"],
+                    "package_manager",
+                    _PENDING_PASTE_FIELDS,
                 ),
             ),
             # Eighth writer of `operations`: the live delegation manifests are a
@@ -5716,13 +5764,19 @@ class Collector:
                 "local_runtime": _read_local_runtime(
                     self._paths.shared_path(),
                     cfg=self._read_yaml_cached(),
-                    pid_exists=self._pid_exists,
-                    process_start_times=self._process_start_times,
                     read_json=self._read_json_cached,
                     inventory=self._gguf_inventory(),
                 )
             }
         )
+
+    def _with_local_runtime_server(self, operations: OperationsState) -> OperationsState:
+        fields = _read_local_runtime_server(
+            self._paths.shared_path(),
+            pid_exists=self._pid_exists,
+            process_start_times=self._process_start_times,
+        )
+        return self._overlay_runtime_package_fields(operations, "local_runtime", fields)
 
     def _with_package_manager(self, operations: OperationsState) -> OperationsState:
         """Read root package and backup inventory, and profile sandbox, paste and scratch state."""
@@ -5738,6 +5792,40 @@ class Collector:
                 )
             }
         )
+
+    def _with_package_facts(self, operations: OperationsState) -> OperationsState:
+        fields = _read_package_facts(self._paths.shared_path())
+        return self._overlay_runtime_package_fields(operations, "package_manager", fields)
+
+    def _with_pending_pastes(self, operations: OperationsState) -> OperationsState:
+        fields = _read_pending_pastes(self._paths.profile_path(), now=self._clock())
+        return self._overlay_runtime_package_fields(operations, "package_manager", fields)
+
+    @staticmethod
+    def _overlay_runtime_package_fields(
+        operations: OperationsState,
+        component: Literal["local_runtime", "package_manager"],
+        fields: Mapping[str, Any],
+    ) -> OperationsState:
+        if not fields:
+            return operations
+        current = getattr(operations, component)
+        updates = {**fields, "present": current.present or any(fields.values())}
+        return operations.model_copy(update={component: current.model_copy(update=updates)})
+
+    def _last_runtime_package_fields(
+        self,
+        source_name: str,
+        operations: OperationsState,
+        component: Literal["local_runtime", "package_manager"],
+        field_names: tuple[str, ...],
+    ) -> OperationsState:
+        previous: OperationsState | None = self._last_good_by_source.get(source_name)
+        if previous is None:
+            return operations
+        last = getattr(previous, component)
+        fields = {name: getattr(last, name) for name in field_names}
+        return self._overlay_runtime_package_fields(operations, component, fields)
 
     def _collect_curator(self) -> CuratorRun:
         # Read the scheduler state and curator config once for the whole pass;
