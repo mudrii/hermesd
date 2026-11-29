@@ -128,9 +128,13 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     active_count, total_msgs, total_tc, recovering = _compact_session_totals(
         state.sessions, state.collected_at
     )
-    lines = Text()
+    lines = Text(no_wrap=True, overflow="ellipsis")
     lines.append(f"  {active_count} active", style=f"bold {theme.ui_ok}")
     lines.append(f" / {len(state.sessions)} total", style=theme.banner_dim)
+    if overloaded := sum(session.compression_overload_streak > 0 for session in state.sessions):
+        lines.append(f"  ⚠ {overloaded} compression overload", style=theme.ui_warn)
+    if yolo := sum(session.yolo_mode for session in state.sessions):
+        lines.append(f"  {yolo} /yolo", style=theme.ui_warn)
     if state.active_surface_count > 0:
         # The registry count is entries, not running turns: only an identity check
         # makes a surface live, and an unverifiable one is reported as such.
@@ -191,7 +195,9 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     auth = coord.authority
     if auth.present:
         if auth.admissions_queued:
-            lines.append(f"  {auth.admissions_queued} queued", style=theme.ui_accent)
+            lines.append(f"  {auth.admissions_queued} turns queued", style=theme.ui_accent)
+        if auth.admissions_unknown:
+            lines.append(f"  ⚠ {auth.admissions_unknown} unknown turns", style=theme.ui_warn)
         if auth.workers_unknown:
             lines.append(f"  ⚠ {auth.workers_unknown} worker unknown", style=theme.ui_warn)
         if auth.subagent_pinned_count:
@@ -961,6 +967,13 @@ def _prompt_cache_table(sessions: list[SessionInfo], theme: Theme, *, now: float
             tier if tier in _PROMPT_CACHE_TIERS else "—",
             _prompt_cache_deadline_label(session, status, now),
         )
+    notes = []
+    if len(rows) > _DETAIL_MAX_PROMPT_CACHE_ROWS:
+        notes.append(f"(+{len(rows) - _DETAIL_MAX_PROMPT_CACHE_ROWS} more)")
+    if len(sessions) > _DETAIL_MAX_SESSION_ROWS:
+        notes.append(f"first {_DETAIL_MAX_SESSION_ROWS} sessions checked")
+    if notes:
+        table.caption = " · ".join(notes)
     return table
 
 
@@ -1242,8 +1255,18 @@ def _authority_section(coord: SessionCoordinationState, theme: Theme) -> Table:
     if auth.runtime_epoch or auth.instance_id:
         inst = f" ({escape(auth.instance_id)})" if auth.instance_id else ""
         table.add_row("Authority", f"epoch {auth.runtime_epoch}{inst}")
-    if auth.admissions_by_status or auth.admissions_by_intent or auth.admissions_by_outcome:
+    if (
+        auth.admissions_by_status
+        or auth.admissions_by_intent
+        or auth.admissions_by_outcome
+        or auth.admissions_started
+        or auth.admissions_unknown
+    ):
         parts = [f"{k} {v}" for k, v in sorted(auth.admissions_by_status.items())]
+        if auth.admissions_started and "started" not in auth.admissions_by_status:
+            parts.append(f"{auth.admissions_started} started")
+        if auth.admissions_unknown:
+            parts.append(f"{auth.admissions_unknown} unknown")
         if auth.admissions_by_intent:
             intents = ", ".join(f"{k}:{v}" for k, v in sorted(auth.admissions_by_intent.items()))
             parts.append(f"intents [{intents}]")
@@ -1274,6 +1297,8 @@ def _authority_section(coord: SessionCoordinationState, theme: Theme) -> Table:
             sparts.append(f"{auth.subagent_pinned_count} pinned")
         if auth.subagent_expired_count:
             sparts.append(f"{auth.subagent_expired_count} expired")
+        if auth.subagent_by_state:
+            sparts.extend(f"{count} {key}" for key, count in sorted(auth.subagent_by_state.items()))
         if auth.subagent_live_owner_count or auth.subagent_dead_owner_count:
             sparts.append(
                 f"owners {auth.subagent_live_owner_count} live / {auth.subagent_dead_owner_count} dead"

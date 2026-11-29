@@ -27,6 +27,8 @@ def render_tools(state: DashboardState, theme: Theme, detail: bool = False) -> P
 
 def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     lines = Text()
+    if state.operations.package_manager.tools_facts_corrupt:
+        lines.append("  ⚠ tool facts corrupt\n", style=theme.ui_warn)
     lines.append(f"  {state.available_tools} available", style=theme.banner_text)
     lines.append(f"  {state.total_tool_calls} calls\n", style=theme.ui_accent)
     lines.append("  Background: ", style=theme.ui_label)
@@ -229,12 +231,14 @@ def _checkpoints_section(state: DashboardState, theme: Theme) -> list[Renderable
     checkpoint_table = Table(box=None, show_header=True, padding=(0, 1))
     checkpoint_table.add_column("Workdir", style=theme.ui_label, min_width=16)
     checkpoint_table.add_column("Commits", justify="right", style=theme.ui_accent, min_width=7)
+    checkpoint_table.add_column("Store", style=theme.banner_dim)
     checkpoint_table.add_column("Latest", style=theme.banner_text, ratio=1)
     checkpoint_table.add_column("When", style=theme.banner_dim, min_width=8)
     for checkpoint in state.checkpoints:
         checkpoint_table.add_row(
             escape(checkpoint.workdir_name or checkpoint.repo_id),
             str(checkpoint.commit_count),
+            f"v{checkpoint.storage_version}" if checkpoint.storage_version else "—",
             escape(checkpoint.last_reason) if checkpoint.last_reason else "—",
             _started_label(checkpoint.last_checkpoint_at or 0.0),
         )

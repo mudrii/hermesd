@@ -35,7 +35,19 @@ def render_overview(state: DashboardState, theme: Theme, detail: bool = False) -
 
 def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     sm = state.skills_memory
+    integrations = state.integrations
     lines = Text()
+    alerts = [
+        label
+        for enabled, label in (
+            (integrations.telegram_flood_active_count, "Telegram flood hold"),
+            (integrations.shell_hook_mtime_drift_count, "shell-hook drift"),
+            (integrations.vault_key_mode_safe is False, "unsafe vault permissions"),
+        )
+        if enabled
+    ]
+    if alerts:
+        lines.append(f"  ⚠ {' · '.join(alerts)}\n", style=theme.ui_warn)
     lines.append("  Skills: ", style=theme.ui_label)
     lines.append(f"{sm.skill_count}", style=theme.ui_accent)
     lines.append(f" ({sm.skill_categories} cat)\n", style=theme.banner_dim)
@@ -68,7 +80,6 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
         f"{plugin_count} plug (agent)  {desktop_count} plug (desktop)  {len(sm.mcp_servers)} mcp\n",
         style=theme.banner_text,
     )
-    integrations = state.integrations
     pending = sum(p.pending_count for p in integrations.pairing_platforms)
     if pending:
         lines.append("  Pairing: ", style=theme.ui_label)
@@ -490,11 +501,15 @@ def _plugins_lifecycle_line(sm: SkillsMemory, theme: Theme) -> Text | None:
         parts.append(f"isolation: {sanitize_terminal_text(sm.plugin_isolation)}")
     if sm.plugin_update_available_names:
         names = ", ".join(sanitize_terminal_text(n) for n in sm.plugin_update_available_names[:6])
+        if len(sm.plugin_update_available_names) > 6:
+            names += f" (+{len(sm.plugin_update_available_names) - 6} more)"
         parts.append(f"updates available: {names}")
     if sm.plugin_update_lock_count:
         parts.append(f"{sm.plugin_update_lock_count} update lock(s)")
     if sm.default_plugins_owed:
         owed = ", ".join(sanitize_terminal_text(n) for n in sm.default_plugins_owed[:6])
+        if len(sm.default_plugins_owed) > 6:
+            owed += f" (+{len(sm.default_plugins_owed) - 6} more)"
         parts.append(f"default plugins owed: {owed}")
     elif sm.default_plugins_settled:
         parts.append("default plugins: settled")

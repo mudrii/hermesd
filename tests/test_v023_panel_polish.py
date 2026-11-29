@@ -1,14 +1,26 @@
 from __future__ import annotations
 
+from io import StringIO
+
 import pytest
 from rich.console import Console
+from rich.layout import Layout
 from rich.style import Style
 
 from hermesd.models import (
     AuthorityState,
+    ConfigSummary,
     DashboardState,
+    DbRecoveryState,
     DiskUsageState,
+    FleetRelayState,
+    GatewayState,
+    HostedRoomState,
+    LocalRuntimePresetDecision,
+    LocalRuntimeState,
     LogFileUsage,
+    MemoryOverview,
+    OperationsState,
     ProfilesState,
     ProfileSummary,
     PromptCacheRouteEntry,
@@ -40,6 +52,99 @@ def test_operations_describes_unrotated_logs_without_a_short_upstream_list() -> 
     assert "1 unrotated > 10 MiB" in text
     assert "workspace.log" in text
     assert "upstream rotates only" not in text
+
+
+@pytest.mark.parametrize("width", [40, 80])
+def test_compact_operations_shows_priority_alert_in_four_body_lines(width: int) -> None:
+    state = DashboardState(
+        operations=OperationsState(
+            db_recovery=DbRecoveryState(pre_update_emergency_abandoned_staging_count=1)
+        )
+    )
+    output = StringIO()
+    console = Console(file=output, width=width, height=6, force_terminal=False)
+    console.print(Layout(render_panel(12, state, Theme())))
+    assert "Pre-update staging" in output.getvalue()
+
+
+def test_operations_detail_shows_runtime_refusal_room_work_and_relay_age() -> None:
+    state = DashboardState(
+        operations=OperationsState(
+            hosted_rooms=HostedRoomState(db_present=True, work_record_counts={"pending": 4}),
+            local_runtime=LocalRuntimeState(
+                present=True,
+                refused_model_count=1,
+                presets=[
+                    LocalRuntimePresetDecision(
+                        model_id="fixture-model", window=4096, refusal="memory limit"
+                    )
+                ],
+            ),
+            fleet_relay=FleetRelayState(relay_present=True, oldest_outbox_age_seconds=75.0),
+        )
+    )
+    text = render_to_str(render_panel(12, state, Theme(), detail=True), width=160, no_color=True)
+    assert "4 pending" in text
+    assert "fixture-model" in text
+    assert "memory limit" in text
+    assert "oldest outbox 1m" in text
+
+
+@pytest.mark.parametrize("phase", ["draining", "starting"])
+def test_compact_gateway_labels_runtime_phase(phase: str) -> None:
+    state = DashboardState(gateway=GatewayState(running=True, state=phase, pid=42))
+    assert phase.title() in render_to_str(render_panel(1, state, Theme()), no_color=True)
+
+
+def test_gateway_detail_formats_git_version_and_shows_api_counters() -> None:
+    state = DashboardState(
+        gateway=GatewayState(
+            running_code_version="git.123abc",
+            api_messages_today=3,
+            api_tokens_today=99,
+            api_active_runs=1,
+            api_stored_runs=7,
+        )
+    )
+    text = render_to_str(render_panel(1, state, Theme(), detail=True), width=160, no_color=True)
+    assert "Running Hermes git.123abc" in text
+    assert "3 messages" in text
+    assert "99 tokens" in text
+    assert "1 active" in text and "7 stored" in text
+
+
+def test_panels_disclose_bounded_detail_lists() -> None:
+    routes = [PromptCacheRouteEntry(provider="fixture", reads=1, attempts=2) for _ in range(12)]
+    state = DashboardState(
+        config=ConfigSummary(lsp_installed_servers=[f"server-{i}" for i in range(9)]),
+        memory=MemoryOverview(drift_backup_count=4, drift_backup_files=["one", "two", "three"]),
+        token_analytics=TokenAnalytics(
+            prompt_cache_routes=PromptCacheRoutesState(
+                present=True,
+                active_route_count=14,
+                malformed_route_count=1,
+                routes=routes,
+                routes_truncated=True,
+            )
+        ),
+    )
+    config = render_to_str(render_panel(5, state, Theme(), detail=True), width=160, no_color=True)
+    memory = render_to_str(render_panel(10, state, Theme(), detail=True), width=160, no_color=True)
+    tokens = render_to_str(render_panel(3, state, Theme(), detail=True), width=160, no_color=True)
+    assert "(+1 more)" in config
+    assert "(+1 more)" in memory
+    assert "(+4 more)" in tokens
+    assert "1 malformed" in tokens and "1/2" in tokens
+
+
+def test_plugin_lifecycle_reports_hidden_names() -> None:
+    info = SkillsMemory(
+        plugin_update_available_names=[f"update-{i}" for i in range(8)],
+        default_plugins_owed=[f"owed-{i}" for i in range(9)],
+    )
+    line = _plugins_lifecycle_line(info, Theme())
+    assert line is not None
+    assert "(+2 more)" in line.plain and "(+3 more)" in line.plain
 
 
 def test_prompt_cache_rule_color_matches_each_route_verdict() -> None:

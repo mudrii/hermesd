@@ -148,6 +148,8 @@ _SINGLE_PROFILE_REASON = "only one profile exists (nothing to multiplex)"
 
 def _serving_badge(gw: GatewayState, theme: Theme) -> tuple[str, str]:
     """Dot colour and label for a live gateway: ``degraded`` is serving, but a warning."""
+    if gw.state in {"draining", "starting"}:
+        return theme.ui_warn, gw.state.title()
     if gw.degraded:
         return theme.ui_warn, "Degraded"
     return theme.ui_ok, "Running"
@@ -323,7 +325,8 @@ def _status_header(state: DashboardState, theme: Theme) -> Text:
     installed_version = sanitize_terminal_text(gw.hermes_version)
     running_version = sanitize_terminal_text(gw.running_code_version)
     if running_version:
-        header.append(f"\n  Running Hermes v{running_version}", style=theme.ui_accent)
+        prefix = "" if running_version.startswith("git.") else "v"
+        header.append(f"\n  Running Hermes {prefix}{running_version}", style=theme.ui_accent)
     if installed_version:
         prefix = "" if installed_version.startswith("git.") else "v"
         header.append(
@@ -365,6 +368,8 @@ def _status_header(state: DashboardState, theme: Theme) -> Text:
             f"\n  Launch profile: {sanitize_terminal_text(gw.gateway_launch_profile)}",
             style=theme.banner_dim,
         )
+    if gw.writer_identity_verified:
+        header.append("\n  Gateway writer identity verified", style=theme.ui_ok)
     if gw.active_agents or gw.busy or gw.drainable or gw.restart_requested:
         header.append(f"\n  {gw.active_agents} active agents", style=theme.ui_accent)
     if gw.busy:
@@ -379,15 +384,34 @@ def _status_header(state: DashboardState, theme: Theme) -> Text:
         if kinds:
             header.append(f" ({sanitize_terminal_text(kinds)})", style=theme.banner_dim)
     finite_p95 = gw.api_p95_ms is not None and math.isfinite(gw.api_p95_ms)
-    if gw.api_metrics_day or gw.api_requests_total or gw.api_errors_total or finite_p95:
-        api_fields = [f"{gw.api_requests_total} req"]
+    if (
+        gw.api_metrics_day
+        or gw.api_requests_total
+        or gw.api_errors_total
+        or finite_p95
+        or gw.api_messages_today
+        or gw.api_tokens_today
+        or gw.api_active_runs
+        or gw.api_stored_runs
+    ):
+        api_fields = [f"{gw.api_requests_total} req"] if gw.api_requests_total else []
+        api_fields.extend(
+            f"{count} {label}"
+            for count, label in (
+                (gw.api_messages_today, "messages"),
+                (gw.api_tokens_today, "tokens"),
+                (gw.api_active_runs, "active"),
+                (gw.api_stored_runs, "stored"),
+            )
+            if count
+        )
         if gw.api_errors_recorded or gw.api_errors_total:
             api_fields.append(f"{gw.api_errors_total} err")
         if finite_p95 and gw.api_p95_ms is not None:
             api_fields.append(f"p95 {gw.api_p95_ms:.1f}ms")
         period = f" ({sanitize_terminal_text(gw.api_metrics_day)})" if gw.api_metrics_day else ""
         header.append(
-            f"\n  API Server{period}: {' · '.join(api_fields)}",
+            f"\n  API Server{period}: {' · '.join(api_fields) or 'no recorded requests'}",
             style=theme.banner_text,
         )
     if gw.previous_exit_class:
@@ -402,12 +426,16 @@ def _status_header(state: DashboardState, theme: Theme) -> Text:
             else sanitize_terminal_text(k)
             for k, v in sorted(gw.parked_profiles.items())[:8]
         )
+        if len(gw.parked_profiles) > 8:
+            parked_str += f" (+{len(gw.parked_profiles) - 8} more)"
         header.append(f"\n  Parked Profiles: {parked_str}", style=theme.ui_warn)
     if gw.update_in_progress:
         live_tag = "live" if gw.update_in_progress_live else "stale"
         owner = f"pid {gw.update_in_progress_pid} " if gw.update_in_progress_pid else ""
+        age = gw.update_in_progress_age_seconds
+        age_label = f" · {fmt_age_seconds(age)} old" if age is not None else ""
         header.append(
-            f"\n  Update in progress: {owner}({live_tag})",
+            f"\n  Update in progress: {owner}({live_tag}{age_label})",
             style=theme.ui_warn,
         )
     if gw.paused_gateways_record_count:
@@ -654,6 +682,12 @@ def _append_compact_warnings(lines: Text, state: DashboardState, theme: Theme) -
         warnings.append("⚠ update unfinished")
     if gw.runtime_code_skew:
         warnings.append("⚠ code skew")
+    if gw.update_in_progress and not gw.update_in_progress_live:
+        warnings.append("⚠ stale update marker")
+    if gw.bootstrap_failed_count:
+        warnings.append(f"⚠ {gw.bootstrap_failed_count} bootstrap failure(s)")
+    if gw.paused_gateways_orphaned_count:
+        warnings.append(f"⚠ {gw.paused_gateways_orphaned_count} orphaned paused gateway(s)")
     # A manifest on disk marks an unfinished migration: warn whenever one exists and
     # the live artifacts do not verify the topology it aimed at.
     if state.migration.manifest_present and not state.migration.migration_verified:
@@ -667,8 +701,16 @@ def _append_compact_warnings(lines: Text, state: DashboardState, theme: Theme) -
         warnings.append("⚠ previous exit unclean")
     if gw.exit_diag_oversized:
         warnings.append("⚠ exit-diag log oversized")
-    if gw.prior_suspected_oom:
+    if gw.prior_oom_kill_seen:
+        warnings.append("⚠ previous OOM kill")
+    elif gw.prior_suspected_oom:
         warnings.append("⚠ suspected OOM")
+    if gw.previous_exit_class:
+        warnings.append(f"⚠ previous exit {sanitize_terminal_text(gw.previous_exit_class)}")
+    if gw.exit_diag_state_db_integrity and gw.exit_diag_state_db_integrity != "ok":
+        warnings.append("⚠ State DB integrity warning")
+    if gw.parked_profiles:
+        warnings.append(f"⚠ {len(gw.parked_profiles)} parked profile(s)")
     if gw.in_respawn_backoff:
         warnings.append("⚠ respawn backoff")
     if gw.restart_loop_tripped:

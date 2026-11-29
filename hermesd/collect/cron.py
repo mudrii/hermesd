@@ -1585,6 +1585,7 @@ def _recovery_ledger(
 _CRON_NOTEPAD_JOB_CAP_BYTES = 64 * 1024
 _CRON_DEPTH_SCAN_LIMIT = 500
 _CRON_DISPATCH_HOLD_MAX_AGE_SECONDS = 120.0
+_CRON_DISPATCH_HOLD_CLOCK_SKEW_SECONDS = 1.0
 
 
 def _cron_job_last_failure(job: dict[str, Any], *, now: float) -> tuple[str, float | None]:
@@ -1752,6 +1753,6 @@ def _read_cron_dispatch_held(
     last = None if isinstance(raw_last, bool) else _optional_epoch(raw_last)
     if since is None or last is None or not (0 < since <= last):
         raise ValueError("invalid cron dispatch hold timestamps")
-    if last <= now and now - last <= _CRON_DISPATCH_HOLD_MAX_AGE_SECONDS:
+    if -_CRON_DISPATCH_HOLD_CLOCK_SKEW_SECONDS <= now - last <= _CRON_DISPATCH_HOLD_MAX_AGE_SECONDS:
         return True, _age_seconds(since, now)
     return False, None

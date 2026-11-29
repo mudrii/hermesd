@@ -389,6 +389,8 @@ def _prompt_cache_health_sections(state: DashboardState, theme: Theme) -> list[R
         bits.append(f"routes: {pcr.active_route_count} active")
         if pcr.expired_route_count:
             bits.append(f"{pcr.expired_route_count} expired")
+        if pcr.malformed_route_count:
+            bits.append(f"{pcr.malformed_route_count} malformed")
         if pcr.rule_counts:
             rules = ", ".join(
                 f"{sanitize_terminal_text(k)}:{v}" for k, v in sorted(pcr.rule_counts.items())
@@ -403,6 +405,8 @@ def _prompt_cache_health_sections(state: DashboardState, theme: Theme) -> list[R
         table.add_column("Mode", style=theme.banner_dim)
         table.add_column("Rule")
         table.add_column("Samples", justify="right", style=theme.banner_text)
+        table.add_column("Reads/attempts", justify="right", style=theme.banner_text)
+        table.add_column("Longest hit", justify="right", style=theme.banner_dim)
         table.add_column("Age", justify="right", style=theme.banner_dim)
         rule_styles = {
             "healthy": theme.ui_ok,
@@ -411,8 +415,12 @@ def _prompt_cache_health_sections(state: DashboardState, theme: Theme) -> list[R
             "short-lived": theme.ui_warn,
         }
         for route in pcr.routes[:10]:
+            provider = sanitize_terminal_text(route.provider) or "—"
+            endpoint = sanitize_terminal_text(route.endpoint)
+            if endpoint:
+                provider += f"\n{endpoint}"
             table.add_row(
-                escape(route.provider) or "—",
+                escape(provider),
                 escape(route.model) or "—",
                 escape(route.mode) or "—",
                 Text(
@@ -420,9 +428,15 @@ def _prompt_cache_health_sections(state: DashboardState, theme: Theme) -> list[R
                     style=rule_styles.get(route.rule, theme.banner_dim),
                 ),
                 str(route.samples),
+                f"{route.reads}/{route.attempts}" if route.reads or route.attempts else "—",
+                fmt_age_seconds(route.longest_hit_seconds) if route.longest_hit_seconds else "—",
                 fmt_age_seconds(route.age_seconds),
             )
         sections.append(table)
+        hidden = max(pcr.active_route_count, len(pcr.routes)) - min(10, len(pcr.routes))
+        if hidden > 0 or pcr.routes_truncated:
+            disclosure = f"(+{hidden} more)" if hidden > 0 else "route list truncated"
+            sections.append(Text(f"  {disclosure}", style=theme.banner_dim))
     return sections
 
 

@@ -13,6 +13,19 @@ from hermesd.collector import Collector
 _NOW = 1_800_000_000.0
 
 
+@pytest.mark.parametrize(("skew", "held"), [(0.5, True), (2.0, False)])
+def test_active_cron_dispatch_allows_only_small_clock_skew(
+    hermes_home: Path, skew: float, held: bool
+) -> None:
+    path = hermes_home / "cron" / "dispatch_held.json"
+    path.parent.mkdir(exist_ok=True)
+    _record(path, {"since": _NOW + skew, "last": _NOW + skew})
+    with closing(Collector(hermes_home, clock=lambda: _NOW)) as collector:
+        state = collector.collect()
+    assert state.cron.dispatch_held is held
+    assert state.cron.dispatch_held_age_seconds == (0.0 if held else None)
+
+
 def _jobs(directory: Path, name: str) -> None:
     (directory / "jobs.json").write_text(
         json.dumps({"jobs": [{"id": "job", "name": name}]}), encoding="utf-8"

@@ -62,21 +62,21 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
     summary.add_row("Memory Files", str(memory.memory_file_count))
     if memory.drift_backup_count:
         backups_preview = ", ".join(memory.drift_backup_files[:3])
+        hidden = max(0, memory.drift_backup_count - min(3, len(memory.drift_backup_files)))
+        count = memory.drift_backup_count
+        noun = "backup" if count == 1 else "backups"
+        preview = f" ({backups_preview})" if backups_preview else ""
+        suffix = f" (+{hidden} more)" if hidden else ""
         summary.add_row(
             "Drift Backups",
-            f"⚠ {memory.drift_backup_count} drift backup(s)"
-            + (f" ({escape(backups_preview)})" if backups_preview else ""),
+            Text(f"⚠ {count} drift {noun}{preview}{suffix}", style=theme.ui_warn),
         )
-    summary.add_row(
-        "MEMORY.md",
-        f"{memory.memory_word_count} words "
-        f"({memory.memory_char_count} / {memory.memory_char_limit} chars)",
-    )
-    summary.add_row(
-        "USER.md",
-        f"{memory.user_word_count} words "
-        f"({memory.user_char_count} / {memory.user_char_limit} chars)",
-    )
+    for name, words, chars, limit in (
+        ("MEMORY.md", memory.memory_word_count, memory.memory_char_count, memory.memory_char_limit),
+        ("USER.md", memory.user_word_count, memory.user_char_count, memory.user_char_limit),
+    ):
+        style = theme.ui_warn if limit and chars > limit else theme.banner_text
+        summary.add_row(name, Text(f"{words} words ({chars} / {limit} chars)", style=style))
     summary.add_row("SOUL.md", _soul_summary(memory.soul_size_bytes, memory.soul_excerpt))
     if (
         memory.skill_usage_count

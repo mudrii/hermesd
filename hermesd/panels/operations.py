@@ -141,12 +141,11 @@ def render_operations(state: DashboardState, theme: Theme, detail: bool = False)
 def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     ops = state.operations
     model_count = sum(cache.model_count for cache in ops.model_caches)
-    lines = Text()
+    lines = Text(no_wrap=True, overflow="ellipsis")
     if state.runtime.estop_engaged:
         lines.append(f"  {estop_banner(state.runtime)}\n", style=f"bold {theme.ui_error}")
-    if ops.response_unsettled_key_count:
-        lines.append("  Response keys: ", style=theme.ui_label)
-        lines.append(f"{ops.response_unsettled_key_count} unsettled\n", style=theme.banner_text)
+    if alerts := _compact_alerts(state):
+        lines.append(f"  ⚠ {' · '.join(alerts)}\n", style=theme.ui_warn)
     lines.append("  Dashboard: ", style=theme.ui_label)
     lines.append(f"{ops.dashboard_process_count} proc\n", style=theme.banner_text)
     lines.append("  Model Caches: ", style=theme.ui_label)
@@ -217,12 +216,6 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     if ops.snapshot_failed_count:
         lines.append("  ⚠ Snapshots: ", style=theme.ui_warn)
         lines.append(f"{ops.snapshot_failed_count} with failed DBs\n", style=theme.ui_warn)
-    abandoned = ops.db_recovery.pre_update_emergency_abandoned_staging_count
-    if abandoned:
-        files = "file" if abandoned == 1 else "files"
-        lines.append(
-            f"  ⚠ Pre-update staging: {abandoned} abandoned {files}\n", style=theme.ui_warn
-        )
     if ops.checkpoint_prune_overdue:
         age = ops.checkpoint_prune_marker_age_seconds
         lines.append("  ⚠ Checkpoint prune overdue ", style=theme.ui_warn)
@@ -252,6 +245,31 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
         box=rich.box.HORIZONTALS,
         padding=(0, 1),
     )
+
+
+def _compact_alerts(state: DashboardState) -> list[str]:
+    ops = state.operations
+    abandoned = ops.db_recovery.pre_update_emergency_abandoned_staging_count
+    files = "file" if abandoned == 1 else "files"
+    return [
+        label
+        for condition, label in (
+            (abandoned, f"Pre-update staging: {abandoned} abandoned {files}"),
+            (ops.state_db_fts_stale, "stale State DB search index"),
+            (ops.package_manager.scratch_prune_stuck, "scratch prune stuck"),
+            (ops.package_manager.tools_facts_corrupt, "tool facts corrupt"),
+            (ops.fleet_relay.corrupt_connections_backup_count, "corrupt connection backups"),
+            (ops.fleet_relay.live_delivery_failed_count, "Bot delivery failures"),
+            (ops.local_runtime.refused_model_count, "local runtime refusals"),
+            (ops.process_marker_crash or ops.process_marker_watchdog, "process exits"),
+            (ops.subagent_timeout_log_count, "subagent timeouts"),
+            (
+                ops.response_unsettled_key_count,
+                f"Response keys: {ops.response_unsettled_key_count} unsettled",
+            ),
+        )
+        if condition
+    ]
 
 
 def _render_detail(state: DashboardState, theme: Theme) -> Panel:
@@ -409,11 +427,22 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
                 f"{fleet.quarantined_connection_count} quarantined · "
                 f"{fleet.corrupt_connections_backup_count} corrupt backups)",
             )
+            if fleet.launch_mode:
+                ftable.add_row("Launch Mode", escape(sanitize_terminal_text(fleet.launch_mode)))
             for conn in fleet.connections[:8]:
+                token_label = "token available" if conn.token_set else "no Agent token"
+                headers = ", ".join(sanitize_terminal_text(name) for name in conn.header_names)
+                endpoint = sanitize_terminal_text(
+                    f"{conn.kind} {conn.auth_mode} {conn.url}"
+                ).strip()
                 ftable.add_row(
                     f"  {escape(conn.label or conn.id)}",
-                    escape(f"{conn.kind} {conn.auth_mode} {conn.url}".strip()),
+                    escape(
+                        f"{endpoint} · {token_label}" + (f" · headers {headers}" if headers else "")
+                    ),
                 )
+            if fleet.connection_count > 8:
+                ftable.add_row("Connection List", _truncation_label(8, fleet.connection_count))
         if fleet.relay_present:
             ftable.add_row(
                 "Bot Relay",
@@ -421,12 +450,34 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
                 f"outbox {fleet.outbox_count} · claimed {fleet.claimed_count} · "
                 f"replies {fleet.replies_count}",
             )
+            ages = [
+                f"{label} {fmt_age_seconds(age)}"
+                for label, age in (
+                    ("roster", fleet.roster_age_seconds),
+                    ("oldest outbox", fleet.oldest_outbox_age_seconds),
+                    ("oldest claim", fleet.oldest_claimed_age_seconds),
+                )
+                if age is not None
+            ]
+            if ages:
+                ftable.add_row("Relay Ages", " · ".join(ages))
         if fleet.live_delivery_present:
             ftable.add_row(
                 "Bot Live Delivery",
                 f"{fleet.live_delivery_pending_count} pending · "
                 f"{fleet.live_delivery_failed_count} failed",
             )
+            if fleet.live_delivery_oldest_pending_age_seconds is not None:
+                ftable.add_row(
+                    "Oldest Pending",
+                    fmt_age_seconds(fleet.live_delivery_oldest_pending_age_seconds),
+                )
+            if fleet.live_delivery_status_counts:
+                states = " · ".join(
+                    f"{count} {sanitize_terminal_text(status)}"
+                    for status, count in sorted(fleet.live_delivery_status_counts.items())
+                )
+                ftable.add_row("Delivery States", escape(states))
         sections.append(ftable)
 
     lr = ops.local_runtime
@@ -442,12 +493,27 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
         else:
             status_str = "stopped" if lr.server_pid or lr.server_port else "inactive"
         ltable.add_row("Server", status_str)
+        if lr.server_base_url:
+            ltable.add_row("Endpoint", escape(sanitize_terminal_text(lr.server_base_url)))
+        if lr.config_enabled or lr.config_models_max:
+            enabled = "enabled" if lr.config_enabled else "disabled"
+            limit = f" · {lr.config_models_max} models max" if lr.config_models_max else ""
+            ltable.add_row("Config", f"{enabled}{limit}")
         if lr.presets:
             ltable.add_row(
                 "Presets",
                 f"{len(lr.presets)} model(s) · {lr.spilled_model_count} spilled · "
                 f"{lr.refused_model_count} refused · {lr.window_override_count} override(s)",
             )
+            decisions = [item for item in lr.presets if item.refusal or item.spilled]
+            for item in decisions[:8]:
+                status = sanitize_terminal_text(item.refusal) if item.refusal else "spilled"
+                window = f"{item.window:,} tokens · " if item.window else ""
+                ltable.add_row(
+                    escape(sanitize_terminal_text(item.model_id)), escape(window + status)
+                )
+            if len(decisions) > 8:
+                ltable.add_row("Preset Decisions", _truncation_label(8, len(decisions)))
         if lr.gguf_file_count or lr.gguf_total_bytes or lr.gguf_truncated:
             prefix = "≥" if lr.gguf_truncated else ""
             ltable.add_row(
@@ -671,6 +737,12 @@ def _hosted_room_summary_table(hosted: HostedRoomState, theme: Theme) -> Table:
             "Replicas",
             f"{hosted.replica_count} replicas · {hosted.replica_lag_events} events behind",
         )
+    if hosted.work_record_counts:
+        kinds = " · ".join(
+            f"{count} {sanitize_terminal_text(kind)}"
+            for kind, count in sorted(hosted.work_record_counts.items())
+        )
+        table.add_row("Work Records", escape(kinds))
     if hosted.rooms_truncated:
         table.add_row("Room List", _truncation_label(len(hosted.rooms), hosted.room_count))
     return table
@@ -753,6 +825,8 @@ def _api_run_summary_table(api_runs: ApiRunReservationsState, theme: Theme) -> T
     )
     if api_runs.acknowledged_count:
         table.add_row("Acknowledged", str(api_runs.acknowledged_count))
+    if api_runs.closed_tombstone_count:
+        table.add_row("Closed Tombstones", str(api_runs.closed_tombstone_count))
     if api_runs.owner_recorded_count:
         table.add_row("Owners", f"{api_runs.owner_recorded_count} with a pid recorded")
     if api_runs.retention_expired_count:

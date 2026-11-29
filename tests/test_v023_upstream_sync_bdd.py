@@ -12,7 +12,6 @@ import os
 import shutil
 import sqlite3
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
@@ -21,6 +20,7 @@ import yaml
 from hermesd.collect import cron as cron_collect
 from hermesd.collect import curator as curator_collect
 from hermesd.collector import Collector
+from hermesd.file_cache import JsonMapping, LastGoodFileCache
 from hermesd.panels import curator_panel, memory_panel, profiles, sessions, tools
 from hermesd.theme import Theme
 from tests.conftest import create_kanban_db_tables, create_state_db_tables, render_to_str
@@ -343,7 +343,7 @@ def test_bdd_sessions_created_source_overload_streak_and_auto_archived(
     Then effective_source preserves 'tui'/'desktop' across Sessions and Tokens panels,
     source:tui filtering matches, and overload streaks appear in compression warnings.
     """
-    now = time.time()
+    now = 1_800_000_000.0
     db_path = hermes_home / "state.db"
     conn = sqlite3.connect(str(db_path))
     create_state_db_tables(conn)
@@ -366,7 +366,7 @@ def test_bdd_sessions_created_source_overload_streak_and_auto_archived(
     conn.commit()
     conn.close()
 
-    c = Collector(hermes_home)
+    c = Collector(hermes_home, clock=lambda: now)
     try:
         state = c.collect()
     finally:
@@ -401,7 +401,7 @@ def test_bdd_kanban_900s_ttl_archived_tombstones_and_block_columns(hermes_home: 
     Then the 600s worker is NOT flagged stale, archived tombstones are excluded from active boards
     and counted in archived_board_count, and block_kind/recurrences surface on root & tasks.
     """
-    now = int(time.time())
+    now = 1_800_000_000
     root_db = hermes_home / "kanban.db"
     conn = sqlite3.connect(str(root_db))
     create_kanban_db_tables(conn)
@@ -1502,7 +1502,7 @@ def test_bdd_p1_1_unified_authority_workers_subagents_and_managed_worker_log(
     ops_detail = render_to_str(
         operations.render_operations(state, Theme(), detail=True), width=160, no_color=True
     )
-    assert "outbox" in ops_detail.lower() or "worker" in ops_detail.lower()
+    assert "Managed Workers & Outboxes" in ops_detail
 
 
 def test_bdd_p1_2_prompt_cache_lifecycle_routes_warming_and_pruned_spillover(
@@ -1867,7 +1867,8 @@ def test_bdd_p1_3_gateway_oom_class_metrics_inflight_updates_and_backend_migrati
     ops_detail = render_to_str(
         operations.render_operations(state, Theme(), detail=True), width=160, no_color=True
     )
-    assert "crash" in ops_detail.lower() or "marker" in ops_detail.lower()
+    assert "Process Exit Markers" in ops_detail
+    assert "1 crash" in ops_detail
 
 
 def test_bdd_p1_4_fleet_connections_bot_relay_live_delivery_deep_rooms_and_response_keys(
@@ -2097,7 +2098,7 @@ def test_bdd_p1_4_fleet_connections_bot_relay_live_delivery_deep_rooms_and_respo
         operations.render_operations(state, Theme(), detail=True), width=160, no_color=True
     )
     assert "Prod Box" in ops_detail
-    assert "Bot Relay" in ops_detail or "relay" in ops_detail.lower()
+    assert "Bot Relay" in ops_detail
 
 
 def test_bdd_p1_5_plugin_auto_update_default_plugins_and_desktop_plugin_halves(
@@ -2222,7 +2223,8 @@ def test_bdd_p1_5_plugin_auto_update_default_plugins_and_desktop_plugin_halves(
     ov_detail = render_to_str(
         overview.render_overview(state, Theme(), detail=True), width=160, no_color=True
     )
-    assert "auto-apply" in ov_detail.lower() or "my-plug" in ov_detail
+    assert "auto-apply: on" in ov_detail.lower()
+    assert "my-plug" in ov_detail
     assert "honcho" in ov_detail
 
 
@@ -2408,11 +2410,13 @@ def test_bdd_p2_2_hermes_pm_disk_hygiene_known_dbs_and_cron_free_space(
     ops_detail = render_to_str(
         operations.render_operations(state, Theme(), detail=True), width=160, no_color=True
     )
-    assert "facts.corrupt" in ops_detail.lower() or "package manager" in ops_detail.lower()
+    assert "Package Manager & Hygiene" in ops_detail
+    assert "facts.corrupt present" in ops_detail
     tools_detail = render_to_str(
         tools.render_tools(state, Theme(), detail=True), width=160, no_color=True
     )
-    assert "facts" in tools_detail.lower() or "2" in tools_detail
+    assert "Managed Tool Facts" in tools_detail
+    assert "2 managed tool(s) recorded" in tools_detail
 
 
 # ---------------------------------------------------------------------------
@@ -2870,7 +2874,7 @@ def test_bdd_p2_4_cron_depth_kanban_depth_and_telegram_flood_cooldowns(
     kb_detail = render_to_str(
         kanban_panel.render_kanban(state, Theme(), detail=True), width=160, no_color=True
     )
-    assert "worker_lost" in kb_detail.lower() or "worker lost" in kb_detail.lower()
+    assert "2 worker lost" in kb_detail
     skills_detail = render_to_str(
         skills_panel.render_overview(state, Theme(), detail=True), width=160, no_color=True
     )
@@ -3088,10 +3092,16 @@ def test_bdd_audit_hardening_markup_redaction_cache_hygiene_and_edge_coercions(
         ops_panel.render_operations(malicious_state, Theme(), detail=True), width=160, no_color=True
     )
     assert "No operations artifacts found" not in rendered_ops
-    assert ops_panel._has_no_artifacts(OperationsState(state_db_fts_rebuild_progress=0)) is False
-    assert (
-        ops_panel._has_no_artifacts(OperationsState(state_db_fts_rebuild_deferral="busy")) is False
-    )
+    for fields in (
+        OperationsState(state_db_fts_rebuild_progress=0),
+        OperationsState(state_db_fts_rebuild_deferral="busy"),
+    ):
+        detail = render_to_str(
+            ops_panel.render_operations(DashboardState(operations=fields), Theme(), detail=True),
+            width=160,
+            no_color=True,
+        )
+        assert "No operations artifacts found" not in detail
 
     # H2: URL redaction handles sqlite:/// query secrets, SCP userinfo, bare tokens, and ANSI escapes.
     for raw, forbidden in (
@@ -3150,15 +3160,27 @@ def test_bdd_audit_hardening_markup_redaction_cache_hygiene_and_edge_coercions(
     finally:
         conn.close()
 
-    c = Collector(hermes_home, clock=lambda: now, pid_exists=lambda p: p == 4321)
+    class TrackingFileCache(LastGoodFileCache):
+        def __init__(self) -> None:
+            super().__init__()
+            self.read_paths: set[Path] = set()
+
+        def read_json_mapping(self, path: Path, *, max_bytes: int | None = None) -> JsonMapping:
+            self.read_paths.add(path)
+            return super().read_json_mapping(path, max_bytes=max_bytes)
+
+    cache = TrackingFileCache()
+    c = Collector(hermes_home, clock=lambda: now, pid_exists=lambda p: p == 4321, file_cache=cache)
     try:
         state = c.collect()
-        cache_dump = repr(c._file_cache._json_values)
     finally:
         c.close()
 
-    assert "LLAMA_CACHE_SECRET_DO_NOT_RETAIN" not in cache_dump
-    assert "CONN_CACHE_SECRET_DO_NOT_RETAIN" not in cache_dump
+    assert rt_dir / "server.json" not in cache.read_paths
+    assert hermes_home / "gateway-connections.json" not in cache.read_paths
+    snapshot = state.model_dump_json()
+    assert "LLAMA_CACHE_SECRET_DO_NOT_RETAIN" not in snapshot
+    assert "CONN_CACHE_SECRET_DO_NOT_RETAIN" not in snapshot
     assert state.integrations.shell_hook_allowlist_count == 1
     assert state.integrations.shell_hook_mtime_drift_count == 0
     assert state.skills_memory.plugin_auto_update_check_hours is None

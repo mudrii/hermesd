@@ -30,6 +30,12 @@ def render_kanban(state: DashboardState, theme: Theme, detail: bool = False) -> 
 def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     kanban = state.kanban
     lines = Text()
+    if kanban.current_board_archived:
+        lines.append("  ⚠ current board archived\n", style=theme.ui_warn)
+    if kanban.worker_lost_event_count:
+        lines.append(
+            f"  ⚠ {kanban.worker_lost_event_count} worker-lost events\n", style=theme.ui_warn
+        )
     if not kanban.db_present:
         lines.append("  No kanban.db", style=theme.banner_dim)
     else:
@@ -239,7 +245,7 @@ def _summary_table(kanban: KanbanState, theme: Theme) -> Table:
             f"{kanban.task_log_count} file(s) ({fmt_bytes(kanban.task_log_bytes)})",
         )
     if kanban.dispatcher_lock_present:
-        summary.add_row("Dispatcher Lock", "present (.dispatcher.lock)")
+        summary.add_row("Dispatcher Lock", "file present (.dispatcher.lock)")
     if kanban.worker_lost_event_count or kanban.pr_accepted_event_count:
         summary.add_row(
             "Worker & PR Events",
@@ -292,13 +298,18 @@ def _boards_table(kanban: KanbanState, theme: Theme) -> Table:
             if board.block_kind_counts
             else "—"
         )
+        stale = str(board.stale_claim_count)
+        if board.expired_claim_count or board.stale_heartbeat_count:
+            stale += (
+                f" ({board.expired_claim_count} expired · {board.stale_heartbeat_count} heartbeat)"
+            )
         board_table.add_row(
             escape(board.slug),
             "current" if board.current else "—",
             str(board.task_count),
             str(board.run_count),
             str(board.problem_count),
-            str(board.stale_claim_count),
+            stale,
             block_kinds,
         )
     return board_table
@@ -396,6 +407,13 @@ def _task_table(tasks: list[KanbanTaskSummary], theme: Theme, *, now: float) -> 
             title_cell.append(err_text, style=theme.ui_error)
         else:
             title_cell = Text(sanitize_terminal_text(task.title))
+        overrides = [
+            sanitize_terminal_text(value)
+            for value in (task.provider_override, task.reasoning_effort)
+            if value
+        ]
+        if overrides:
+            title_cell.append(f"\n{' · '.join(overrides)}", style=theme.banner_dim)
         status_label = escape(task.status)
         if task.block_kind:
             rec = f" x{task.block_recurrences}" if task.block_recurrences > 1 else ""

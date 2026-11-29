@@ -30,6 +30,17 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     gateway_count = sum(1 for route in c.tool_gateway_routes if route.mode == "gateway")
     backups = _backup_index(c)
     lines = Text()
+    flags = [
+        label
+        for active, label in (
+            (c.webapp_public_bind, "public Webapp bind"),
+            (c.config_backend_remote, "remote config"),
+            (c.managed_config_present, "managed config"),
+        )
+        if active
+    ]
+    if flags:
+        lines.append(f"  ⚠ {' · '.join(flags)}\n", style=theme.ui_warn)
     lines.append("  Model: ", style=theme.ui_label)
     lines.append(f"{sanitize_terminal_text(c.model) or '—'}\n", style=theme.ui_accent)
     lines.append("  Provider: ", style=theme.ui_label)
@@ -193,6 +204,8 @@ def _security_posture_rows(c: ConfigSummary) -> list[tuple[str, str]]:
     if c.lsp_enabled or c.lsp_installed_servers:
         status = "enabled" if c.lsp_enabled else "disabled"
         srv = ", ".join(c.lsp_installed_servers[:8])
+        if len(c.lsp_installed_servers) > 8:
+            srv += f" (+{len(c.lsp_installed_servers) - 8} more)"
         rows.append(("LSP", f"{status} ({srv})" if srv else status))
     return rows
 
