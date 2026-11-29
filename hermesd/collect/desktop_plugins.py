@@ -54,6 +54,15 @@ def _read_sidecar_json(path: Path, root: Path) -> dict[str, object]:
     return {}
 
 
+def read_desktop_installed_app_count(path: Path, root: Path) -> int:
+    """Count entries without retaining or exporting desktop application paths."""
+    if not _safe_capped_file(path, root) or not _exists_strict(path):
+        return 0
+    data = json.loads(_read_text_capped(path, root).lstrip("\ufeff"))
+    apps = data.get("apps") if isinstance(data, dict) else data
+    return len(apps) if isinstance(apps, list | dict) else 0
+
+
 def read_desktop_plugins(root: Path, hermes_home: Path) -> tuple[list[DesktopPluginInfo], bool]:
     """Return root ``<name>/plugin.js`` entries without reading JavaScript.
 
@@ -83,10 +92,16 @@ def read_desktop_plugins(root: Path, hermes_home: Path) -> tuple[list[DesktopPlu
         plugins.append(
             DesktopPluginInfo(
                 name=_printable_capped(child.name, 120),
-                package_version=_excerpt(pkg.get("version") or "", 64),
-                origin_source=_redact_url_capped(origin.get("source"), 64),
+                package_version=_excerpt(
+                    origin.get("sha") or origin.get("pin") or pkg.get("sha") or pkg.get("version"),
+                    64,
+                ),
+                origin_source=_redact_url_capped(
+                    origin.get("catalogName") or pkg.get("catalogName") or origin.get("source"),
+                    64,
+                ),
                 paired_agent_plugin=_printable_capped(
-                    pkg.get("agent_plugin") or pkg.get("plugin_name"), 120
+                    pkg.get("package") or pkg.get("agent_plugin") or pkg.get("plugin_name"), 120
                 ),
             )
         )

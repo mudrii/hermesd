@@ -86,6 +86,30 @@ def test_sensitive_journals_reuse_safe_readouts_and_recalculate_age(hermes_home:
         assert stale.migration.backend_migration_state == "running"
 
 
+def test_desktop_inventory_reads_tagged_agent_sidecars(hermes_home: Path) -> None:
+    plugin = hermes_home / "desktop-plugins" / "weather"
+    plugin.mkdir(parents=True)
+    (plugin / "plugin.js").touch()
+    revision = "c" * 40
+    (plugin / ".hermes-package.json").write_text(
+        json.dumps({"package": "weather-agent", "catalogName": "weather", "sha": revision}),
+        encoding="utf-8",
+    )
+    record = hermes_home / "desktop-installed-apps.json"
+    record.write_text(json.dumps(["/Applications/Hermes.app"]), encoding="utf-8")
+    cache = LastGoodFileCache()
+
+    with closing(Collector(hermes_home, file_cache=cache)) as collector:
+        state = collector.collect().skills_memory
+
+    assert state.desktop_installed_app_count == 1
+    assert not cache.last_read_failed(record)
+    (half,) = state.desktop_plugins
+    assert half.paired_agent_plugin == "weather-agent"
+    assert half.origin_source == "weather"
+    assert half.package_version == revision
+
+
 @pytest.mark.parametrize("failure", ["oversized", "entry_limit", "alias_paths", "invalid_yaml"])
 def test_managed_config_failure_keeps_last_good_while_local_config_refreshes(
     hermes_home: Path, monkeypatch: pytest.MonkeyPatch, failure: str

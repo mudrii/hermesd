@@ -139,11 +139,10 @@ from hermesd.collect.curator import (
     _state_transition_label,
     _suppressed_count,
 )
-from hermesd.collect.desktop_plugins import read_desktop_plugins
+from hermesd.collect.desktop_plugins import read_desktop_installed_app_count, read_desktop_plugins
 from hermesd.collect.fleet import (
     _project_backend_migration,
     _read_default_plugins_preflight,
-    _read_desktop_installed_app_count,
     _read_fleet_relay,
     _read_plugin_update_checks,
     _read_process_markers,
@@ -6013,8 +6012,11 @@ class Collector:
     def _with_desktop_plugins(self, current: SkillsMemory) -> SkillsMemory:
         """Add the root app-extension inventory without coupling its health to skills."""
         plugins, truncated = self._collect_desktop_plugins()
-        app_count = _read_desktop_installed_app_count(
-            self._paths.shared_path(), self._read_json_cached
+        path = self._paths.shared_path("desktop-installed-apps.json")
+        app_count = self._signature_cached(
+            "desktop_installed_app_count",
+            path,
+            lambda: read_desktop_installed_app_count(path, self._paths.root_home),
         )
         return current.model_copy(
             update={

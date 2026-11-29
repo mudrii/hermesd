@@ -511,23 +511,3 @@ def _read_default_plugins_preflight(
         "default_plugins_rerun_requested": rerun,
         "default_plugins_owed": owed,
     }
-
-
-def _read_desktop_installed_app_count(
-    root_home: Path, read_json: Callable[[Path], JsonMapping]
-) -> int:
-    """Count entries in ROOT ``desktop-installed-apps.json`` (never reads secrets)."""
-    path = root_home / "desktop-installed-apps.json"
-    if not _safe_capped_file(path, root_home) or not _exists_strict(path):
-        return 0
-    data = read_json(path)
-    if not data:
-        with contextlib.suppress(OSError, json.JSONDecodeError, RecursionError):
-            parsed = json.loads(_read_text_capped(path, root_home))
-            if isinstance(parsed, list):
-                return len(parsed)
-        return 0
-    apps = data.get("apps")
-    if isinstance(apps, list | dict):
-        return len(apps)
-    return 0
