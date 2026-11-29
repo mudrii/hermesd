@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 import rich.box
-from rich.console import Group, RenderableType
+from rich.cells import cell_len
+from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -19,16 +21,15 @@ from hermesd.models import (
     PlatformStatus,
 )
 from hermesd.panels.formatting import (
-    CompactPanelBody,
+    escape_terminal_text as escape,
+)
+from hermesd.panels.formatting import (
     fmt_age_seconds,
     fmt_bytes,
     fmt_iso_timestamp,
     sanitize_terminal_text,
     section_heading,
     truncate_terminal_text,
-)
-from hermesd.panels.formatting import (
-    escape_terminal_text as escape,
 )
 from hermesd.theme import Theme
 
@@ -53,8 +54,6 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
         label = "Stopped"
         lines.append("  ● ", style=f"bold {theme.ui_error}")
         lines.append(label, style=theme.banner_text)
-        if gw.watchdog_exit_reason:
-            lines.append("  ⚠ watchdog exit", style=theme.ui_error)
     lines.append("  loop:", style=theme.ui_label)
     lines.append(gw.loop_health.value, style=_loop_style(gw.loop_health, theme))
     if gw.dashboard_client_attached:
@@ -82,23 +81,20 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
             if p.needs_attention:
                 lines.append("! ", style=f"bold {theme.ui_warn}")
             lines.append(" ")
-    # The status strip ellipsizes so warnings keep the second body line.
-    warnings = _append_compact_warnings(lines, state, theme)
+    extra = Text(no_wrap=True, overflow="ellipsis")
+    if gw.pending_delivery_count or gw.failed_delivery_count:
+        extra.append("\n  Deliveries: ", style=theme.ui_label)
+        extra.append(f"{gw.pending_delivery_count} pending", style=theme.banner_text)
+        extra.append(f"  {gw.failed_delivery_count} failed", style=theme.ui_error)
     if state.channels.platform_count:
-        lines.append("\n  Directory: ", style=theme.ui_label)
-        lines.append(f"{state.channels.platform_count} platforms", style=theme.banner_text)
+        extra.append("\n  Directory: ", style=theme.ui_label)
+        extra.append(f"{state.channels.platform_count} platforms", style=theme.banner_text)
 
     body: RenderableType = lines
-    if warnings:
-        short = [label, *warnings[:2]]
-        if len(warnings) > 2:
-            short.append(f"+{len(warnings) - 2} warnings")
-        body = CompactPanelBody(
-            lines,
-            Text(" · ".join(short), style=theme.ui_warn, no_wrap=True, overflow="ellipsis"),
-            Text(f"{label} · ⚠{len(warnings)}", style=theme.ui_warn, no_wrap=True),
-            full_height=2,
-        )
+    if warnings := _compact_warnings(state):
+        body = _CompactGatewayBody(lines, label, warnings, extra, theme.ui_warn)
+    else:
+        lines.append_text(extra)
     return Panel(
         body,
         title=f"[{theme.panel_title_style}]\\[1] Gateway & Platforms[/]",
@@ -107,6 +103,40 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
         box=rich.box.HORIZONTALS,
         padding=(0, 1),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _CompactGatewayBody:
+    status: Text
+    label: str
+    warnings: list[str]
+    extra: Text
+    warning_style: str
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        if options.height == 1:
+            yield Text(
+                self._warning_line(f"{self.label} · ", " · ", 2, options.max_width),
+                style=self.warning_style,
+                no_wrap=True,
+                overflow="ellipsis",
+            )
+            return
+
+        body = self.status.copy()
+        body.append("\n" + self._warning_line("  ", "  ", 3, options.max_width), self.warning_style)
+        body.append_text(self.extra)
+        yield body
+
+    def _warning_line(self, prefix: str, separator: str, limit: int, width: int) -> str:
+        count = len(self.warnings)
+        for visible in range(min(limit, count), 0, -1):
+            line = prefix + separator.join(self.warnings[:visible])
+            if hidden := count - visible:
+                line += f"{separator}+{hidden} warning{'s' if hidden != 1 else ''}"
+            if cell_len(line) <= width:
+                return line
+        return f"{prefix}⚠{count}"
 
 
 def _render_detail(state: DashboardState, theme: Theme) -> Panel:
@@ -684,9 +714,11 @@ def _text_or_dash(value: str) -> str:
     return sanitize_terminal_text(value) if value else "—"
 
 
-def _append_compact_warnings(lines: Text, state: DashboardState, theme: Theme) -> list[str]:
+def _compact_warnings(state: DashboardState) -> list[str]:
     gw = state.gateway
     warnings = []
+    if not gw.running and gw.watchdog_exit_reason:
+        warnings.append("⚠ watchdog exit")
     if gw.config_stale:
         warnings.append("⚠ config changed, restart needed")
     if gw.prior_oom_kill_seen:
@@ -736,15 +768,6 @@ def _append_compact_warnings(lines: Text, state: DashboardState, theme: Theme) -
         warnings.append(f"⚠ memory pressure {gw.memory_pressure}")
     if gw.update_pending_manual_serve_count:
         warnings.append(f"⚠ {gw.update_pending_manual_serve_count} manual serve restart(s) owed")
-    if warnings:
-        shown = warnings[:3]
-        if len(warnings) > len(shown):
-            shown.append(f"+{len(warnings) - len(shown)} warnings")
-        lines.append("\n  " + "  ".join(shown), style=theme.ui_warn)
-    if gw.pending_delivery_count or gw.failed_delivery_count:
-        lines.append("\n  Deliveries: ", style=theme.ui_label)
-        lines.append(f"{gw.pending_delivery_count} pending", style=theme.banner_text)
-        lines.append(f"  {gw.failed_delivery_count} failed", style=theme.ui_error)
     return warnings
 
 

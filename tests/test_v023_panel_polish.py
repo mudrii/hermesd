@@ -206,6 +206,54 @@ def test_short_gateway_keeps_status_when_version_is_known(
     assert f"{label} · ⚠ config changed, restart needed" in output.getvalue()
 
 
+@pytest.mark.parametrize(("height", "hidden"), [(24, 5), (66, 4)])
+def test_gateway_fits_priority_warnings_and_overflow_at_80_columns(
+    hermes_home: Path, height: int, hidden: int
+) -> None:
+    state = DashboardState(
+        gateway=GatewayState(
+            running=True,
+            pid=123,
+            hermes_version="0.23.5",
+            config_stale=True,
+            prior_oom_kill_seen=True,
+            update_receipt_unfinished=True,
+            runtime_code_skew=True,
+            bootstrap_failed_count=1,
+            paused_gateways_orphaned_count=1,
+        )
+    )
+    output = StringIO()
+    console = Console(file=output, width=80, height=height, force_terminal=False)
+    with closing(DashboardApp(hermes_home)) as app:
+        app._set_state(state)
+        console.print(app._build_layout(console))
+
+    assert "Running" in output.getvalue()
+    warning_line = next(line for line in output.getvalue().splitlines() if "config changed" in line)
+    assert "config changed, restart needed" in warning_line
+    assert f"+{hidden} warnings" in warning_line
+
+
+def test_stopped_short_gateway_keeps_watchdog_with_other_warnings(hermes_home: Path) -> None:
+    state = DashboardState(
+        gateway=GatewayState(
+            watchdog_exit_reason="loop_liveness_watchdog",
+            config_stale=True,
+            prior_oom_kill_seen=True,
+        )
+    )
+    output = StringIO()
+    console = Console(file=output, width=80, height=24, force_terminal=False)
+    with closing(DashboardApp(hermes_home)) as app:
+        app._set_state(state)
+        console.print(app._build_layout(console))
+
+    assert "Stopped · ⚠ watchdog exit · ⚠ config changed, restart needed · +1 warning" in (
+        output.getvalue()
+    )
+
+
 @pytest.mark.parametrize("width", [40, 80])
 @pytest.mark.parametrize("panel_num", sorted(PANEL_NAMES))
 def test_compact_panel_stays_inside_narrow_terminal(panel_num: int, width: int) -> None:
