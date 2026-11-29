@@ -17,6 +17,32 @@ def _put_json(path: Path, data: object) -> None:
     path.write_text(json.dumps(data), encoding="utf-8")
 
 
+@pytest.mark.parametrize(
+    ("directory", "suffix", "field"),
+    [
+        ("cache/partials", ".part", "partials_files"),
+        ("pastes", ".txt", "pastes_count"),
+        ("backups", ".incomplete.zip", "incomplete_backup_count"),
+    ],
+)
+def test_package_inventory_discloses_capped_file_counts(
+    hermes_home: Path, directory: str, suffix: str, field: str
+) -> None:
+    path = hermes_home / directory
+    path.mkdir(parents=True)
+    for number in range(200):
+        (path / f"item-{number}{suffix}").touch()
+    with closing(Collector(hermes_home)) as collector:
+        full = collector.collect().operations.package_manager
+        assert not full.inventory_truncated
+        assert getattr(full, field) == 200
+
+        (path / f"extra{suffix}").touch()
+        partial = collector.collect().operations.package_manager
+        assert partial.inventory_truncated
+        assert getattr(partial, field) == 200
+
+
 def test_unreadable_install_inventory_keeps_last_good_while_facts_refresh(
     hermes_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

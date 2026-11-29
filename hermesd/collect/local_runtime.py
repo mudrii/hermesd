@@ -424,7 +424,10 @@ def _read_package_manager(
     partials_dir = root_home / "cache" / "partials"
     if _inventory_directory_present(partials_dir, root_home):
         with contextlib.suppress(FileNotFoundError), os.scandir(partials_dir) as entries:
-            for entry in islice(entries, _SCAN_LIMIT):
+            for index, entry in enumerate(islice(entries, _SCAN_LIMIT + 1)):
+                if index >= _SCAN_LIMIT:
+                    inventory_truncated = True
+                    break
                 if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
                     continue
                 with contextlib.suppress(FileNotFoundError):
@@ -452,7 +455,10 @@ def _read_package_manager(
     pastes_dir = profile_home / "pastes"
     if _inventory_directory_present(pastes_dir, profile_home):
         with contextlib.suppress(FileNotFoundError), os.scandir(pastes_dir) as entries:
-            for entry in islice(entries, _SCAN_LIMIT):
+            for index, entry in enumerate(islice(entries, _SCAN_LIMIT + 1)):
+                if index >= _SCAN_LIMIT:
+                    inventory_truncated = True
+                    break
                 if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
                     continue
                 if (
@@ -487,7 +493,10 @@ def _read_package_manager(
         if not _inventory_directory_present(backups_dir, home):
             continue
         with contextlib.suppress(FileNotFoundError), os.scandir(backups_dir) as entries:
-            for entry in islice(entries, _SCAN_LIMIT):
+            for index, entry in enumerate(islice(entries, _SCAN_LIMIT + 1)):
+                if index >= _SCAN_LIMIT:
+                    inventory_truncated = True
+                    break
                 if (
                     entry.is_symlink()
                     or not entry.is_file(follow_symlinks=False)
