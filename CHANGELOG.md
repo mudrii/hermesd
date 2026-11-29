@@ -9,6 +9,8 @@ and this project uses date-based versions in `YYYY.M.D` form.
 
 ## [2026.11.29] - 2026-11-29
 
+[Release notes and verification](docs/releases/2026.11.29.md)
+
 ### Added
 
 - **Hermes Agent v0.21.6 → v0.23.5 Upstream Monitoring Sync (Phases 0–2):**
@@ -29,6 +31,13 @@ and this project uses date-based versions in `YYYY.M.D` form.
 
 ### Fixed
 
+- Keep cached PR monitor rows while reporting an incomplete scan after a monitor file read fails. Preserve the last-good MoA summary and mark the trace source unreadable after a trace read failure.
+- Classify Cron claims as wedged only when their live owner is verified and the observed timeout has elapsed. Display other silent claims separately.
+- Advance Cron delivery ages and Hosted Rooms expiries from retained timestamps during a database outage. Preserve exact last-good totals when recomputation requires the database.
+- Show expired or unverified Gateway update evidence separately from a current update check.
+- Keep lifetime model usage available and mark the 24-hour and 7-day model totals unavailable when an older database lacks `last_seen`.
+- Refresh partial GGUF counts as soon as the directory visit budget grows.
+- Keep Docker's default Git ownership checks and validate dependency markers that can apply to ordinary, non-extra installs.
 - Keep cold Kanban refreshes healthy and absent when the root database path is rejected, while preserving last-good data after a warm replacement.
 - Report incomplete PR monitor and MoA trace scans. Give MoA traces their own health source so a read failure preserves the last-good trace readout and leaves other Operations data free to refresh.
 - Treat nonfinite Hosted Rooms peer expiries as expired in both cached and exact counts.

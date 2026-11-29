@@ -68,7 +68,7 @@ class GGUFInventory(NamedTuple):
 
 class GGUFInventoryCache:
     def __init__(self) -> None:
-        self._cached: tuple[Path, int, int, float, GGUFInventory] | None = None
+        self._cached: tuple[Path, int, int, float, GGUFInventory, int] | None = None
 
     def read(self, root_home: Path, now: float, budget: InventoryBudget) -> GGUFInventory:
         models = root_home / "models"
@@ -80,10 +80,12 @@ class GGUFInventoryCache:
         info = models.stat()
         signature = (models, info.st_ino, info.st_mtime_ns)
         cached = self._cached
+        available_entries = budget.remaining
         if (
             cached is not None
             and cached[:3] == signature
             and 0 <= now - cached[3] < _GGUF_CACHE_TTL_SECONDS
+            and (not cached[4].truncated or available_entries <= cached[5])
         ):
             return cached[4]
         try:
@@ -92,7 +94,7 @@ class GGUFInventoryCache:
             if cached is not None and cached[0] == models:
                 return cached[4]._replace(truncated=True)
             return GGUFInventory(truncated=True)
-        self._cached = (*signature, now, inventory)
+        self._cached = (*signature, now, inventory, available_entries)
         return inventory
 
 

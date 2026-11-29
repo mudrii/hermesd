@@ -2,13 +2,15 @@
 
 A real-time TUI monitoring dashboard for [Hermes Agent](https://github.com/NousResearch/hermes-agent).
 
-![hermesd overview](https://raw.githubusercontent.com/mudrii/hermesd/v2026.11.29/images/overview.png)
+![hermesd overview](https://raw.githubusercontent.com/mudrii/hermesd/3231a0bbe8cc90dca0f3346a7880bee4cb869fb5/images/overview.png)
 
-Screenshots show `v2026.11.29` rendered with synthetic demo data; no private Hermes state is included.
+This README describes the `2026.11.29` source tree. Screenshots use synthetic Hermes data and are pinned to the verified build's commit.
+
+[Latest GitHub release](https://github.com/mudrii/hermesd/releases/latest) · [Published PyPI versions](https://pypi.org/project/hermesd/#history)
 
 ## What’s New in 2026.11.29
 
-[**Release notes**](docs/releases/2026.11.29.md) · [**Installation and upgrades**](#installation)
+[**2026.11.29 release notes**](https://github.com/mudrii/hermesd/blob/main/docs/releases/2026.11.29.md) · [**Installation and upgrades**](#installation)
 
 This release tracks Hermes Agent v0.23 operational data, from gateway authority to Hosted Rooms handoffs and prompt-cache evidence.
 
@@ -20,7 +22,7 @@ This release tracks Hermes Agent v0.23 operational data, from gateway authority 
 
 Optional views depend on the records your Hermes Agent version produces; older schemas retain supported fallbacks. hermesd remains independently installed and read-only.
 
-**JSON snapshot consumers:** review the [compatibility and upgrade notes](docs/releases/2026.11.29.md#compatibility-and-upgrade-notes) for additive fields and the delegation ownership verdict.
+**JSON snapshot consumers** can review the [migration guide](https://github.com/mudrii/hermesd/blob/main/docs/releases/2026.11.29.md#json-snapshot-migration) for the additive fields and delegation ownership verdict.
 
 ## Why This Exists
 
@@ -92,7 +94,7 @@ See the Hermes Agent v0.23.5 sync and follow-up fixes in the [2026.11.29 changel
 
 The main dashboard shows all 13 panels at a glance. The header shows the installed `hermesd` version, profile mode, and time. Gateway status sits at the top and shows the PID and Hermes Agent version when available. This demo shows a stopped gateway and a red Discord status dot. Sessions and token costs sit side by side, and the footer shows keyboard shortcuts and refresh status.
 
-![Overview](https://raw.githubusercontent.com/mudrii/hermesd/v2026.11.29/images/overview.png)
+![Overview](https://raw.githubusercontent.com/mudrii/hermesd/3231a0bbe8cc90dca0f3346a7880bee4cb869fb5/images/overview.png)
 
 ### [1] Gateway & Platforms — Is Everything Connected?
 
@@ -118,7 +120,9 @@ The detail view adds a **Liveness** section (heartbeat age, incarnation count, r
 
 Sources: `state/gateway.heartbeat` (plus the witness node it advertises), `state/gateway.lifecycle.json`, `gateway-starts.log`, `logs/gateway-exit-diag.log` and its stat-only companions, `state/dashboard_clients.heartbeat`, the `gateway.respawn_storm` policy of root `config.yaml`, the `code_sha`/`code_version`/`config_generation`/`session_store`/`exit_reason`/`served_profiles`/`multiplex_standalone_reason` keys and the per-platform `ingress_url` of `gateway_state.json`, `logs/update_receipts/latest.json` and the archived `update_*.json` receipts beside it, `gateway_migration.json`, the `gateway.multiplex_profiles` and `gateway.restart_loop_guard` keys of `config.yaml`, the profile's `gateway/dead_targets.json`, `gateway/restart_loop.json`, `.restart_pending.json` and `serve_restart_pending/`, and the `gateway_heartbeats` / `delivery_obligations` tables of `state.db` (all optional; anything missing renders as `—`).
 
-![Gateway Detail](https://raw.githubusercontent.com/mudrii/hermesd/v2026.11.29/images/panel-01-gateway.png)
+Gateway shows stale or unavailable update checks separately from current update evidence.
+
+![Gateway Detail](https://raw.githubusercontent.com/mudrii/hermesd/3231a0bbe8cc90dca0f3346a7880bee4cb869fb5/images/panel-01-gateway.png)
 
 ### [2] Sessions — What’s Active and Where Did It Fork?
 
@@ -136,7 +140,7 @@ Press `2` to expand. An **Activity** section (hermes-agent 0.21 and newer) shows
 
 **Prompt-cache countdowns.** Hermesd checks the clock against the saved session route and the current compaction generation. If a current generation is known and the clock lacks a matching generation, its warmth is unknown. Sessions checks the first 50 sessions in the current sort and filter and displays up to eight clocks. The section shows the scan limit even when those 50 have no clocks.
 
-![Sessions Detail](https://raw.githubusercontent.com/mudrii/hermesd/v2026.11.29/images/panel-02-sessions.png)
+![Sessions Detail](https://raw.githubusercontent.com/mudrii/hermesd/3231a0bbe8cc90dca0f3346a7880bee4cb869fb5/images/panel-02-sessions.png)
 
 ### [3] Tokens / Cost — Where Are My Tokens Going?
 
@@ -144,13 +148,15 @@ Press `3` for the full per-session token breakdown plus recent `7d`/`30d` rollup
 
 The detail view also has **Daily Usage (14d)** (sessions, tokens, API calls and cost per local day), **By Source** (sessions, tokens and cost per session source for 24h and 7d), and **Top Sessions (7d)** (the five costliest sessions). These are derived from the session rows hermesd already loads, following upstream's insights and `/api/analytics/usage` views. The compact view ends with a 14-day token sparkline, so a short panel crops it first.
 
-![Tokens Detail](https://raw.githubusercontent.com/mudrii/hermesd/v2026.11.29/images/panel-03-tokens.png)
+The 24h and 7d model summaries use cumulative usage rows last seen within the window. A store without `last_seen` marks those windows unavailable and keeps its lifetime totals.
+
+![Tokens Detail](https://raw.githubusercontent.com/mudrii/hermesd/3231a0bbe8cc90dca0f3346a7880bee4cb869fb5/images/panel-03-tokens.png)
 
 ### [4] Tools — What's Available and What's Being Used?
 
 Press `4` for six sections: **Tool Calls** showing the current call leaders by name (tool names when the `messages` table provides them, otherwise fallback session labels), **Available Tools** listing the union of tools discovered across session files in a 3-column grid followed by a `Toolsets: N enabled · unavailable: … · N lazy · N disabled` line read from the `availability` block of `cache/banner_snapshot.json` (the compact view shows a `⚠ N toolsets unavailable` marker whenever any toolset failed to load), **Background Processes** showing the live registry (`spawn-ledger.json`, falling back to the legacy `processes.json`) with PID, purpose, port, profile, notify-on-complete, watch-pattern summary, start time, and command — a PID whose process is gone is marked with `✗`, a PID now held by a different process (checked against the ledger's `create_time`) is marked `✗ pid reused`, a live helper whose spawner is gone is marked `⚠ orphaned` (the case upstream's startup sweep reaps), and absent purpose/port/profile render as `—` — **Managed Tool Facts** and **LSP Servers** showing local tool and language-server inventory when present, and **Checkpoints** showing filesystem shadow repos with workdir name, commit depth, and latest checkpoint reason. The compact view shows the top callers plus the current background-process and checkpoint counts.
 
-![Tools Detail](https://raw.githubusercontent.com/mudrii/hermesd/v2026.11.29/images/panel-04-tools.png)
+![Tools Detail](https://raw.githubusercontent.com/mudrii/hermesd/3231a0bbe8cc90dca0f3346a7880bee4cb869fb5/images/panel-04-tools.png)
 
 ### [5] Config — Current Agent Configuration
 
@@ -164,7 +170,7 @@ A **Doctor (file checks)** row reports the raw-file drift `hermes doctor` warns 
 
 A **Config Backups** section dates the config itself from `backups/config/`: the newest `good` copy is rendered as "config last changed" with its age, corrupt snapshots are a hard alert, and `pre-setup`/migration stamps appear as an audit trail. Both caveats are stated on the panel: a good copy is written only when `config.yaml`'s bytes change, so an old stamp means an unchanged config rather than a stale reader, and the stamps are the writer's local time. Groups are ranked so the load-bearing `good`/`corrupt` rows survive the group cap, and truncation is flagged in both views. Under `--profile` these copies stay on the root config the panel displays (see `.codex/rules/source-ownership.md`).
 
-![Config Detail](https://raw.githubusercontent.com/mudrii/hermesd/v2026.11.29/images/panel-05-config.png)
+![Config Detail](https://raw.githubusercontent.com/mudrii/hermesd/3231a0bbe8cc90dca0f3346a7880bee4cb869fb5/images/panel-05-config.png)
 
 ### [6] Cron — Scheduled Jobs
 
@@ -186,7 +192,9 @@ Each job shows the model its next fire resolves to and where it came from — `p
 
 **Retention qualification.** hermes-agent prunes terminal execution history to `MAX_TERMINAL_EXECUTIONS` (1000) records, keeping the newest by `finished_at`; in-flight rows are never pruned. Every aggregate therefore describes *recorded attempts*, not every attempt that ever happened, and the detail view says so: a `Recorded attempts: N retained (M terminal) spanning Xs to Yh ago` line exposes the retained counts and the observed bounds. When the terminal count reaches the cap, a qualified warning notes that older terminal runs were pruned — and explicitly that a capped history does not by itself make any particular 24h window incomplete, since the retained span can cover far more than a day. `retention_cap` is `0` when the table could not be read at all, which is distinct from an empty one.
 
-![Cron Detail](https://raw.githubusercontent.com/mudrii/hermesd/v2026.11.29/images/panel-06-cron.png)
+A wedged claim requires a verified live owner and a timeout computed from observed settings. Literal Cron timeout keys in the root `.env` take precedence over the dashboard environment. Other claims silent for more than two hours appear separately.
+
+![Cron Detail](https://raw.githubusercontent.com/mudrii/hermesd/3231a0bbe8cc90dca0f3346a7880bee4cb869fb5/images/panel-06-cron.png)
 
 ### [7] Skills & Integrations — What's Installed?
 
@@ -208,7 +216,7 @@ An **MCP** section summarises `~/.hermes/cache/mcp_schema_cache.json`: how many 
 
 An **Integrations** section summarises profile-scoped integration stores as names and counts only: pairing codes pending (live within the 1 h TTL) and approvals per platform from `platforms/pairing/`, webhook subscription route names and enabled counts from `webhook_subscriptions.json`, `profile_routes` from `config.yaml` with the discriminator names they match on (never the ids), the monitoring health-export and OTLP flags, the webhook platform switch, the Langfuse plugin gate, and `telemetry/shared_metrics/metrics.sqlite3` counter rows, unpackaged periods, outbox counts by send state, error-row count and consent marks. Pairing codes, user ids, webhook secrets, telemetry payloads and error text are never read into state. The compact view adds pairing and throttling lines and a cooling count for credential pools.
 
-![Skills Detail](https://raw.githubusercontent.com/mudrii/hermesd/v2026.11.29/images/panel-07-skills.png)
+![Skills Detail](https://raw.githubusercontent.com/mudrii/hermesd/3231a0bbe8cc90dca0f3346a7880bee4cb869fb5/images/panel-07-skills.png)
 
 ### [8] Logs — What Just Happened?
 
@@ -218,19 +226,19 @@ The stream list is not one directory: **agent**, **gateway**, **errors**, **dash
 
 **Log health.** `mcp-stderr.log`, `gateway.error.log` and `workspace.log` are also scanned incrementally for counters: MCP server start banners per server and supervisor argparse errors, repeated ERROR/CRITICAL and exception signatures (numbers collapsed, text redacted), and pnpm `ELIFECYCLE` crash lines. hermesd remembers each file's inode and byte offset and reads only appended bytes — at most 256 KiB per stream per refresh, with a 2 MiB tail backfill the first time it sees a file — and starts over when the file is truncated or replaced. When the selected stream is one of these, a `Health:` line under the scope label shows the counters with 1h/24h rates, and panel 12 summarises them.
 
-![Logs Detail](https://raw.githubusercontent.com/mudrii/hermesd/v2026.11.29/images/panel-08-logs.png)
+![Logs Detail](https://raw.githubusercontent.com/mudrii/hermesd/3231a0bbe8cc90dca0f3346a7880bee4cb869fb5/images/panel-08-logs.png)
 
 ### [9] Profiles — Which Runtime State Am I Looking At?
 
 Press `9` for a read-only profile table discovered from `~/.hermes/profiles/*/`. It shows per-profile session count, latest log mtime, skill count, DB size, a **Files** column for `config.yaml`/`.env` presence (the per-profile checks `hermes doctor` prints), and a short `SOUL.md` excerpt when present. **Shared platform credentials** lists built-in platform credential key names set in more than one profile's `.env` (the default profile included). Only the names are compared: each value is checked for blankness and dropped, never stored or rendered, so a match is a name match, not proof of a shared token. A symlinked `.env` is skipped. Press `p` in this panel to cycle the viewed profile highlight without changing the dashboard's selected data source.
 
-![Profiles Detail](https://raw.githubusercontent.com/mudrii/hermesd/v2026.11.29/images/panel-09-profiles.png)
+![Profiles Detail](https://raw.githubusercontent.com/mudrii/hermesd/3231a0bbe8cc90dca0f3346a7880bee4cb869fb5/images/panel-09-profiles.png)
 
 ### [10] Memory — What Context Is Persisted?
 
 Press `0` to expand. The Memory panel shows the configured memory provider, memory-file count, `MEMORY.md` and `USER.md` word counts, a lightweight learning summary from skill usage and learned skill metadata (skills with `created_by` of `agent` or `learn`), `SOUL.md` size, and a short `SOUL.md` excerpt with the discovered memory files listed below.
 
-![Memory Detail](https://raw.githubusercontent.com/mudrii/hermesd/v2026.11.29/images/panel-10-memory.png)
+![Memory Detail](https://raw.githubusercontent.com/mudrii/hermesd/3231a0bbe8cc90dca0f3346a7880bee4cb869fb5/images/panel-10-memory.png)
 
 ### [11] Kanban — What Are Workers Doing?
 
@@ -238,11 +246,11 @@ Use `]` from panel 10 or `--snapshot-panel 11` to expand. The Kanban panel reads
 
 **Notify subscriptions and the breaker.** A `kanban_notify` source reads `kanban_notify_subs` from the same root-anchored board and reports, per subscription, the backlog of that task's own events newer than its cursor (`id > last_event_id`, as upstream's notifier claims them) — a growing backlog helps identify subscriptions whose delivery progress needs investigation; it does not establish watcher liveness. The panel shows subscriber counts rolled up per platform (case-insensitively, matching notifier routing), the total and worst backlog, a bounded worst-first table, and subscriptions whose `notifier_profile` names a profile that no longer exists; the default profile is excluded (upstream reports `"default"` for the root home) and orphan detection stays silent when `profiles/` itself cannot be read. The source fails independently of the board read. Review cards also carry their `completion_contract` (NULL = local-only, `OWNER/REPO` for PR publication, or an exact PR URL), and the Failures column doubles as a breaker read-out: `consecutive_failures` is upstream's trip counter (preserved across review reopens, not a retry budget) and the effective threshold follows upstream's order exactly — per-task `max_retries` (including an explicit `0`; a task with no failures is not shown as tripped) over the configured `kanban.failure_limit` over the default 2.
 
-![Kanban Detail](https://raw.githubusercontent.com/mudrii/hermesd/v2026.11.29/images/panel-11-kanban.png)
+![Kanban Detail](https://raw.githubusercontent.com/mudrii/hermesd/3231a0bbe8cc90dca0f3346a7880bee4cb869fb5/images/panel-11-kanban.png)
 
 ### [12] Operations — What Runtime Artifacts Exist?
 
-Use `]` from Kanban or `--snapshot-panel 12` to expand. The Operations panel summarizes dashboard background processes, Desktop build metadata, **Response Store** stats (conversation/response row counts + size from `response_store.db`), **Verification Evidence** from `verification_evidence.db`, active/waiting **Goals** from `state.db`, **MoA Traces** inventory and bounded latest-record metadata from `moa-traces/*.jsonl`, **Projects** from `projects.db` with missing primary paths, newest discovered repos, and verification/Kanban correlations, model-cache provider/model counts, cache ages, and PR monitor files across all of the agent's naming families (flat + subdirectory) with per-repo dedup. `cron/state/pr_monitor.json` is also read in its PR-keyed shape (a mapping of PR number to `{state, mergeable, title, updatedAt, …}`), which adds **Open** and **Conflict** columns to the PR table. A **Blocked scripts** row counts the shell scripts the agent refused to run under `cache/blocked-scripts/` with the newest age and the three newest file names — a bounded, symlink-safe, stat-only scan; the script contents are never read. It also reports **Delegations** from the `async_delegations` table in `state.db` — a compact `Delegations: N running · N failed · N undelivered` line whenever any counter is non-zero (running counts upstream's live states `running`/`stalling`/`finalizing`; failed also covers `timeout`, `stalled`, `unknown` and `interrupted`), and a detail table of the 10 newest delegations (id, state, delivery state and attempt count, the owner verdict from PID and recorded process birth, duration, the goal parsed out of `task_json`, and the status/error excerpt parsed out of `result_json`), alongside recent delegation manifests under `cache/delegation/live/<id>/`. Cards show task status, model/provider, exit reasons, and redacted tails from displayed task logs. Manifest counts do not establish that every recorded run is live; unreadable counted manifests are reported separately. Both JSON columns are size-capped before parsing and every excerpt is clipped to 80 characters. A **State DB** section reports the `schema_version`, database and WAL size, last auto-prune and auto-archive ages, `db_file_generation` and `fts_storage_version` from `state_meta`; all of it comes from the same mtime-cached `state.db` open as the goals, so a refresh never snapshots the (multi-hundred-megabyte) WAL database twice. **State Snapshots** summarizes `state-snapshots/` (count, total size, newest age) as its own `state_snapshots` health source: a loose `x.db` with its `-wal`/`-shm`/`-journal` files counts as one snapshot, snapshot directories are sized by a bounded, cached recursive walk, and each `manifest.json`'s label, file count, size, `failed_dbs` and `oversized_skipped` are shown, with snapshots that recorded failed databases flagged; and **Web UI Build** shows the short content hash and build age from `web-ui-build-stamp.json`. Delegation tables and build stamps are simply omitted when the agent version does not produce them. Legacy PID-only delegation rows are labelled accordingly. PR monitor and MoA trace scans signal when their visit limit makes results incomplete, and an unreadable MoA directory retains its last-good values.
+Use `]` from Kanban or `--snapshot-panel 12` to expand. The Operations panel summarizes dashboard background processes, Desktop build metadata, **Response Store** stats (conversation/response row counts + size from `response_store.db`), **Verification Evidence** from `verification_evidence.db`, active/waiting **Goals** from `state.db`, **MoA Traces** inventory and bounded latest-record metadata from `moa-traces/*.jsonl`, **Projects** from `projects.db` with missing primary paths, newest discovered repos, and verification/Kanban correlations, model-cache provider/model counts, cache ages, and PR monitor files across all of the agent's naming families (flat + subdirectory) with per-repo dedup. `cron/state/pr_monitor.json` is also read in its PR-keyed shape (a mapping of PR number to `{state, mergeable, title, updatedAt, …}`), which adds **Open** and **Conflict** columns to the PR table. A **Blocked scripts** row counts the shell scripts the agent refused to run under `cache/blocked-scripts/` with the newest age and the three newest file names — a bounded, symlink-safe, stat-only scan; the script contents are never read. It also reports **Delegations** from the `async_delegations` table in `state.db` — a compact `Delegations: N running · N failed · N undelivered` line whenever any counter is non-zero (running counts upstream's live states `running`/`stalling`/`finalizing`; failed also covers `timeout`, `stalled`, `unknown` and `interrupted`), and a detail table of the 10 newest delegations (id, state, delivery state and attempt count, the owner verdict from PID and recorded process birth, duration, the goal parsed out of `task_json`, and the status/error excerpt parsed out of `result_json`), alongside recent delegation manifests under `cache/delegation/live/<id>/`. Cards show task status, model/provider, exit reasons, and redacted tails from displayed task logs. Manifest counts do not establish that every recorded run is live; unreadable counted manifests are reported separately. Both JSON columns are size-capped before parsing and every excerpt is clipped to 80 characters. A **State DB** section reports the `schema_version`, database and WAL size, last auto-prune and auto-archive ages, `db_file_generation` and `fts_storage_version` from `state_meta`; all of it comes from the same mtime-cached `state.db` open as the goals, so a refresh never snapshots the (multi-hundred-megabyte) WAL database twice. **State Snapshots** summarizes `state-snapshots/` (count, total size, newest age) as its own `state_snapshots` health source: a loose `x.db` with its `-wal`/`-shm`/`-journal` files counts as one snapshot, snapshot directories are sized by a bounded, cached recursive walk, and each `manifest.json`'s label, file count, size, `failed_dbs` and `oversized_skipped` are shown, with snapshots that recorded failed databases flagged; and **Web UI Build** shows the short content hash and build age from `web-ui-build-stamp.json`. Delegation tables and build stamps are simply omitted when the agent version does not produce them. Legacy PID-only delegation rows are labelled accordingly. PR monitor scans signal incomplete results when they hit the visit limit or cannot read a file. An unreadable MoA directory or trace preserves its last-good values.
 
 **Delegation forensics.** A **Delegations** row now also accounts for the async subagent handoff durably recorded in `result_json`: the `Procs` column sums handed-off, orphaned (with runtime) and unread-completion counts across every per-child entry, including `partial` mid-flight rows, while session ids, commands and output tails are never copied out of the payload. **Live Delegation Transcripts** parses `cache/delegation/live/<id>/manifest.json` into one card per newest delegation — model, provider, task count, per-task status and exit reason, and a redacted tail of `task-<index>.log` derived from the task index rather than the manifest's stored path — with the run directory's mtime rendered as *dispatch* age (it does not advance while a task runs) and an explicit note that the live roster (per-task tool counts, steer state, depth) exists only in gateway memory and over RPC. The scan is bounded at every level: at most 200 run directories, a 64 KiB manifest cap, five cards, and task logs tailed only for the tasks a card actually displays. **Process Receipts** lists the newest `logs/process-results/proc_*.json` receipts with exit code, completion reason, ages and a doubly-redacted output tail (upstream redacts at write time, hermesd again at its own boundary); an absent directory renders as "no receipts yet", which the 7-day / 64-file retention makes the normal quiet-machine case. Two markers close the section: `Checkpoint Prune` compares the profile's `checkpoints/.last_prune` against **twice the configured** `checkpoints.min_interval_hours` (24 h by default) with the caveat inline that a fresh marker proves the wrapper ran, not that pruning succeeded; and a ROOT `spawn-ledger.json.corrupt` raises a red flag with its age — upstream's parking bay for an unparseable ledger, whose contents are never parsed.
 
@@ -252,7 +260,7 @@ Use `]` from Kanban or `--snapshot-panel 12` to expand. The Operations panel sum
 
 The **GGUF Inventory** row counts complete models and files on disk, including uppercase `.GGUF` names. The Agent's lowercase discovery pattern can exclude those names from its staged-model list.
 
-![Operations Detail](https://raw.githubusercontent.com/mudrii/hermesd/v2026.11.29/images/panel-12-operations.png)
+![Operations Detail](https://raw.githubusercontent.com/mudrii/hermesd/3231a0bbe8cc90dca0f3346a7880bee4cb869fb5/images/panel-12-operations.png)
 
 A **Database Recovery** section reports what hermes-agent's own repair code left beside `state.db`, as its own `db_recovery` health source: the repair-attempt ledger (`state.db.repair-attempts.json`) with its `failed_attempts`, its `last_attempt` as an age, and whether the recorded budget of 3 is exhausted; the settled forensic backups (`state.db.malformed-backup-*`) with count, total bytes including their `-wal`/`-shm`/`-journal` sidecars, and newest age; the retired-WAL generations (`state.db.retired-wal-*/`) with the newest one's `captured_at`, `trigger`, `wal.bytes` and `main.mode` read from its `manifest.json`; and the `state.db.repair.lock` / `state.db.auto-maintenance.lock` files as presence booleans. Mid-write artifacts — `.backup-staging-*`, `*.incomplete*` and `.partial` generations — get their own **In Progress** row and are never counted as completed captures. **This is presence and metadata only:** hermesd never runs a repair, a checkpoint or an integrity check, and never hashes the database (the live `state.db` is ~480 MB, and hashing it is exactly the expensive work excluded here) — the reader stats a bounded, symlink-safe directory listing and parses two small JSON documents, and it never opens `state.db` at all. Three wording rules follow from upstream's behaviour: a *successful* repair deletes the ledger, so `none — no failed repair recorded` is not evidence the database is healthy; `budget exhausted` counts the ledger's recorded failures and does not recompute the fingerprint upstream also matches them against, so it cannot tell whether the file changed since; and a lock *file* on disk is not a held lock, since upstream opens both with `a+b` and never deletes them. Note also that `~/.hermes/recovery/` is an operator-made remediation bundle directory that no upstream repair code writes, so it is deliberately not read as recovery evidence.
 
@@ -272,11 +280,15 @@ A **Skill Hygiene** section reads `skills/.usage.json`: how many skills were pat
 
 The scheduler table adds the last run's duration from `.curator_state`. The **Activity** section shows pruned built-ins from `skills/.curator_suppressed`, recent actions from a 64 KiB tail of `skills/.curator_ledger.jsonl`, and whether `skills/.locks/curator-run` blocks takeover. Hermesd checks the recorded boot identity and process start time for modern claims. A verified local owner can hold a claim beyond one hour. Foreign, unverifiable, and legacy PID-only claims use the one-hour aging rule. When a native process start is available, Hermesd compares it at the recorded fingerprint precision. Whole-second fallback observations use a small tolerance.
 
-![Curator Detail](https://raw.githubusercontent.com/mudrii/hermesd/v2026.11.29/images/panel-13-curator.png)
+![Curator Detail](https://raw.githubusercontent.com/mudrii/hermesd/3231a0bbe8cc90dca0f3346a7880bee4cb869fb5/images/panel-13-curator.png)
 
 ## Installation
 
-Requires Python 3.11+ on **Linux or macOS**, and an existing Hermes home from [Hermes Agent](https://github.com/NousResearch/hermes-agent). The default is `~/.hermes/`; use `--hermes-home PATH` for another location. Install hermesd independently so its dependency pins do not change the Agent’s environment.
+Use Python **3.11–3.14** on **Linux or macOS** for the CI-tested installation path. Hermesd requires an existing Hermes home from [Hermes Agent](https://github.com/NousResearch/hermes-agent). The default is `~/.hermes/`. Use `--hermes-home PATH` for another location and install hermesd independently of the Agent’s environment.
+
+On Python 3.15, the dependency pins can require source builds. An isolated macOS install passed smoke tests with C and Rust build tools. Use a CI-tested Python version if you want to install from wheels.
+
+The pip and uv tool commands install the version available on [PyPI](https://pypi.org/project/hermesd/#history). To try this source version before it is published, [build from source](#from-source).
 
 ### Via pip
 
@@ -295,7 +307,7 @@ hermesd --snapshot
 uv installs the CLI in its own isolated tool environment:
 
 ```bash
-uv tool install hermesd
+uv tool install --python 3.14 hermesd
 hermesd
 ```
 
@@ -313,7 +325,7 @@ hermesd --version
 
 ### From Source
 
-The checkout follows `main` and may include changes after the latest release. Use the `v2026.11.29` tag when you need the current release’s source (`git switch --detach v2026.11.29` after cloning).
+The checkout follows `main` and may include changes after the latest release. To build a published version, choose its tag from [GitHub Releases](https://github.com/mudrii/hermesd/releases) and switch to that tag after cloning.
 
 ```bash
 git clone https://github.com/mudrii/hermesd.git
@@ -394,7 +406,7 @@ hermesd --log-tail-bytes 8192
 
 Use `--no-color` to keep the live display, navigation, and refresh controls in a real terminal with colors disabled. Use `--snapshot` when you want a single text report.
 
-JSON snapshots contain `panel_num`, `panel_name`, and a `state` object. Dashboard fields live under `state` (for example, `state.usage_analytics`); selecting a panel annotates the full state rather than filtering it. See the [JSON migration guide](docs/releases/2026.11.29.md#json-snapshot-migration) for changed fields and examples.
+JSON snapshots contain `panel_num`, `panel_name`, and a `state` object. Dashboard fields live under `state` (for example, `state.usage_analytics`); selecting a panel annotates the full state rather than filtering it. See the [JSON migration guide](https://github.com/mudrii/hermesd/blob/main/docs/releases/2026.11.29.md#json-snapshot-migration) for the additive fields and their semantics.
 
 ### Environment Variables
 
@@ -568,7 +580,7 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full TDD-first contributor work
 
 ### Releases
 
-The [2026.11.29 release notes](docs/releases/2026.11.29.md) describe the current published release; [`CHANGELOG.md`](CHANGELOG.md) retains the development history. `main` can contain unreleased changes after a release tag.
+The [2026.11.29 release notes](https://github.com/mudrii/hermesd/blob/main/docs/releases/2026.11.29.md) describe this source version, and [`CHANGELOG.md`](CHANGELOG.md) keeps the development history. Check [GitHub Releases](https://github.com/mudrii/hermesd/releases) and [PyPI](https://pypi.org/project/hermesd/#history) for published versions.
 
 Follow the canonical [release policy](docs/ci-release-policy.md#release-eligibility-ci-04) before publishing. Update `pyproject.toml`, refresh `uv.lock`, and prepare the matching changelog/release notes; Nix derives the version from the package manifest. The exact release commit must pass the required CI gate on protected `main`. GitHub Release publication then checks eligibility, reruns the Python matrix and fresh security audits, builds and smoke-tests the distributions, and publishes to PyPI through the restricted environment using OIDC. Release tags are protected against updates and deletion.
 
@@ -622,7 +634,7 @@ hermesd/
                   ESTOP sentinel
   defaults.py          Shared refresh-rate and log-tail-bytes defaults
   db.py                Read-only SQLite with data_version caching
-  file_cache.py        (mtime, size, inode)-keyed JSON/YAML cache
+  file_cache.py        (mtime, size, inode, mode, ctime)-keyed JSON/YAML cache
   models.py            Pydantic models for dashboard state
   paths.py             HermesPaths root/profile path resolution (source
                        ownership: .codex/rules/source-ownership.md)
@@ -661,13 +673,13 @@ hermesd uses **TDD-first** contribution (see [`CONTRIBUTING.md`](CONTRIBUTING.md
 
 ## Requirements
 
-- **Python** >= 3.11
+- **Python** >= 3.11. CI tests 3.11–3.14.
 - **Hermes Agent** installed with `~/.hermes/` directory present
 - **Terminal** with 256-color or truecolor support
 
 ### Dependencies
 
-Three **direct** runtime dependencies are pinned for the published `2026.11.29` package:
+This source tree declares three exact direct runtime dependencies:
 
 | Package | Version | Purpose |
 |---------|---------|---------|

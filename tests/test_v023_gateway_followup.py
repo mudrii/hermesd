@@ -47,10 +47,13 @@ def test_aliased_home_matches_canonical_gateway_and_source_check(tmp_path: Path)
     _write_json(
         home / "source-checks" / f"{install_id}.json",
         identity={"root": str(canonical_install), "home": str(canonical_home), "head": _COMMIT},
-        status={"behind": 2, "updateAvailable": True},
+        ts=_NOW,
+        status={"supported": True, "behind": 2, "updateAvailable": True},
     )
 
-    with closing(Collector(alias, pid_exists=lambda pid: pid == _PID)) as collector:
+    with closing(
+        Collector(alias, pid_exists=lambda pid: pid == _PID, clock=lambda: _NOW)
+    ) as collector:
         snapshot = collector.collect()
 
     assert snapshot.gateway.running

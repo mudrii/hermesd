@@ -36,7 +36,7 @@ Rules that keep the gate honest:
 ## Branch protection (CI-03)
 
 `main` is protected by a classic branch protection rule. The live settings were
-verified on 13 September 2026:
+rechecked on 29 November 2026 (UTC):
 
 1. Integration into `main` is pull-request-only; direct pushes are rejected.
 2. Required check: the **`CI gate`** context, bound to the GitHub Actions app
@@ -50,7 +50,8 @@ verified on 13 September 2026:
 
 ## Release eligibility (CI-04)
 
-A tag is publish-eligible only when all of the following hold:
+The publication workflow enforces the following checks. Complete the
+[CI-24 human review](#manual-checks-ci-cannot-replace-ci-24) before publishing.
 
 1. The tagged commit belongs to the currently protected `main` history.
 2. The `release-eligibility` job resolves the CI workflow currently present
@@ -67,7 +68,7 @@ A tag is publish-eligible only when all of the following hold:
 4. The `pypi` GitHub environment accepts only `v*` tag refs. Publication uses
    OIDC trusted publishing after the eligibility and release-test jobs succeed.
 
-**Verified repository controls (13 September 2026):** the `pypi` environment
+A repository controls recheck on 29 November 2026 (UTC) confirmed the `pypi` environment
 has one deployment policy: pattern `v*`, type `tag`. The former `main`-branch
 policy was deleted. Publishing is automated with no required reviewers; its
 administrator bypass is disabled. The workflow still requires protected-`main`
@@ -106,8 +107,8 @@ after creation. They do not prove protected-`main` ancestry; the
   supported Intel Darwin source or drop `x86_64-darwin` from `flake.nix` and
   `.github/workflows/ci.yml` (`macos-15-intel`). Nixpkgs 26.05 is the final
   upstream release supporting this target. The platform decision is still
-  open. The Intel job passed at the `17a61a6` feature code checkpoint.
-  [Nixpkgs 26.05 support announcement](https://nixos.org/blog/announcements/2026/nixos-2605/) · [Intel Nix CI job](https://github.com/mudrii/hermesd/actions/runs/46269013927/job/141365493430)
+  open. The Intel job passed on the protected `main` release checkpoint `0181e7e`.
+  [Nixpkgs 26.05 support announcement](https://nixos.org/blog/announcements/2026/nixos-2605/) · [Intel Nix CI job](https://github.com/mudrii/hermesd/actions/runs/46283740934/job/141411579844)
 - Dependabot opens weekly PRs for GitHub Actions (minor/patch grouped,
   majors separate), uv, and Docker. Security alerts and security updates
   from repository settings are always active and unaffected by cadence.

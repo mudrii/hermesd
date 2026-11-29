@@ -13,6 +13,7 @@ import functools
 import hashlib
 import heapq
 import json
+import math
 import os
 import re
 import socket
@@ -122,6 +123,7 @@ from hermesd.collect.cron import (
     _cron_ticker_last_error,
     _cron_ticker_status,
     _cron_usage_state,
+    _cron_wedge_timeout,
     _CronDeliveryReadout,
     _delivery_target_label,
     _latest_cron_output_excerpt,
@@ -133,6 +135,7 @@ from hermesd.collect.cron import (
     _read_cron_dispatch_held,
     _read_cron_executions_state,
     _read_cron_notepad,
+    _read_cron_timeout_env,
     _read_recovery_ledger,
     _read_usage_audit_records,
     _recovery_ledger,
@@ -472,6 +475,7 @@ from hermesd.models import (
     ToolGatewayRoute,
     ToolsetAvailability,
     ToolStats,
+    UpdateCheckStatus,
     UsageAnalytics,
     WorkerIdentity,
 )
@@ -621,6 +625,7 @@ _GATEWAY_VERSION_FIELDS = (
     "hermes_version",
     "updates_behind",
     "update_available",
+    "update_check_status",
     "update_channel",
     "update_source_version",
     "update_ahead_of_release",
@@ -628,6 +633,9 @@ _GATEWAY_VERSION_FIELDS = (
     "update_held",
     "update_dirty",
 )
+# Match the tagged Agent source-check cache validity windows.
+_SOURCE_CHECK_TTL_SECONDS = 24 * 3600
+_SOURCE_CHECK_ERROR_TTL_SECONDS = 3600
 _FLEET_RELAY_FIELDS = ("fleet_relay",)
 _FLEET_CONNECTION_FIELDS = (
     "connections_present",
@@ -1024,7 +1032,9 @@ def _model_usage_from_rows(rows: list[dict[str, Any]]) -> tuple[ModelUsage, ...]
     )
 
 
-def _model_usage_totals(rows: list[dict[str, Any]]) -> ModelUsageTotals | None:
+def _model_usage_totals(rows: list[dict[str, Any]] | None) -> ModelUsageTotals | None:
+    if rows is None:
+        return None
     if not rows:
         return ModelUsageTotals()
     first = rows[0]
@@ -1883,6 +1893,7 @@ class Collector:
                 "cron_deliveries",
                 self._collect_cron_deliveries,
                 CronDeliveryQueueState,
+                fallback=self._last_cron_deliveries,
             ),
             _SourceSpec(
                 "cron_bot_chat",
@@ -3620,37 +3631,56 @@ class Collector:
 
     def _matching_source_check(
         self, home: Path, install: Path, installed_commit: str
-    ) -> dict[str, Any]:
+    ) -> tuple[UpdateCheckStatus, JsonMapping]:
+        no_match: tuple[UpdateCheckStatus, JsonMapping] = ("unknown", {})
         if not installed_commit:
-            return {}
+            return no_match
         sc_dir = home / "source-checks"
         if not _safe_child_path(sc_dir, self._paths.root_home) or not sc_dir.is_dir():
-            return {}
+            return no_match
         try:
             root = _resolve_path_or_oserror(self._paths.root_home)
             canonical_home = _resolve_path_or_oserror(home)
             canonical_install = _resolve_path_or_oserror(install)
         except OSError:
-            return {}
+            return no_match
         if not canonical_install.is_relative_to(root) or not canonical_home.is_relative_to(root):
-            return {}
+            return no_match
         install_id = hashlib.sha256(str(canonical_install).encode("utf-8")).hexdigest()[:16]
         expected = sc_dir / f"{install_id}.json"
 
-        def matching_status(path: Path) -> dict[str, Any]:
+        now = self._clock()
+
+        def matching_status(path: Path) -> tuple[UpdateCheckStatus, JsonMapping]:
             raw = self._read_json_confined(path)
             identity = _as_dict(raw.get("identity"))
             if identity.get("root") != str(canonical_install) or identity.get("home") not in (
                 None,
                 str(canonical_home),
             ):
-                return {}
+                return no_match
             if identity.get("head") != installed_commit:
-                return {}
-            return _as_dict(raw.get("status"))
+                return no_match
+            status = _as_dict(raw.get("status"))
+            observed_at = raw.get("ts")
+            if (
+                status.get("supported") is not True
+                or not isinstance(observed_at, (int, float))
+                or isinstance(observed_at, bool)
+                or (isinstance(observed_at, float) and not math.isfinite(observed_at))
+                or observed_at < 0
+                or observed_at > now
+            ):
+                return "unavailable", {}
+            failed = bool(status.get("error"))
+            ttl = _SOURCE_CHECK_ERROR_TTL_SECONDS if failed else _SOURCE_CHECK_TTL_SECONDS
+            if observed_at <= now - ttl:
+                return "stale", {}
+            return ("unavailable" if failed else "current"), status
 
-        if status := matching_status(expected):
-            return status
+        result = matching_status(expected)
+        if result[1]:
+            return result
         candidates: list[tuple[float, str, Path]] = []
         with contextlib.suppress(OSError), os.scandir(sc_dir) as entries:
             for entry in islice(entries, _BOUNDED_SCAN_LIMIT):
@@ -3668,20 +3698,29 @@ class Collector:
                         else:
                             heapq.heappushpop(candidates, candidate)
         for _, _, path in sorted(candidates, reverse=True):
-            if status := matching_status(path):
-                return status
-        return {}
+            alternative = matching_status(path)
+            if alternative[1]:
+                return alternative
+            if result[0] == "unknown":
+                result = alternative
+        return result
 
     def _read_source_check_info(
         self, *, launch_home: Path | None = None, installed_commit: str = ""
     ) -> dict[str, Any]:
         root = self._paths.shared_path()
         install = self._paths.shared_path("hermes-agent")
-        status = self._matching_source_check(launch_home or root, install, installed_commit)
-        if not status and launch_home and launch_home != root:
-            status = self._matching_source_check(root, install, installed_commit)
-        if not status:
-            status = dict(self._read_json_confined(self._paths.shared_path(".update_check")))
+        check_status, status = self._matching_source_check(
+            launch_home or root, install, installed_commit
+        )
+        if check_status == "unknown" and launch_home and launch_home != root:
+            check_status, status = self._matching_source_check(root, install, installed_commit)
+        if check_status == "unknown":
+            status = self._read_json_confined(self._paths.shared_path(".update_check"))
+            if status:
+                check_status = "unavailable" if status.get("error") else "current"
+        if check_status != "current":
+            status = {}
         raw_behind = status.get("behind")
         behind_int = (
             raw_behind
@@ -3695,6 +3734,7 @@ class Collector:
         return {
             "updates_behind": updates_behind,
             "update_available": update_available,
+            "update_check_status": check_status,
             "update_channel": _excerpt(status.get("channel") or "", 64),
             "update_source_version": _excerpt(status.get("sourceVersion") or "", 64),
             "update_ahead_of_release": status.get("aheadOfRelease") is True,
@@ -3818,13 +3858,15 @@ class Collector:
             raise RuntimeError("model usage rows are stale")
         if not any(usage.values()):
             return _EMPTY_MODEL_USAGE_BUNDLE
+        last_24h = usage.get("24h")
+        last_7d = usage.get("7d")
         return _ModelUsageBundle(
             usage_source="session_model_usage",
             all_time=_model_usage_from_rows(usage["all"]),
-            last_24h=_model_usage_from_rows(usage["24h"]),
-            last_7d=_model_usage_from_rows(usage["7d"]),
-            totals_24h=_model_usage_totals(usage["24h"]),
-            totals_7d=_model_usage_totals(usage["7d"]),
+            last_24h=_model_usage_from_rows(last_24h or []),
+            last_7d=_model_usage_from_rows(last_7d or []),
+            totals_24h=_model_usage_totals(last_24h),
+            totals_7d=_model_usage_totals(last_7d),
         )
 
     def _collect_active_surfaces(self) -> _ActiveSurfaceReadout:
@@ -4794,18 +4836,29 @@ class Collector:
         job_names = {job.job_id: job.name for job in cron.jobs if job.job_id}
         db_path = self._paths.shared_path("cron", "executions.db")
         # A symlink is an unsafe replacement even when its target is absent.
-        if db_path.is_symlink() or (
-            _exists_strict(db_path) and not _safe_child_path(db_path, self._paths.root_home)
-        ):
+        if not db_path.is_symlink() and not _exists_strict(db_path):
+            return CronExecutionsState()
+        if not _safe_child_path(db_path, self._paths.root_home):
             last = self._last_good_by_source.get("cron_executions")
             if last is not None and last.db_present:
                 raise RuntimeError("cron/executions.db replaced by unsafe path")
             return CronExecutionsState()
+        config = self._read_config_yaml()
+        env_settings = (
+            None
+            if config.error
+            else _read_cron_timeout_env(self._paths.shared_path(".env"), self._paths.root_home)
+        )
         return _read_cron_executions_state(
             db_path,
             job_names,
             now=self._clock(),
             root=self._paths.root_home,
+            wedge_timeout=None
+            if env_settings is None
+            else _cron_wedge_timeout(self._env, _as_dict(config.data.get("cron")), env_settings),
+            pid_exists=self._pid_exists,
+            process_start_times=self._process_start_times,
         )
 
     def _collect_cron_usage(self, cron: CronState) -> CronUsageState:
@@ -4827,6 +4880,14 @@ class Collector:
         job_names = {job.job_id: job.name for job in cron.jobs if job.job_id and job.name}
         return _cron_usage_state(audit, job_names, now=self._clock())
 
+    def _last_cron_deliveries(self) -> CronDeliveryQueueState:
+        cached = self._cron_delivery_cache
+        now = self._clock()
+        if cached is not None and cached[1].covers_window(now):
+            return cached[1].at(now)
+        last = self._last_good_by_source.get("cron_deliveries")
+        return last if isinstance(last, CronDeliveryQueueState) else CronDeliveryQueueState()
+
     def _collect_cron_deliveries(self) -> CronDeliveryQueueState:
         """The cron delivery handoff queue, ``cron/deliveries.db``.
 
@@ -4843,13 +4904,19 @@ class Collector:
         signature = _read_db_source_signature(db_path)
         now = self._clock()
         cached = self._cron_delivery_cache
-        if cached is not None and cached[0] == signature and cached[1].covers_window(now):
+        if (
+            cached is not None
+            and cached[0] == signature
+            and cached[1].failure_epochs is not None
+            and cached[1].covers_window(now)
+        ):
             return cached[1].at(now)
         readout = _read_cron_delivery_readout(
             db_path, now=now, protected_home=self._paths.root_home
         )
-        if readout.failure_epochs is not None and _read_db_source_signature(db_path) == signature:
-            self._cron_delivery_cache = (signature, readout)
+        self._cron_delivery_cache = (
+            (signature, readout) if _read_db_source_signature(db_path) == signature else None
+        )
         return readout.at(now)
 
     def _collect_cron_bot_chat(self) -> CronBotChatState:
@@ -5744,7 +5811,12 @@ class Collector:
         except (OSError, sqlite3.Error, RuntimeError) as exc:
             shared_fresh = False
             errors.append(f"shared-state.db: {_safe_exception_text(exc)}")
-        shared = self._hosted_rooms_shared
+        cached_shared = self._hosted_rooms_shared_cache
+        shared = (
+            cached_shared.at(now)
+            if not shared_fresh and cached_shared is not None
+            else self._hosted_rooms_shared
+        )
         standalone = shared.rooms if shared is not None else None
         pending = shared.pending if shared is not None else _PendingRoomHandoffs()
         known_pending_ids = self._hosted_rooms_resolved_pending & pending.room_ids
@@ -5844,6 +5916,7 @@ class Collector:
             cached is not None
             and cached.signature == signature
             and cached.include_standalone_ids == include_standalone_ids
+            and cached.raw.peer_counts_at_read is None
         ):
             return cached.at(now)
 
@@ -5864,8 +5937,9 @@ class Collector:
                 else frozenset(),
                 pending=_read_pending_room_handoffs(conn),
             )
-        if raw.peer_counts_at_read is None and _read_db_source_signature(db_path) == signature:
-            self._hosted_rooms_shared_cache = readout
+        self._hosted_rooms_shared_cache = (
+            readout if _read_db_source_signature(db_path) == signature else None
+        )
         return readout.at(now)
 
     def _read_imported_hosted_rooms(
@@ -6415,6 +6489,7 @@ class Collector:
         deduped: dict[str, PRMonitorSummary] = {}
         for path in sorted(paths):
             data = self._read_json_cached(path)
+            incomplete |= self._file_cache.last_read_failed(path)
             if not data:
                 continue
             summary = _pr_monitor_summary(path.name, data)

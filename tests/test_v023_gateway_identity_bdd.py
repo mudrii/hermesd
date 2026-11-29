@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -78,7 +79,13 @@ def test_stopped_gateway_keeps_installed_version_and_matching_update(hermes_home
             "home": str(hermes_home.resolve()),
             "head": "a" * 40,
         },
-        status={"behind": -1, "updateAvailable": True, "sourceVersion": "0.23.5"},
+        ts=_NOW,
+        status={
+            "supported": True,
+            "behind": -1,
+            "updateAvailable": True,
+            "sourceVersion": "0.23.5",
+        },
     )
     _json(
         hermes_home / "source-checks" / "other.json",
@@ -103,6 +110,104 @@ def test_stopped_gateway_keeps_installed_version_and_matching_update(hermes_home
     assert state.version_behind == 0
     assert state.update_available
     assert state.gateway.update_in_progress
+
+
+@pytest.mark.parametrize(("error", "ttl"), [("", 24 * 3600), ("offline", 3600)])
+def test_source_check_expires_with_clock_even_when_file_does_not_change(
+    hermes_home: Path, error: str, ttl: int
+) -> None:
+    installed = hermes_home / "hermes-agent"
+    commit = "a" * 40
+    _json(installed / "install-stamp.json", commit=commit, displayVersion="0.23.4")
+    _json(
+        hermes_home / "source-checks" / "matching.json",
+        identity={
+            "root": str(installed.resolve()),
+            "home": str(hermes_home.resolve()),
+            "head": commit,
+        },
+        ts=_NOW,
+        status={"supported": True, "behind": 2, "updateAvailable": True, "error": error},
+    )
+    # Expired modern evidence must not revive a leftover from the legacy reader.
+    _json(hermes_home / ".update_check", behind=5)
+
+    now = _NOW + ttl - 1
+    with closing(Collector(hermes_home, clock=lambda: now)) as collector:
+        fresh = collector.collect()
+        assert fresh.update_available is (not error)
+        assert fresh.gateway.update_check_status == ("unavailable" if error else "current")
+        now = _NOW + ttl
+        expired = collector.collect()
+
+    assert not expired.update_available
+    assert expired.version_behind == 0
+    assert expired.gateway.update_check_status == "stale"
+    for detail in (False, True):
+        rendered = render_to_str(render_gateway(expired, Theme(), detail=detail), width=160)
+        assert "update check stale" in rendered
+        assert "up to date" not in rendered
+
+
+@pytest.mark.parametrize("timestamp", [None, True, _NOW + 1, float("inf")])
+def test_invalid_source_check_timestamp_does_not_show_an_update(
+    hermes_home: Path, timestamp: object
+) -> None:
+    installed = hermes_home / "hermes-agent"
+    commit = "a" * 40
+    _json(installed / "install-stamp.json", commit=commit, displayVersion="0.23.4")
+    _json(
+        hermes_home / "source-checks" / "matching.json",
+        identity={
+            "root": str(installed.resolve()),
+            "home": str(hermes_home.resolve()),
+            "head": commit,
+        },
+        ts=timestamp,
+        status={"supported": True, "behind": 2, "updateAvailable": True},
+    )
+
+    with closing(Collector(hermes_home, clock=lambda: _NOW)) as collector:
+        state = collector.collect()
+
+    assert not state.update_available
+    assert state.gateway.update_check_status == "unavailable"
+    rendered = render_to_str(render_gateway(state, Theme(), detail=True), width=160)
+    assert "update check unavailable" in rendered
+    assert "up to date" not in rendered
+
+
+def test_source_check_prefers_fresh_alternative_to_expired_canonical_record(
+    hermes_home: Path,
+) -> None:
+    installed = hermes_home / "hermes-agent"
+    commit = "a" * 40
+    _json(installed / "install-stamp.json", commit=commit, displayVersion="0.23.4")
+    identity = {
+        "root": str(installed.resolve()),
+        "home": str(hermes_home.resolve()),
+        "head": commit,
+    }
+    install_id = hashlib.sha256(identity["root"].encode()).hexdigest()[:16]
+    _json(
+        hermes_home / "source-checks" / f"{install_id}.json",
+        identity=identity,
+        ts=_NOW - 24 * 3600,
+        status={"supported": True, "behind": 2, "updateAvailable": True},
+    )
+    _json(
+        hermes_home / "source-checks" / "alternative.json",
+        identity=identity,
+        ts=_NOW - 30,
+        status={"supported": True, "behind": 0, "updateAvailable": False},
+    )
+
+    with closing(Collector(hermes_home, clock=lambda: _NOW)) as collector:
+        state = collector.collect()
+
+    assert not state.update_available
+    assert state.gateway.update_check_status == "current"
+    assert "up to date" in render_to_str(render_gateway(state, Theme(), detail=True), width=160)
 
 
 @pytest.mark.parametrize("nearer_tag", ["v2026.11.29", "v0.23.4", "v0.023.6"])
@@ -285,7 +390,13 @@ def test_linked_checkout_requires_local_head_before_accepting_source_check(
                 "home": str(hermes_home.resolve()),
                 "head": head,
             },
-            status={"behind": 2, "updateAvailable": True, "sourceVersion": "0.23.6"},
+            ts=_NOW,
+            status={
+                "supported": True,
+                "behind": 2,
+                "updateAvailable": True,
+                "sourceVersion": "0.23.6",
+            },
         )
 
     if not confined:
@@ -304,7 +415,7 @@ def test_linked_checkout_requires_local_head_before_accepting_source_check(
         return original_run(args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", count_probes)
-    with closing(Collector(hermes_home)) as collector:
+    with closing(Collector(hermes_home, clock=lambda: _NOW)) as collector:
         stale = collector.collect()
         assert (stale.gateway.hermes_version, stale.update_available) == (
             "0.23.5" if confined else "0.23.4",

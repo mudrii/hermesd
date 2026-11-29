@@ -15,9 +15,9 @@ from hermesd.collect.common import _load_bounded_yaml, _open_regular_file
 T = TypeVar("T")
 JsonMapping = dict[str, object]
 JsonObjectList = list[JsonMapping]
-# (st_mtime_ns, st_size, st_ino): mtime alone misses a same-timestamp rewrite
-# on coarse-granularity filesystems, which would then be served stale forever.
-_Signature = tuple[int, int, int]
+# Size and inode complement mtime. Mode and ctime detect access changes,
+# including ACL edits that leave the mode bits unchanged.
+_Signature = tuple[int, int, int, int, int]
 
 # Upper bound on a single JSON/YAML document parsed whole and then retained for
 # the life of the process. ~/.hermes ships a 4.5 MB models_dev_cache.json, so
@@ -277,7 +277,7 @@ class LastGoodFileCache:
 
 
 def _signature(stat: os.stat_result) -> _Signature:
-    return stat.st_mtime_ns, stat.st_size, stat.st_ino
+    return stat.st_mtime_ns, stat.st_size, stat.st_ino, stat.st_mode, stat.st_ctime_ns
 
 
 def _is_json_mapping(value: object) -> TypeGuard[JsonMapping]:

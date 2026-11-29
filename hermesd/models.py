@@ -226,6 +226,9 @@ class DeadTargetSummary(BaseModel):
     age_seconds: float | None = None
 
 
+UpdateCheckStatus = Literal["unknown", "current", "stale", "unavailable"]
+
+
 class GatewayState(BaseModel):
     pid: int = 0
     # Live and serving: the recorded ``gateway_state`` is ``running`` or ``degraded``
@@ -247,6 +250,7 @@ class GatewayState(BaseModel):
     updates_behind: int = 0
     # True when source-checks/<id>.json reports updateAvailable (including behind == -1).
     update_available: bool = False
+    update_check_status: UpdateCheckStatus = "unknown"
     update_channel: str = ""
     update_source_version: str = ""
     update_ahead_of_release: bool = False
@@ -1478,8 +1482,10 @@ class CronExecutionsState(BaseModel):
     at_retention_cap: bool = False
     oldest_claimed_age_seconds: float | None = None
     newest_claimed_age_seconds: float | None = None
-    # Running/claimed rows with no progress_at (or claim) update for > 2 hours.
+    # Claims beyond the progress timeout with a verified live owner.
     wedged_claim_count: int = 0
+    # Other running/claimed rows silent for over two hours.
+    silent_claim_count: int = 0
 
 
 class CronJobUsage(BaseModel):
