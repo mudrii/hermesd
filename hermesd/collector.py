@@ -521,7 +521,7 @@ _EMPTY_STATE_DB_READ = StateDbRead(
 )
 
 
-def _state_db_readout(conn: sqlite3.Connection) -> _StateDbReadout:
+def _state_db_readout(conn: sqlite3.Connection, *, now: float) -> _StateDbReadout:
     """Every state.db-backed source's raw rows, read from one connection.
 
     Each table group is read independently; a failed group reads as empty and
@@ -541,7 +541,7 @@ def _state_db_readout(conn: sqlite3.Connection) -> _StateDbReadout:
         errors["gateway_ledgers"] = exc
     coordination = _read_session_coordination_rows(conn, errors)
     try:
-        hosted_rooms = _read_hosted_rooms_raw(conn)
+        hosted_rooms = _read_hosted_rooms_raw(conn, now=now)
     except sqlite3.Error as exc:
         errors["hosted_rooms_state_db"] = exc
     if errors.keys() >= _STATE_DB_SOURCES:
@@ -5528,8 +5528,8 @@ class Collector:
 
         Runs on the connection HermesDB already holds for the very same
         state.db, so the WAL is snapshotted once per change instead of twice
-        per tick; the readout is redone only when state.db (or its -wal)
-        changes and is shared by every source in a pass.
+        per tick. Every source shares that pass's readout. Unchanged
+        databases can reuse it when the projection can advance all deadlines.
         """
         db_path = self._paths.profile_path("state.db")
         if (
@@ -5551,11 +5551,14 @@ class Collector:
                 raise this_pass[1]
             return this_pass[1]
         try:
-            readout = self._db.run_readout(_state_db_readout)
+            now = self._clock()
+            readout = self._db.run_readout(lambda conn: _state_db_readout(conn, now=now))
         except sqlite3.Error as exc:
             self._state_db_pass_readout = (self._collect_pass, exc)
             raise
-        if readout.errors or signature is None:
+        hosted = readout.hosted_rooms
+        has_timed_counts = hosted is not None and hosted.peer_counts_at_read is not None
+        if readout.errors or signature is None or has_timed_counts:
             self._state_db_pass_readout = (self._collect_pass, readout)
         else:
             self._state_db_cache = (signature, readout)

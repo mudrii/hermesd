@@ -176,8 +176,8 @@ def _has_hosted_room_data(conn: sqlite3.Connection) -> bool:
     )
 
 
-def _read_hosted_rooms_raw(conn: sqlite3.Connection) -> _HostedRoomsRaw | None:
-    """Read clock-independent WA-19 hosted-room rows from ``state.db``; None when empty."""
+def _read_hosted_rooms_raw(conn: sqlite3.Connection, *, now: float) -> _HostedRoomsRaw | None:
+    """Read WA-19 hosted-room rows from ``state.db``; return None when empty."""
     if not _has_hosted_room_data(conn):
         return None
     active_room_count = 0
@@ -237,32 +237,6 @@ def _read_hosted_rooms_raw(conn: sqlite3.Connection) -> _HostedRoomsRaw | None:
     )
     revoked_grant_count = _table_count_or_zero(conn, "hosted_room_revoked_grants")
 
-    revoked_peers = 0
-    non_revoked_total = 0
-    peer_expiries: list[float] = []
-    if _table_exists(conn, "hosted_room_peer_reservations"):
-        revoked_peers = _count_rows(
-            conn,
-            "SELECT COUNT(*) FROM hosted_room_peer_reservations "
-            "WHERE typeof(revoked_at) IN ('integer', 'real') AND revoked_at > 0",
-        )
-        non_revoked_total = _count_rows(
-            conn,
-            "SELECT COUNT(*) FROM hosted_room_peer_reservations "
-            "WHERE NOT (typeof(revoked_at) IN ('integer', 'real') AND revoked_at > 0)",
-        )
-        expiry_rows = _query_rows(
-            conn,
-            "SELECT expires_at FROM hosted_room_peer_reservations "
-            "WHERE NOT (typeof(revoked_at) IN ('integer', 'real') AND revoked_at > 0) "
-            "AND typeof(expires_at) IN ('integer', 'real') LIMIT ?",
-            (_PEER_EXPIRY_ROW_LIMIT,),
-        )
-        for row in expiry_rows:
-            exp = _optional_epoch(row.get("expires_at"))
-            if exp is not None:
-                peer_expiries.append(exp)
-
     return _HostedRoomsRaw(
         active_room_count=active_room_count,
         disbanded_room_count=disbanded_room_count,
@@ -278,9 +252,7 @@ def _read_hosted_rooms_raw(conn: sqlite3.Connection) -> _HostedRoomsRaw | None:
         remote_run_count=remote_run_count,
         newest_remote_run_epoch=newest_remote_run_epoch,
         revoked_grant_count=revoked_grant_count,
-        revoked_peer_reservation_count=revoked_peers,
-        non_revoked_peer_total=non_revoked_total,
-        non_revoked_peer_expiries=tuple(peer_expiries),
+        **_peer_reservation_fields(conn, now=now, room_filter=_RoomFilter(), retain_expiries=True),
         **_deep_hosted_room_raw_fields(conn),
     )
 

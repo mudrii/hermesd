@@ -136,7 +136,7 @@ def test_an_unreadable_state_db_connection_raises_the_whole_readout() -> None:
     conn = sqlite3.connect(":memory:")
     conn.close()
     with pytest.raises(sqlite3.ProgrammingError):
-        _state_db_readout(conn)
+        _state_db_readout(conn, now=0)
 
 
 def test_a_failed_state_db_readout_is_attempted_once_per_pass(

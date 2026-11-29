@@ -14,6 +14,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -670,6 +671,49 @@ def test_hosted_rooms_counts_side_tables_and_peer_reservation_liveness(
     assert hosted.peer_reservation_count == 3
 
 
+@pytest.mark.parametrize("extra_rows", [0, 1], ids=["at-cache-limit", "above-cache-limit"])
+def test_primary_peer_reservation_counts_age_without_a_database_change(
+    hermes_home: Path, extra_rows: int
+) -> None:
+    non_revoked_count = hosted_rooms_module._PEER_EXPIRY_ROW_LIMIT + extra_rows
+    soon_count = non_revoked_count // 2
+    with closing(sqlite3.connect(hermes_home / "state.db")) as conn, conn:
+        create_shared_state_db(conn)
+        for index in range(non_revoked_count):
+            expires_at = _NOW + (30 if index < soon_count else 60)
+            insert_peer_reservation(conn, "room", str(index), expires_at=expires_at)
+        insert_peer_reservation(conn, "room", "revoked", expires_at=_NOW + 30, revoked_at=_NOW - 1)
+
+    now = _NOW
+    with (
+        closing(Collector(hermes_home, clock=lambda: now)) as collector,
+        patch(
+            "hermesd.collector._read_hosted_rooms_raw",
+            wraps=hosted_rooms_module._read_hosted_rooms_raw,
+        ) as readout,
+    ):
+        first = collector.collect().operations.hosted_rooms
+        assert first.live_peer_reservation_count == non_revoked_count
+        assert first.expired_peer_reservation_count == 0
+        assert first.revoked_peer_reservation_count == 1
+        assert first.peer_reservation_count == non_revoked_count + 1
+
+        warm = collector.collect().operations.hosted_rooms
+        assert warm == first
+
+        now += 30
+        refreshed = collector.collect()
+        hosted = refreshed.operations.hosted_rooms
+        assert hosted.live_peer_reservation_count == non_revoked_count - soon_count
+        assert hosted.expired_peer_reservation_count == soon_count
+        assert hosted.revoked_peer_reservation_count == 1
+        assert hosted.peer_reservation_count == non_revoked_count + 1
+        assert "hosted_rooms" not in refreshed.health.failed_sources
+        assert readout.call_count <= 3
+        if not extra_rows:
+            assert readout.call_count == 1
+
+
 def test_hosted_rooms_tolerates_a_legacy_schema_without_event_bytes(hermes_home: Path):
     conn = sqlite3.connect(str(hermes_home / "shared-state.db"))
     try:
@@ -1082,7 +1126,7 @@ def test_hosted_room_readout_retains_only_member_counts() -> None:
         conn.row_factory = sqlite3.Row
         create_shared_state_db(conn)
         insert_hosted_room(conn, "fixture", member_count=3)
-        raw = hosted_rooms_module._read_hosted_rooms_raw(conn)
+        raw = hosted_rooms_module._read_hosted_rooms_raw(conn, now=_NOW)
 
     assert raw is not None
     assert raw.room_rows[0]["member_count"] == 3
