@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import collections
-import hashlib
+import hmac
 import json
 import re
+import secrets
 import shlex
 import threading
 from typing import Any, NamedTuple
@@ -508,9 +509,9 @@ def _redact_secret_text_uncached(value: str) -> str:
 
 # Log tails, delegation goals and error excerpts are re-read unchanged on every
 # refresh, and the scan above is regex-heavy. Redaction is a pure function of
-# the text, so a bounded memo keyed by cryptographic digest removes repeat work
-# without retaining raw unredacted secrets in process memory; oversized text is
-# skipped and Collector.close() clears the memo on shutdown.
+# the text, so a bounded memo removes repeat work. An ephemeral secret key
+# keeps cache fingerprints local to this memo. Entries retain redacted text,
+# oversized text bypasses the memo, and Collector.close() clears it.
 _REDACTION_MEMO_SIZE = 1024
 _REDACTION_MEMO_MAX_CHARS = 4096
 
@@ -523,18 +524,18 @@ class _CacheInfo(NamedTuple):
 
 
 class _DigestRedactionMemo:
-    """Thread-safe bounded LRU keyed by (len, blake2b-128) so raw secrets aren't cached."""
+    """Thread-safe bounded LRU keyed by a per-memo HMAC-SHA256."""
 
     def __init__(self, maxsize: int) -> None:
         self._maxsize = maxsize
         self._lock = threading.Lock()
-        self._entries: collections.OrderedDict[tuple[int, bytes], str] = collections.OrderedDict()
+        self._digest_key = secrets.token_bytes(32)
+        self._entries: collections.OrderedDict[bytes, str] = collections.OrderedDict()
         self._hits = 0
         self._misses = 0
 
     def __call__(self, value: str) -> str:
-        digest = hashlib.blake2b(value.encode("utf-8", "surrogatepass"), digest_size=16).digest()
-        key = (len(value), digest)
+        key = hmac.digest(self._digest_key, value.encode("utf-8", "surrogatepass"), "sha256")
         with self._lock:
             cached = self._entries.get(key)
             if cached is not None:

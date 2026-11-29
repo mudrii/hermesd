@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from hermesd.collect.redaction import (
+    _DigestRedactionMemo,
     _redact_bare_credentials,
     _redact_command_string,
     _redact_malformed_url,
@@ -230,6 +231,17 @@ def test_redaction_memo_does_not_retain_raw_secret_keys_and_clears() -> None:
     assert all(secret not in str(k) for k in _redact_secret_text_memo._entries)
     clear_redaction_memo()
     assert _redact_secret_text_memo.cache_info().currsize == 0
+
+
+def test_redaction_memo_keys_are_local_to_each_cache() -> None:
+    first = _DigestRedactionMemo(maxsize=2)
+    second = _DigestRedactionMemo(maxsize=2)
+    sample = "password=fixture-value"
+
+    assert first(sample) == second(sample) == "password=[REDACTED]"
+    assert first._entries.keys().isdisjoint(second._entries)
+    assert first(sample) == "password=[REDACTED]"
+    assert first.cache_info().hits == 1
 
 
 def test_safe_exception_text_bounds_and_redacts_huge_exception() -> None:
