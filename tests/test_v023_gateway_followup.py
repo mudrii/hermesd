@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from hermesd import collector as collector_module
+from hermesd.collect import system as system_collect
 from hermesd.collect.system import _read_confined_git
 from hermesd.collector import Collector
 from hermesd.panels.gateway import render_gateway
@@ -151,6 +152,69 @@ def test_cold_git_read_rejects_redirected_config_and_objects(
     with pytest.raises(OSError, match="Refusing to inspect"):
         _read_confined_git(git_dir, "describe", "HEAD")
     assert calls == []
+
+
+@pytest.mark.parametrize("filename", ["config", "config.worktree"])
+def test_cold_git_read_rejects_unsupported_section_layout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str
+) -> None:
+    git_dir = tmp_path / "checkout.git"
+    git_dir.mkdir()
+    (git_dir / filename).write_bytes(b"[core] [user]\n  name = Fixture\n")
+
+    def unexpected_git(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Git must not run with unsupported repository config syntax")
+
+    monkeypatch.setattr(subprocess, "run", unexpected_git)
+    with pytest.raises(OSError, match="Refusing to inspect"):
+        _read_confined_git(git_dir, "describe", "HEAD")
+
+
+def test_cold_git_read_accepts_standard_config_sections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    git_dir = tmp_path / "checkout.git"
+    git_dir.mkdir()
+    (git_dir / "config").write_bytes(
+        b"\xef\xbb\xbf[core] # Local settings\r\n"
+        b"  repositoryformatversion = 0\r\n"
+        rb'[remote "mirror]\"name"]'
+        b"\r\n"
+        b'  url = "fixtures/[include]"\r\n'
+        b"[branch.main]\r\n"
+        b"  remote = origin\r\n"
+    )
+
+    def git_metadata(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, 0, "fixture metadata", "")
+
+    monkeypatch.setattr(subprocess, "run", git_metadata)
+    assert _read_confined_git(git_dir, "describe", "HEAD") == "fixture metadata"
+
+
+def test_linked_checkout_applies_confinement_to_common_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path.resolve()
+    common_dir = home / "checkout.git"
+    private_dir = common_dir / "worktrees" / "fixture"
+    private_dir.mkdir(parents=True)
+    marker = home / "agent" / ".git"
+    marker.parent.mkdir()
+    marker.write_text(f"gitdir: {private_dir}\n", encoding="utf-8")
+    (private_dir / "gitdir").write_text(f"{marker}\n", encoding="utf-8")
+    (private_dir / "commondir").write_text("../..\n", encoding="utf-8")
+    (private_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+
+    assert system_collect._linked_git_checkout(marker, home) == (common_dir, "refs/heads/main")
+
+    safe_child_path = system_collect._safe_child_path
+    monkeypatch.setattr(
+        system_collect,
+        "_safe_child_path",
+        lambda path, root: path != common_dir and safe_child_path(path, root),
+    )
+    assert system_collect._linked_git_checkout(marker, home) is None
 
 
 @pytest.mark.parametrize(

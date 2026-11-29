@@ -61,7 +61,9 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
     summary.add_row("Provider", provider_label)
     summary.add_row("Memory Files", str(memory.memory_file_count))
     if memory.drift_backup_count:
-        backups_preview = ", ".join(memory.drift_backup_files[:3])
+        backups_preview = ", ".join(
+            sanitize_terminal_text(name) for name in memory.drift_backup_files[:3]
+        )
         hidden = max(0, memory.drift_backup_count - min(3, len(memory.drift_backup_files)))
         count = memory.drift_backup_count
         noun = "backup" if count == 1 else "backups"

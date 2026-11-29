@@ -4818,7 +4818,7 @@ class Collector:
         store with the rest of ``cron``.
         """
         db_path = self._paths.shared_path("cron", "deliveries.db")
-        if not _exists_strict(db_path):
+        if not db_path.is_symlink() and not _exists_strict(db_path):
             self._cron_delivery_cache = None
             return CronDeliveryQueueState()
         if not _safe_child_path(db_path, self._paths.root_home) or not db_path.is_file():
@@ -4971,8 +4971,10 @@ class Collector:
     def _collect_kanban(self) -> KanbanState:
         cfg = self._read_yaml_reporting_stale()
         kanban_cfg = _as_dict(cfg.get("kanban"))
+        db_path = self._paths.shared_path("kanban.db")
+        symlinked = db_path.is_symlink()
         base_state = KanbanState(
-            db_present=_exists_strict(self._paths.shared_path("kanban.db")),
+            db_present=symlinked or _exists_strict(db_path),
             current_board=self._read_current_kanban_board(),
             dispatch_in_gateway=bool(kanban_cfg.get("dispatch_in_gateway")),
             dispatch_interval_seconds=_coerce_int(kanban_cfg.get("dispatch_interval_seconds")),
@@ -4980,15 +4982,14 @@ class Collector:
             auto_decompose=bool(kanban_cfg.get("auto_decompose")),
             failure_limit=_coerce_int(kanban_cfg.get("failure_limit")),
         )
-        db_path = self._paths.shared_path("kanban.db")
         last_kanban = self._last_good_by_source.get("kanban")
         if not self._present_or_confirmed_absent(
             "kanban.db",
-            _exists_strict(db_path),
+            base_state.db_present,
             had_last_good=last_kanban is not None and last_kanban.db_present,
         ):
             return self._with_kanban_boards(base_state)
-        if db_path.is_symlink() or not _path_resolves_under(db_path, self._paths.root_home):
+        if symlinked or not _path_resolves_under(db_path, self._paths.root_home):
             if last_kanban is not None and last_kanban.db_present:
                 raise RuntimeError("kanban.db replaced by unsafe path")
             return self._with_kanban_boards(base_state)
@@ -5117,8 +5118,8 @@ class Collector:
         """
         db_path = self._paths.shared_path("kanban.db")
         if (
-            not _exists_strict(db_path)
-            or db_path.is_symlink()
+            db_path.is_symlink()
+            or not _exists_strict(db_path)
             or not _path_resolves_under(db_path, self._paths.root_home)
         ):
             return state
@@ -5300,7 +5301,7 @@ class Collector:
         last = self._last_good_by_source.get("operations")
         if not self._present_or_confirmed_absent(
             db_path.name,
-            _exists_strict(db_path),
+            db_path.is_symlink() or _exists_strict(db_path),
             had_last_good=last is not None and last.response_store_present,
         ):
             self._sqlite_summary_cache.pop(db_path, None)
@@ -5470,7 +5471,12 @@ class Collector:
         if readout is None:
             return operations
         db_path = self._paths.profile_path("state.db")
-        update = _state_db_update(readout.state, now=self._clock(), pid_exists=self._pid_exists)
+        update = _state_db_update(
+            readout.state,
+            now=self._clock(),
+            pid_exists=self._pid_exists,
+            process_start_times=self._process_start_times,
+        )
         update["state_db_size_bytes"] = _file_size(db_path)
         update["state_db_wal_size_bytes"] = _file_size(db_path.with_name(f"{db_path.name}-wal"))
         update["delegation_live_log_count"] = _count_delegation_live_logs(
@@ -5504,7 +5510,8 @@ class Collector:
         An absent state.db goes through the absence guard; one made unsafe after
         a good read raises; a table-group error owned by this source re-raises.
         """
-        present = _exists_strict(self._paths.profile_path("state.db"))
+        db_path = self._paths.profile_path("state.db")
+        present = db_path.is_symlink() or _exists_strict(db_path)
         if not self._present_or_confirmed_absent(label, present, had_last_good=had_last_good):
             return None
         readout = self._read_state_db()
@@ -5525,8 +5532,8 @@ class Collector:
         """
         db_path = self._paths.profile_path("state.db")
         if (
-            not _exists_strict(db_path)
-            or db_path.is_symlink()
+            db_path.is_symlink()
+            or not _exists_strict(db_path)
             # Confined to profile_home, not root_home: a sibling profile's
             # state.db is still under the root, and this source is
             # profile-scoped. In root mode profile_home is root_home.
@@ -5677,11 +5684,15 @@ class Collector:
         root_db = self._paths.shared_path("state.db")
         errors: list[str] = []
         primary_fresh = True
+        readout: _StateDbReadout | None = None
         try:
             readout = self._state_db_for(
                 "hosted_rooms_state_db",
                 "profile hosted rooms state.db",
-                had_last_good=self._hosted_rooms_primary is not None,
+                had_last_good=(
+                    self._hosted_rooms_primary is not None
+                    or (profile_db == root_db and bool(self._hosted_rooms_resolved_pending))
+                ),
             )
             self._hosted_rooms_primary = readout.hosted_rooms if readout is not None else None
         except (OSError, sqlite3.Error, RuntimeError) as exc:
@@ -5710,36 +5721,33 @@ class Collector:
 
         imported = None
         if profile_db == root_db:
-            if not shared_fresh and shared is not None and shared.standalone is None:
+            # When the shared store is stale, its standalone rooms still own
+            # their totals. An unbounded set cannot be reconciled safely.
+            standalone_ids = (
+                shared.standalone if not shared_fresh and shared is not None else frozenset()
+            )
+            if standalone_ids is None:
                 primary = self._hosted_rooms_default_projection
-            elif not shared_fresh and shared is not None and (standalone_ids := shared.standalone):
-                # Keep counting the cached standalone copy of a moving room
-                # until we can read the shared DB's new handoff evidence.
-                if primary_fresh and primary is not None:
+            elif primary_fresh and readout is None:
+                known_pending_ids = frozenset()
+            elif standalone_ids or pending.room_ids:
+                if primary_fresh:
                     try:
-                        self._hosted_rooms_default_projection = self._db.run_readout(
-                            lambda conn: _read_hosted_rooms(
-                                conn, now=now, db_size_bytes=0, exclude_room_ids=standalone_ids
+                        # Use the same target snapshot for totals and evidence
+                        # that a pending room has been copied or retired.
+                        primary, known_pending_ids = self._db.run_readout(
+                            lambda conn: (
+                                _read_hosted_rooms(
+                                    conn, now=now, db_size_bytes=0, exclude_room_ids=standalone_ids
+                                ),
+                                _known_room_handoff_ids(conn, pending.room_ids),
                             )
                         )
                     except (OSError, sqlite3.Error, RuntimeError) as exc:
                         errors.append(f"handoff projection: {_safe_exception_text(exc)}")
-                if primary is not None:
+                        primary = self._hosted_rooms_default_projection
+                else:
                     primary = self._hosted_rooms_default_projection
-            if pending.room_ids and shared_fresh and primary_fresh:
-                try:
-                    if _exists_strict(root_db):
-                        # Membership and room totals must use the same target snapshot.
-                        primary, known_pending_ids = self._db.run_readout(
-                            lambda conn: (
-                                _read_hosted_rooms(conn, now=now, db_size_bytes=0),
-                                _known_room_handoff_ids(conn, pending.room_ids),
-                            )
-                        )
-                    else:
-                        known_pending_ids = frozenset()
-                except (OSError, sqlite3.Error, RuntimeError) as exc:
-                    errors.append(f"pending room handoffs: {_safe_exception_text(exc)}")
             self._hosted_rooms_default_projection = primary
         elif shared is not None and shared.handed_off:
             handed_off = shared.handed_off
@@ -5872,7 +5880,7 @@ class Collector:
         last = self._last_good_by_source.get("api_runs")
         if not self._present_or_confirmed_absent(
             db_path.name,
-            _exists_strict(db_path),
+            db_path.is_symlink() or _exists_strict(db_path),
             had_last_good=last is not None and last.api_runs.db_present,
         ):
             self._api_run_cache = None

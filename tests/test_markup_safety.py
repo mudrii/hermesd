@@ -1059,6 +1059,46 @@ def test_panel_strips_terminal_control_sequences(
         assert "beforeafter" in rendered
 
 
+def test_memory_detail_sanitizes_drift_backup_filename() -> None:
+    state = DashboardState(
+        memory=MemoryOverview(drift_backup_count=1, drift_backup_files=["MEMORY.md\x7f.backup"])
+    )
+
+    rendered = render_to_str(render_panel(10, state, Theme(), detail=True), no_color=True)
+
+    assert "MEMORY.md.backup" in rendered
+    assert "\x7f" not in rendered
+
+
+@pytest.mark.parametrize("count, suffix", [(1, ""), (3, "(+1 more)")])
+def test_hosted_room_detail_sanitizes_pending_labels_and_counts_overflow(
+    count: int, suffix: str
+) -> None:
+    state = DashboardState(
+        operations=OperationsState(
+            hosted_rooms=HostedRoomState(
+                db_present=True,
+                pending_handoff_count=count,
+                pending_handoff_rooms=[
+                    HostedRoomSummary(room_id="room\x7f-1", name="Plan\x7fning"),
+                    HostedRoomSummary(room_id="room\x7f-2"),
+                ],
+            )
+        )
+    )
+
+    rendered = render_to_str(
+        render_panel(12, state, Theme(), detail=True), width=160, no_color=True
+    )
+    row = next(line for line in rendered.splitlines() if "Pending Handoffs" in line)
+    expected = f"{count} · Planning (room-1) · room-2"
+    if suffix:
+        expected += f" · {suffix}"
+
+    assert row.strip(" │").endswith(expected)
+    assert "\x7f" not in row
+
+
 def test_split_field_markup_recombination_is_inert() -> None:
     """Adjacent untrusted fields carrying unmatched '[' and ']' never form live Rich markup."""
     theme = Theme()

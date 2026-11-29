@@ -38,6 +38,7 @@ from tests.test_collector_operations import (
     create_projects_db_tables,
     create_verification_evidence_db_tables,
 )
+from tests.test_v023_cron_delivery_cache import _create_queue
 
 _UTF8_CONTINUATION_RANGE = range(0x80, 0xC0)
 
@@ -755,6 +756,17 @@ def _setup_api_runs(home: Path) -> None:
     build_runs_db(home / "runs_idempotency.db")
 
 
+def _setup_cron_deliveries(home: Path) -> None:
+    def build(conn: sqlite3.Connection) -> None:
+        _create_queue(conn)
+        conn.execute(
+            "INSERT INTO deliveries (execution_id, status, created_at) "
+            "VALUES ('fixture', 'pending', '2026-04-10T00:00:00Z')"
+        )
+
+    _sqlite_file(home / "cron" / "deliveries.db", build)
+
+
 def _setup_moa(home: Path) -> None:
     (home / "moa-traces").mkdir()
     (home / "moa-traces" / "sess_moa.jsonl").write_text('{"event": "aggregate"}\n')
@@ -887,6 +899,82 @@ def test_a_reappearing_file_resets_the_absence_count(hermes_home: Path) -> None:
 
     assert "operations" in again.health.failed_sources
     assert again.operations.response_store_present is True
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        *(
+            case
+            for case in _GUARDED_FILES
+            if case.relpath in {"kanban.db", "response_store.db", "state.db", "runs_idempotency.db"}
+        ),
+        _GuardedFile(
+            "cron_deliveries",
+            "cron/deliveries.db",
+            _setup_cron_deliveries,
+            lambda s: s.cron_deliveries.pending_count,
+        ),
+    ],
+    ids=lambda case: case.relpath,
+)
+def test_dangling_sqlite_symlink_stays_degraded_until_the_store_returns(
+    forensic_hermes_home: Path, case: _GuardedFile
+) -> None:
+    case.setup(forensic_hermes_home)
+    path = forensic_hermes_home / case.relpath
+    saved = path.with_suffix(".saved")
+    c = Collector(forensic_hermes_home, pid_exists=lambda pid: pid == 12345)
+    try:
+        first = c.collect()
+        assert case.source not in first.health.failed_sources
+        good = case.value(first)
+        assert good
+
+        path.rename(saved)
+        path.symlink_to(path.with_suffix(".missing"))
+        for _ in range(2):
+            degraded = c.collect()
+            assert case.source in degraded.health.failed_sources
+            assert case.value(degraded) == good
+
+        path.unlink()
+        saved.rename(path)
+        recovered = c.collect()
+        assert case.source not in recovered.health.failed_sources
+        assert case.value(recovered) == good
+
+        if case.source == "cron_deliveries":
+            path.unlink()
+            deleted = c.collect()
+            assert case.source not in deleted.health.failed_sources
+            assert not deleted.cron_deliveries.db_present
+    finally:
+        c.close()
+
+
+def test_kanban_store_presence_does_not_probe_the_link_target(
+    forensic_hermes_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = forensic_hermes_home / "kanban.db"
+    path.unlink()
+    path.symlink_to(path.with_suffix(".missing"))
+    stat = Path.stat
+    target_probes: list[Path] = []
+
+    def tracked_stat(candidate: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if candidate == path and follow_symlinks:
+            target_probes.append(candidate)
+        return stat(candidate, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", tracked_stat)
+    c = Collector(forensic_hermes_home)
+    try:
+        state = c.collect()
+        assert state.kanban.task_count == 0
+        assert target_probes == []
+    finally:
+        c.close()
 
 
 @pytest.mark.parametrize(

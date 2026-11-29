@@ -326,9 +326,7 @@ _GIT_LOOSE_REF_VALIDATION_LIMIT = 8192
 _GIT_OBJECT_VALIDATION_LIMIT = 100_000
 _GIT_CONFIG_BYTE_LIMIT = 256 * 1024
 _GIT_POINTER_BYTE_LIMIT = 4096
-_GIT_CONFIG_INCLUDE = re.compile(
-    rb'^[ \t\r\v\f]*\[[ \t]*include(?:if)?(?:[ .\t"]|\])', re.IGNORECASE | re.MULTILINE
-)
+_GIT_CONFIG_SECTION = re.compile(rb'\[([a-zA-Z0-9.-]+)(?:\s+"(?:[^"\\]|\\.)*+")?\]\s*(?:[#;].*)?')
 
 _HERMES_STABLE_TAG = re.compile(r"v(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)")
 
@@ -451,6 +449,20 @@ def _read_confined_git(
     return _read_checkpoint_git(repo_dir, *args, timeout=timeout)
 
 
+def _confined_git_config(config: bytes) -> bool:
+    """Allow one section per line so every possible include section is checked."""
+    if b"\x00" in config:
+        return False
+    for line in config.removeprefix(b"\xef\xbb\xbf").split(b"\n"):
+        header = line.lstrip()
+        if not header.startswith(b"["):
+            continue
+        section = _GIT_CONFIG_SECTION.fullmatch(header)
+        if section is None or section[1].partition(b".")[0].lower() in (b"include", b"includeif"):
+            return False
+    return True
+
+
 def _validate_confined_git_contents(repo_dir: Path) -> None:
     """Check deeper Git metadata only when a subprocess needs to read the store."""
     for name in ("config", "config.worktree"):
@@ -459,10 +471,10 @@ def _validate_confined_git_contents(repo_dir: Path) -> None:
                 config = handle.read(_GIT_CONFIG_BYTE_LIMIT + 1)
         except FileNotFoundError:
             continue
-        if len(config) > _GIT_CONFIG_BYTE_LIMIT or _GIT_CONFIG_INCLUDE.search(
-            config.removeprefix(b"\xef\xbb\xbf")
-        ):
-            raise OSError("Refusing to inspect oversized or redirected Git configuration")
+        if len(config) > _GIT_CONFIG_BYTE_LIMIT or not _confined_git_config(config):
+            raise OSError(
+                "Refusing to inspect oversized, redirected, or unsupported Git configuration"
+            )
 
     directories = [repo_dir / "objects"]
     visited = 0
@@ -550,6 +562,8 @@ def _linked_git_checkout(marker: Path, root: Path) -> tuple[Path, str] | None:
     if git_dir.parent.name != "worktrees":
         return None
     common_dir = git_dir.parent.parent
+    if not _safe_child_path(common_dir, root):
+        return None
     backlink = _read_git_pointer(git_dir / "gitdir", root)
     common = _read_git_pointer(git_dir / "commondir", root)
     if (

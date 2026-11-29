@@ -704,11 +704,12 @@ def _hosted_room_summary_table(hosted: HostedRoomState, theme: Theme) -> Table:
     )
     if hosted.pending_handoff_count:
         labels = [str(hosted.pending_handoff_count)]
-        labels.extend(
-            f"{room.name} ({room.room_id})" if room.name else room.room_id
-            for room in hosted.pending_handoff_rooms
-        )
-        if more := hosted.pending_handoff_count - len(hosted.pending_handoff_rooms):
+        for room in hosted.pending_handoff_rooms:
+            name = sanitize_terminal_text(room.name)
+            room_id = sanitize_terminal_text(room.room_id)
+            labels.append(f"{name} ({room_id})" if name else room_id)
+        more = hosted.pending_handoff_count - len(hosted.pending_handoff_rooms)
+        if more > 0:
             labels.append(f"(+{more} more)")
         table.add_row("Pending Handoffs", Text(" · ".join(labels), style=theme.ui_warn))
     table.add_row(
@@ -1179,7 +1180,7 @@ def _delegations_table(ops: OperationsState, theme: Theme) -> Table:
             escape(delegation.delegation_id) or "—",
             escape(delegation.state) or "—",
             delivery,
-            "alive" if delegation.owner_alive else "—",
+            _delegation_owner_label(delegation),
             fmt_age_seconds(delegation.duration_seconds),
             escape(delegation.goal) or "—",
             escape(delegation.error_excerpt) or escape(delegation.result_status) or "—",
@@ -1188,6 +1189,19 @@ def _delegations_table(ops: OperationsState, theme: Theme) -> Table:
     if not ops.delegations:
         table.add_row("—", "—", "—", "—", "—", "—", "—", "—")
     return table
+
+
+def _delegation_owner_label(delegation: DelegationInfo) -> str:
+    identity = delegation.owner_identity
+    if identity == WorkerIdentity.LEGACY:
+        return "PID only"
+    if identity == WorkerIdentity.LIVE or (
+        identity == WorkerIdentity.NONE and delegation.owner_alive
+    ):
+        return "alive"
+    if identity == WorkerIdentity.DEAD:
+        return "gone"
+    return identity.value or "—"
 
 
 def _live_manifest_sections(ops: OperationsState, theme: Theme) -> list[RenderableType]:

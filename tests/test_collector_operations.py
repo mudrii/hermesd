@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import subprocess
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from subprocess import CompletedProcess
 
@@ -23,7 +24,7 @@ from hermesd.collector import (
     Collector,
     _git_checkpoint_summary,
 )
-from hermesd.models import PRMonitorSummary
+from hermesd.models import PRMonitorSummary, WorkerIdentity
 from hermesd.panels import render_panel
 from hermesd.theme import Theme
 from tests.conftest import (
@@ -1226,7 +1227,7 @@ def _open_state_db(home: Path) -> sqlite3.Connection:
 
 
 def test_delegations_happy_path(hermes_home: Path, sample_db: Path):
-    ops = _collect_ops(hermes_home, pid_exists=lambda pid: pid == 4242).operations
+    ops = _collect_ops(hermes_home).operations
     assert ops.delegation_count == 3
     assert ops.delegation_running_count == 1
     assert ops.delegation_failed_count == 1
@@ -1239,7 +1240,6 @@ def test_delegations_happy_path(hermes_home: Path, sample_db: Path):
     running = ops.delegations[0]
     assert running.state == "running"
     assert running.goal == "crawl the docs"
-    assert running.owner_alive is True
     failed = ops.delegations[1]
     assert failed.result_status == "error"
     assert failed.error_excerpt == "boom in the worker"
@@ -1286,6 +1286,98 @@ def test_delegation_counts_follow_upstream_live_and_failed_states(hermes_home: P
 def test_delegation_owner_alive_uses_injected_pid_exists(hermes_home: Path, sample_db: Path):
     ops = _collect_ops(hermes_home, pid_exists=lambda pid: False).operations
     assert all(not d.owner_alive for d in ops.delegations)
+
+
+def test_delegation_owner_identity_refreshes_and_renders(hermes_home: Path) -> None:
+    birth = 1_775_791_399
+    conn = _open_state_db(hermes_home)
+    create_async_delegations_table(conn)
+    for delegation_id, pid, started in (
+        ("matched", 4101, birth * 100),
+        ("replaced", 4101, (birth - 100) * 100),
+        ("unobservable", 4102, birth * 100),
+        ("departed", 4103, birth * 100),
+        ("legacy", 4104, None),
+        ("unrecorded", 4105, 0),
+        ("malformed", 4101, f"unexpected|{birth * 100}"),
+    ):
+        insert_delegation(
+            conn, delegation_id, state="running", owner_pid=pid, owner_started_at=started
+        )
+    conn.commit()
+    conn.close()
+
+    actual_starts = {4101: birth + 1.0}
+    probes: list[tuple[int, ...]] = []
+
+    def process_start_times(pids: Sequence[int]) -> dict[int, float]:
+        if any(4101 <= pid <= 4105 for pid in pids):
+            probes.append(tuple(pids))
+        return {pid: actual_starts[pid] for pid in pids if pid in actual_starts}
+
+    collector = Collector(
+        hermes_home,
+        clock=_fixed_clock,
+        pid_exists=lambda pid: pid in {4101, 4102, 4104, 4105},
+        process_start_times=process_start_times,
+    )
+    try:
+        state = collector.collect()
+        by_id = {row.delegation_id: row for row in state.operations.delegations}
+        assert by_id["replaced"].owner_alive is False
+        assert {key: (row.owner_identity, row.owner_alive) for key, row in by_id.items()} == {
+            "matched": (WorkerIdentity.LIVE, True),
+            "replaced": (WorkerIdentity.REUSED, False),
+            "unobservable": (WorkerIdentity.UNVERIFIED, False),
+            "departed": (WorkerIdentity.DEAD, False),
+            "legacy": (WorkerIdentity.LEGACY, True),
+            "unrecorded": (WorkerIdentity.UNVERIFIED, False),
+            "malformed": (WorkerIdentity.UNVERIFIED, False),
+        }
+        assert probes == [(4101, 4102)]
+
+        text = render_to_str(render_panel(12, state, Theme(), detail=True), width=160)
+        for delegation_id, label in (
+            ("matched", "alive"),
+            ("replaced", "reused"),
+            ("unobservable", "unverified"),
+            ("departed", "gone"),
+            ("legacy", "PID only"),
+        ):
+            assert any(delegation_id in line and label in line for line in text.splitlines())
+        assert str(birth * 100) not in state.operations.model_dump_json()
+
+        actual_starts[4101] += 100.0
+        refreshed = collector.collect()
+        refreshed_match = next(
+            row for row in refreshed.operations.delegations if row.delegation_id == "matched"
+        )
+        assert refreshed_match.owner_identity == WorkerIdentity.REUSED
+        assert refreshed_match.owner_alive is False
+        assert probes == [(4101, 4102), (4101, 4102)]
+    finally:
+        collector.close()
+
+
+def test_delegation_legacy_schema_keeps_pid_only_liveness(hermes_home: Path) -> None:
+    conn = _open_state_db(hermes_home)
+    conn.execute(
+        "CREATE TABLE async_delegations (delegation_id TEXT, state TEXT, delivery_state TEXT, "
+        "dispatched_at REAL, owner_pid INTEGER)"
+    )
+    conn.execute(
+        "INSERT INTO async_delegations VALUES (?, ?, ?, ?, ?)",
+        ("legacy-schema", "running", "pending", _FIXED_NOW - 10, 4104),
+    )
+    conn.commit()
+    conn.close()
+
+    state = _collect_ops(hermes_home, pid_exists=lambda pid: pid == 4104)
+    entry = state.operations.delegations[0]
+    assert entry.owner_alive is True
+    assert entry.owner_identity == WorkerIdentity.LEGACY
+    text = render_to_str(render_panel(12, state, Theme(), detail=True), width=160)
+    assert any("legacy-schema" in line and "PID only" in line for line in text.splitlines())
 
 
 def test_delegation_table_absent_leaves_counts_at_zero(hermes_home: Path):

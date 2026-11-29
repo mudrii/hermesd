@@ -100,6 +100,96 @@ def test_a_new_handoff_cannot_double_count_a_stale_standalone_room(hermes_home: 
     assert "hosted_rooms" in current.health.failed_sources
 
 
+@pytest.mark.parametrize("profile", [None, "coding"], ids=["root", "named-profile"])
+def test_degraded_shared_store_reconciles_pending_handoffs_from_the_target(
+    profiled_hermes_home: Path, profile: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(collector_module, "MAX_HOSTED_ROOM_LIST", 1)
+    shared = profiled_hermes_home / "shared-state.db"
+    target = profiled_hermes_home / "state.db"
+    _seed_room(shared, "standalone", initialize=True)
+    for room_id in ("a-pending", "b-copied", "c-retired"):
+        _seed_room(shared, room_id, handed_off=True)
+    with closing(sqlite3.connect(target)) as conn, conn:
+        create_shared_state_db(conn)
+
+    with closing(
+        Collector(profiled_hermes_home, profile_name=profile, clock=lambda: _NOW)
+    ) as collector:
+        initial = collector.collect()
+        rooms = initial.operations.hosted_rooms
+        assert rooms.active_room_count == 1
+        assert rooms.pending_handoff_count == 3
+        assert [room.room_id for room in rooms.pending_handoff_rooms] == ["a-pending"]
+        assert "hosted_rooms" not in initial.health.failed_sources
+
+        original_shared = shared.read_bytes()
+        shared.write_bytes(b"unreadable SQLite fixture")
+        _seed_room(target, "b-copied")
+        # The cached standalone copy must keep counting at most once as well.
+        _seed_room(target, "standalone")
+        with closing(sqlite3.connect(target)) as conn, conn:
+            conn.execute(
+                "INSERT INTO hosted_room_retired_ids (room_id, retired_at) VALUES ('c-retired', ?)",
+                (_NOW - 1,),
+            )
+
+        degraded = collector.collect()
+        rooms = degraded.operations.hosted_rooms
+        assert rooms.active_room_count == 2
+        assert rooms.event_count == 2
+        assert rooms.pending_handoff_count == 1
+        assert [room.room_id for room in rooms.pending_handoff_rooms] == ["a-pending"]
+        assert "hosted_rooms" in degraded.health.failed_sources
+
+        original_target = target.read_bytes()
+        target.write_bytes(b"unreadable SQLite fixture")
+        stale = collector.collect()
+        assert stale.operations.hosted_rooms == rooms
+        assert "hosted_rooms" in stale.health.failed_sources
+
+        target.write_bytes(original_target)
+        shared.write_bytes(original_shared)
+        with closing(sqlite3.connect(shared)) as conn, conn:
+            conn.execute("UPDATE hosted_rooms SET authority_gateway_id = 'install:gateway-store'")
+        recovered = collector.collect()
+        assert recovered.operations.hosted_rooms == rooms
+        assert "hosted_rooms" not in recovered.health.failed_sources
+
+
+@pytest.mark.parametrize("shared_fails", [False, True], ids=["healthy-shared", "degraded-shared"])
+def test_retirement_only_target_resolves_pending_room(
+    hermes_home: Path, shared_fails: bool
+) -> None:
+    shared = hermes_home / "shared-state.db"
+    target = hermes_home / "state.db"
+    _seed_room(shared, "retiring", initialize=True, handed_off=True)
+    with closing(sqlite3.connect(target)) as conn, conn:
+        create_shared_state_db(conn)
+
+    with closing(Collector(hermes_home, clock=lambda: _NOW)) as collector:
+        assert collector.collect().operations.hosted_rooms.pending_handoff_count == 1
+        if shared_fails:
+            shared.write_bytes(b"unreadable SQLite fixture")
+        with closing(sqlite3.connect(target)) as conn, conn:
+            conn.execute(
+                "INSERT INTO hosted_room_retired_ids (room_id, retired_at) VALUES ('retiring', ?)",
+                (_NOW - 1,),
+            )
+
+        retired = collector.collect()
+        assert retired.operations.hosted_rooms.active_room_count == 0
+        assert retired.operations.hosted_rooms.pending_handoff_count == 0
+        assert ("hosted_rooms" in retired.health.failed_sources) == shared_fails
+
+        target.unlink()
+        target.symlink_to(hermes_home / "missing.db")
+        for _ in range(2):
+            stale = collector.collect()
+            assert stale.operations.hosted_rooms.pending_handoff_count == 0
+            assert "hosted_rooms" in stale.health.failed_sources
+
+
 def test_default_rooms_remain_visible_when_both_stores_fail_at_once(hermes_home: Path) -> None:
     shared = hermes_home / "shared-state.db"
     primary = hermes_home / "state.db"

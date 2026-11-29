@@ -11,7 +11,7 @@ import os
 import re
 import shlex
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain, islice
 from pathlib import Path
@@ -57,6 +57,7 @@ from hermesd.collect.sqlite_util import (
     _table_count_or_zero,
     _table_exists,
 )
+from hermesd.collect.system import _fingerprint_start_epoch, _worker_identity
 from hermesd.models import (
     CHECKPOINT_PRUNE_INTERVAL_SECONDS,
     CacheDirUsage,
@@ -76,6 +77,7 @@ from hermesd.models import (
     StateSnapshotSummary,
     VerificationEventSummary,
     VerificationRootSummary,
+    WorkerIdentity,
 )
 from hermesd.paths import HermesPaths
 
@@ -243,12 +245,26 @@ def _state_db_update(
     *,
     now: float,
     pid_exists: Callable[[int], bool],
+    process_start_times: Callable[[Sequence[int]], Mapping[int, float]],
 ) -> dict[str, Any]:
     """Turn a cached state.db read into a fresh OperationsState update."""
+    owner_pids = {_coerce_pid(row.get("owner_pid")) for row in read.delegation_rows}
+    live_owner_pids = {pid for pid in owner_pids if pid and pid_exists(pid)}
+    fingerprinted_pids = sorted(
+        {
+            pid
+            for row in read.delegation_rows
+            if isinstance(started := row.get("owner_started_at"), int)
+            and started > 0
+            and (pid := _coerce_pid(row.get("owner_pid"))) in live_owner_pids
+        }
+    )
+    observed = process_start_times(fingerprinted_pids) if fingerprinted_pids else {}
     update: dict[str, Any] = dict(read.goal_update)
     update.update(read.delegation_counts)
     update["delegations"] = [
-        _delegation_from_row(row, now, pid_exists) for row in read.delegation_rows
+        _delegation_from_row(row, now, live_owner_pids.__contains__, observed)
+        for row in read.delegation_rows
     ]
     update["state_db_schema_version"] = read.schema_version
     update["state_db_file_generation"] = read.meta.get("db_file_generation", "")
@@ -286,6 +302,7 @@ _DELEGATION_SELECT_COLUMNS = (
     "task_json",
     "result_json",
     "owner_pid",
+    "owner_started_at",
 )
 
 
@@ -333,6 +350,7 @@ def _delegation_from_row(
     row: dict[str, Any],
     now: float,
     pid_exists: Callable[[int], bool],
+    observed: Mapping[int, float],
 ) -> DelegationInfo:
     dispatched_at = _coerce_float(row.get("dispatched_at"))
     completed_at = _optional_epoch(row.get("completed_at"))
@@ -341,6 +359,14 @@ def _delegation_from_row(
     result = _first_delegation_result(result_object)
     handed_off, orphaned, unread = _delegation_process_counts(result_object)
     owner_pid = _coerce_pid(row.get("owner_pid"))
+    owner_started = row.get("owner_started_at")
+    owner_identity = _worker_identity(
+        owner_pid,
+        _fingerprint_start_epoch(str(owner_started)) if isinstance(owner_started, int) else None,
+        observed,
+        pid_exists,
+        legacy=owner_started is None,
+    )
     return DelegationInfo(
         delegation_id=str(row.get("delegation_id") or ""),
         origin_session=str(row.get("origin_session") or row.get("origin_session_id") or ""),
@@ -356,7 +382,8 @@ def _delegation_from_row(
             str(result.get("error") or "") or str(result.get("summary") or ""),
             _DELEGATION_TEXT_MAX_CHARS,
         ),
-        owner_alive=owner_pid > 0 and pid_exists(owner_pid),
+        owner_alive=owner_identity in {WorkerIdentity.LIVE, WorkerIdentity.LEGACY},
+        owner_identity=owner_identity,
         handed_off_count=handed_off,
         orphaned_count=orphaned,
         unread_completion_count=unread,

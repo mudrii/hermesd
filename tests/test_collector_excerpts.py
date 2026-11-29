@@ -78,7 +78,7 @@ def test_delegation_goal_and_error_excerpt_are_redacted():
         "result_json": json.dumps({"results": [{"status": "error", "error": f"token={_SECRET}"}]}),
     }
 
-    info = _delegation_from_row(row, 0.0, lambda _pid: False)
+    info = _delegation_from_row(row, 0.0, lambda _pid: False, {})
 
     assert "SUPERSECRET" not in info.goal
     assert "SUPERSECRET" not in info.error_excerpt

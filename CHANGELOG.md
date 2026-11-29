@@ -20,6 +20,10 @@ and this project uses date-based versions in `YYYY.M.D` form.
 
 ### Fixed
 
+- Sanitize Memory drift-backup filenames and Hosted Rooms handoff labels before rendering.
+- Keep Git metadata reads within the Hermes home, including linked worktrees.
+- Preserve last-good SQLite data when a database path becomes a broken symlink, and avoid double-counting Hosted Rooms during a degraded handoff.
+- Check async delegation owners against their recorded process start time when available, and expose the evidence in the Operations panel and the snapshot's `owner_identity` field.
 - Reject symlink loops while resolving SQLite protection roots and snapshot paths across Python 3.11–3.14.
 - Enforce each file reader's byte limit when returning a last-good cached document.
 - Keep prompt-cache routes visible when individual gap samples are invalid and classify them only from evidence in the route store.

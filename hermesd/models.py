@@ -2711,6 +2711,7 @@ class DelegationInfo(BaseModel):
     result_status: str = ""
     error_excerpt: str = ""
     owner_alive: bool = False
+    owner_identity: WorkerIdentity = WorkerIdentity.NONE
     # Background-process handoff accounting, summed across the result payload's
     # per-child entries (``tools/delegate_tool_child_run.py:744-762``, persisted
     # by ``tools/async_delegation.py:198-225``). This is the only durable trace

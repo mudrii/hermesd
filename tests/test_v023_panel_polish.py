@@ -396,7 +396,7 @@ def test_prompt_cache_rule_color_matches_each_route_verdict() -> None:
             )
         )
     )
-    console = Console(width=140, force_terminal=True, color_system="truecolor")
+    console = Console(width=140, force_terminal=True, color_system="truecolor", _environ={})
     panel = render_panel(3, state, theme, detail=True)
     rendered = {
         segment.text.strip(): segment.style.color
