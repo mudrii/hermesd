@@ -25,6 +25,37 @@ def test_status_values_are_printable_before_snapshot_rendering(hermes_home: Path
     assert _top_sessions(rows)[0].source == "sample"
 
 
+def test_gateway_snapshot_normalizes_and_bounds_display_metadata(hermes_home: Path) -> None:
+    raw_sha = "a" * 64 + "\tignored suffix"
+    (hermes_home / "gateway_state.json").write_text(
+        json.dumps(
+            {
+                "gateway_state": "stopped",
+                "code_sha": raw_sha,
+                "code_version": "0.23.5\n\tmaintenance",
+                "session_store": {"status": "ready\r\n\tfor work"},
+            }
+        )
+    )
+    (hermes_home / ".drain_request.json").write_text(
+        json.dumps(
+            {
+                "principal": "local\n\toperator",
+                "requested_at": "\t2027-01-15T08:00:00Z\n",
+            }
+        )
+    )
+
+    with closing(Collector(hermes_home, clock=lambda: 1_800_000_000)) as collector:
+        snapshot = json.loads(collector.collect().model_dump_json())["gateway"]
+
+    assert snapshot["code_sha"] == "a" * 64
+    assert snapshot["code_version"] == "0.23.5 maintenance"
+    assert snapshot["session_store_status"] == "ready for work"
+    assert snapshot["drain_principal"] == "local operator"
+    assert snapshot["drain_requested_at"] == "2027-01-15T08:00:00Z"
+
+
 @pytest.mark.parametrize("password", ["sample-password", "sample@phrase"])
 def test_plugin_origin_redacts_credentials_before_export(password: str) -> None:
     origin = f"\x1b[36muser:{password}@example.test:project.git\x1b[0m"

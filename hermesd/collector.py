@@ -2925,8 +2925,8 @@ class Collector:
         )
         reported_version = _excerpt(data.get("code_version") or "", 64)
         state = GatewayState(
-            code_sha=str(data.get("code_sha") or ""),
-            code_version=str(data.get("code_version") or ""),
+            code_sha=_excerpt(data.get("code_sha") or "", 64),
+            code_version=reported_version,
             running_code_version=(
                 reported_version
                 if recorded_writer_live
@@ -2939,7 +2939,9 @@ class Collector:
             config_generation_short=config_generation.short,
             config_sources=config_generation.sources,
             config_stale=self._config_stale(data, now, launch_home=launch_home),
-            session_store_status=str(_as_dict(data.get("session_store")).get("status") or ""),
+            session_store_status=_excerpt(
+                _as_dict(data.get("session_store")).get("status") or "", 64
+            ),
             exit_reason=_excerpt(data.get("exit_reason") or "", 200),
             pid=pid,
             running=running,
@@ -2994,9 +2996,11 @@ class Collector:
         return {
             "drain_active": active,
             "drain_stale": stale,
-            "drain_requested_at": str(request.get("requested_at") or "") if active else "",
+            "drain_requested_at": _excerpt(request.get("requested_at") or "", 64) if active else "",
             "drain_principal": (
-                str(request.get("principal") or request.get("requested_by") or "") if active else ""
+                _excerpt(request.get("principal") or request.get("requested_by") or "", 120)
+                if active
+                else ""
             ),
             "drain_suppress_notification": active
             and _coerce_bool(request.get("suppress_notification")),
