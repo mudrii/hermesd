@@ -13,6 +13,7 @@ from hermesd.collect.desktop_plugins import read_desktop_plugins
 from hermesd.collect.redaction import _redact_url_capped
 from hermesd.collect.sessions import _parse_prompt_cache_clock, _parse_prompt_cache_routes
 from hermesd.collector import Collector
+from hermesd.file_cache import LastGoodFileCache
 
 
 def test_managed_config_counts_each_aliased_mapping_path(hermes_home: Path) -> None:
@@ -49,8 +50,40 @@ def test_desktop_origin_and_cache_route_export_only_redacted_display(hermes_home
 
     clock = _parse_prompt_cache_clock(json.dumps({"route": ["openai", origin, "fixture-model"]}))
     assert "fixture-password" not in clock["prompt_cache_route"]
-    routes = _parse_prompt_cache_routes({origin: {"updated": 99}}, now=100, present=True)
+    routes = _parse_prompt_cache_routes({origin: {"updated": 99}}).summarize(now=100)
     assert "fixture-password" not in routes.model_dump_json()
+
+
+def test_sensitive_journals_reuse_safe_readouts_and_recalculate_age(hermes_home: Path) -> None:
+    route_path = hermes_home / "cache" / "prompt_cache_routes.json"
+    route_path.parent.mkdir(exist_ok=True)
+    route_path.write_text(
+        json.dumps({"openai|https://example.test/v1|model|implicit": {"updated": 90}}),
+        encoding="utf-8",
+    )
+    migration_path = hermes_home / "backend_migration.json"
+    migration_path.write_text(
+        json.dumps({"state": "running", "new_address": "https://user:sample@example.test"}),
+        encoding="utf-8",
+    )
+    now = 100.0
+    cache = LastGoodFileCache()
+
+    with closing(Collector(hermes_home, clock=lambda: now, file_cache=cache)) as collector:
+        first = collector.collect()
+        assert first.token_analytics.prompt_cache_routes.routes[0].age_seconds == 10
+        assert first.migration.backend_migration_state == "running"
+        assert str(route_path) not in cache._json_values
+        assert str(migration_path) not in cache._json_values
+
+        now = 105
+        current = collector.collect()
+        assert current.token_analytics.prompt_cache_routes.routes[0].age_seconds == 15
+
+        migration_path.write_text("{", encoding="utf-8")
+        stale = collector.collect()
+        assert "backend_migration" in stale.health.failed_sources
+        assert stale.migration.backend_migration_state == "running"
 
 
 @pytest.mark.parametrize("failure", ["oversized", "entry_limit", "alias_paths", "invalid_yaml"])

@@ -162,13 +162,20 @@ def test_switching_gateway_home_does_not_report_old_record_missing(hermes_home: 
     rendezvous = hermes_home.parent / "host-gateway.json"
 
     with closing(
-        Collector(hermes_home, host_rendezvous_path=rendezvous, pid_exists=lambda pid: pid == 123)
+        Collector(
+            hermes_home,
+            host_rendezvous_path=rendezvous,
+            pid_exists=lambda pid: pid == 123,
+            process_start_times=lambda pids: {123: 120},
+        )
     ) as collector:
         first = collector.collect()
         assert first.gateway.exit_reason == "root exit"
 
         rendezvous.write_text(
-            json.dumps({"role": "gateway", "pid": 123, "home": str(launch_home)}),
+            json.dumps(
+                {"role": "gateway", "pid": 123, "home": str(launch_home), "createTime": 120}
+            ),
             encoding="utf-8",
         )
         current = collector.collect()

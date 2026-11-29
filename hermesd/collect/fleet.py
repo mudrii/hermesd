@@ -37,7 +37,7 @@ from hermesd.collect.common import (
     _safe_capped_file,
     _safe_child_path,
 )
-from hermesd.collect.redaction import _redact_secret_text, _redact_url_capped
+from hermesd.collect.redaction import _redact_url_capped
 from hermesd.file_cache import JsonMapping, JsonObjectList
 from hermesd.models import FleetRelayState, GatewayConnectionSummary
 
@@ -317,34 +317,13 @@ def _read_process_markers(
     }
 
 
-def _read_backend_migration(
-    path: Path,
-    profile_home: Path,
-    read_json: Callable[[Path], JsonMapping],
-) -> dict[str, str]:
-    """Read PROFILE ``backend_migration.json`` (never touches ``backend_migration/`` secrets)."""
-    if not _safe_child_path(path, profile_home) or not _exists_strict(path):
-        return {
-            "backend_migration_state": "",
-            "backend_migration_old_address": "",
-            "backend_migration_new_address": "",
-            "backend_migration_message": "",
-        }
-    data = read_json(path)
-    if not data:
-        return {
-            "backend_migration_state": "corrupt",
-            "backend_migration_old_address": "",
-            "backend_migration_new_address": "",
-            "backend_migration_message": "",
-        }
+def _project_backend_migration(data: JsonMapping) -> dict[str, str]:
+    """Extract display-safe fields from a profile's backend-migration status."""
     return {
         "backend_migration_state": _printable_capped(data.get("state") or "unknown", 32),
         "backend_migration_old_address": _redact_url_capped(data.get("old_address"), 200),
         "backend_migration_new_address": _redact_url_capped(data.get("new_address"), 200),
-        "backend_migration_message": _printable_capped(
-            _redact_secret_text(str(data.get("message") or "")[:2048]), 300
-        ),
+        "backend_migration_message": _redact_url_capped(data.get("message"), 300),
     }
 
 

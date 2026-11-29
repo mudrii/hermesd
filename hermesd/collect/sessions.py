@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 import re
 import sqlite3
 import time
@@ -1139,24 +1138,42 @@ def _classify_prompt_cache_route(entry: Mapping[str, Any]) -> str:
     return "healthy" if reads >= _PROMPT_CACHE_MIN_SAMPLES else "learning"
 
 
-def _parse_prompt_cache_routes(
-    raw: Mapping[str, Any], *, now: float, present: bool
-) -> PromptCacheRoutesState:
-    """Summarize PROFILE ``cache/prompt_cache_routes.json`` with redacted endpoints."""
-    if not present:
-        return PromptCacheRoutesState()
-    expired = 0
+@dataclass(frozen=True, slots=True)
+class _PromptCacheRouteReadout:
+    entries: tuple[tuple[float, PromptCacheRouteEntry], ...]
+    malformed_count: int
+
+    def summarize(self, now: float) -> PromptCacheRoutesState:
+        active_count = 0
+        rule_counts: dict[str, int] = {}
+        routes: list[PromptCacheRouteEntry] = []
+        for updated, route in self.entries:
+            if now - updated >= _PROMPT_CACHE_ROUTE_EXPIRY_SECONDS:
+                continue
+            active_count += 1
+            rule_counts[route.rule] = rule_counts.get(route.rule, 0) + 1
+            if len(routes) < _PROMPT_CACHE_ROUTE_ROW_LIMIT:
+                routes.append(route.model_copy(update={"age_seconds": _age_seconds(updated, now)}))
+        return PromptCacheRoutesState(
+            present=True,
+            active_route_count=active_count,
+            expired_route_count=len(self.entries) - active_count,
+            malformed_route_count=self.malformed_count,
+            rule_counts=rule_counts,
+            routes=routes,
+            routes_truncated=active_count > len(routes),
+        )
+
+
+def _parse_prompt_cache_routes(raw: Mapping[str, Any]) -> _PromptCacheRouteReadout:
+    """Project only redacted route metadata and the original update time."""
     malformed = 0
-    rule_counts: dict[str, int] = {}
-    entries: list[PromptCacheRouteEntry] = []
+    entries: list[tuple[float, PromptCacheRouteEntry]] = []
     for raw_key, raw_val in raw.items():
         entry = _as_dict(raw_val)
         updated = _finite_number(entry.get("updated")) if entry else None
         if not entry or updated is None:
             malformed += 1
-            continue
-        if now - updated >= _PROMPT_CACHE_ROUTE_EXPIRY_SECONDS:
-            expired += 1
             continue
         parts = str(raw_key).split("|", 3)
         provider = _redact_url_capped(parts[0], 40)
@@ -1164,37 +1181,20 @@ def _parse_prompt_cache_routes(
         model = _redact_url_capped(parts[2] if len(parts) > 2 else "", 80)
         mode = _redact_url_capped(parts[3] if len(parts) > 3 else "", 16)
         rule = _classify_prompt_cache_route(entry)
-        rule_counts[rule] = rule_counts.get(rule, 0) + 1
-        entries.append(
-            PromptCacheRouteEntry(
-                provider=provider,
-                endpoint=endpoint,
-                model=model,
-                mode=mode,
-                rule=rule,
-                reads=max(0, _coerce_int(entry.get("reads"))),
-                attempts=max(0, _coerce_int(entry.get("attempts"))),
-                write_on_hit=max(0, _coerce_int(entry.get("write_on_hit"))),
-                samples=max(0, _coerce_int(entry.get("samples"))),
-                longest_hit_seconds=max(0.0, _finite_number(entry.get("longest_hit")) or 0.0),
-                age_seconds=_age_seconds(updated, now),
-            )
+        route = PromptCacheRouteEntry(
+            provider=provider,
+            endpoint=endpoint,
+            model=model,
+            mode=mode,
+            rule=rule,
+            reads=max(0, _coerce_int(entry.get("reads"))),
+            attempts=max(0, _coerce_int(entry.get("attempts"))),
+            write_on_hit=max(0, _coerce_int(entry.get("write_on_hit"))),
+            samples=max(0, _coerce_int(entry.get("samples"))),
+            longest_hit_seconds=max(0.0, _finite_number(entry.get("longest_hit")) or 0.0),
         )
+        entries.append((updated, route))
     # Surface degraded rules first, then newest updated.
     severity = {"no-cache": 0, "write-on-hit": 1}
-    entries.sort(
-        key=lambda e: (
-            severity.get(e.rule, 2),
-            e.age_seconds if e.age_seconds is not None else math.inf,
-            e.model,
-        )
-    )
-    return PromptCacheRoutesState(
-        present=True,
-        active_route_count=len(entries),
-        expired_route_count=expired,
-        malformed_route_count=malformed,
-        rule_counts=rule_counts,
-        routes=entries[:_PROMPT_CACHE_ROUTE_ROW_LIMIT],
-        routes_truncated=len(entries) > _PROMPT_CACHE_ROUTE_ROW_LIMIT,
-    )
+    entries.sort(key=lambda entry: (severity.get(entry[1].rule, 2), -entry[0], entry[1].model))
+    return _PromptCacheRouteReadout(tuple(entries), malformed)

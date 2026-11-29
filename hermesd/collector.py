@@ -141,7 +141,7 @@ from hermesd.collect.curator import (
 )
 from hermesd.collect.desktop_plugins import read_desktop_plugins
 from hermesd.collect.fleet import (
-    _read_backend_migration,
+    _project_backend_migration,
     _read_default_plugins_preflight,
     _read_desktop_installed_app_count,
     _read_fleet_relay,
@@ -379,7 +379,7 @@ from hermesd.collect.system import (
 )
 from hermesd.db import HermesDB
 from hermesd.defaults import DEFAULT_LOG_TAIL_BYTES
-from hermesd.file_cache import JsonMapping, JsonObjectList, LastGoodFileCache
+from hermesd.file_cache import JsonMapping, JsonObjectList, LastGoodFileCache, _load_json_mapping
 from hermesd.models import (
     PORTABLE_MANIFEST_NAME,
     ActiveSurface,
@@ -3089,9 +3089,19 @@ class Collector:
     def _with_backend_migration(self, current: MigrationState) -> MigrationState:
         """Read PROFILE ``backend_migration.json`` (never reads secret ``backend_migration/`` files)."""
         path = self._paths.profile_path("backend_migration.json")
-        return current.model_copy(
-            update=_read_backend_migration(path, self._paths.profile_home, self._read_json_cached)
+        if not _safe_or_absent_child_path(path, self._paths.profile_home):
+            raise RuntimeError(f"unsafe migration status file: {path.name}")
+        last = self._last_good_by_source.get("backend_migration")
+        if not self._present_or_confirmed_absent(
+            path.name,
+            _exists_strict(path),
+            had_last_good=last is not None and bool(last.backend_migration_state),
+        ):
+            return current
+        fields = self._signature_cached(
+            "backend_migration", path, lambda: _project_backend_migration(_load_json_mapping(path))
         )
+        return current.model_copy(update=fields)
 
     def _find_gateway_launchd_pid(self) -> int | None:
         """Check if launchd has a live hermes gateway process."""
@@ -3633,13 +3643,13 @@ class Collector:
             had_last_good=last is not None and last.prompt_cache_routes.present,
         ):
             return analytics
-        raw = self._read_json_reporting_stale(path)
+        readout = self._signature_cached(
+            "prompt_cache_routes",
+            path,
+            lambda: _parse_prompt_cache_routes(_load_json_mapping(path)),
+        )
         return analytics.model_copy(
-            update={
-                "prompt_cache_routes": _parse_prompt_cache_routes(
-                    raw, now=self._clock(), present=True
-                )
-            }
+            update={"prompt_cache_routes": readout.summarize(self._clock())}
         )
 
     def _collect_terminal_sessions(self) -> TerminalSessionReadout:

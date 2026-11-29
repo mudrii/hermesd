@@ -256,6 +256,13 @@ def _load_json(path: Path, *, max_bytes: int = _MAX_PARSED_FILE_BYTES) -> object
     return json.loads(_read_capped(path, max_bytes=max_bytes))
 
 
+def _load_json_mapping(path: Path) -> JsonMapping:
+    value = _load_json(path)
+    if not _is_json_mapping(value):
+        raise ValueError(f"{path.name} must contain a JSON object")
+    return value
+
+
 def _load_yaml(path: Path, *, follow_symlinks: bool = False) -> object:
     return _empty_yaml_as_mapping(
         yaml.safe_load(_read_capped(path, follow_symlinks=follow_symlinks))
