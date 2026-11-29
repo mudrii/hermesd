@@ -591,7 +591,11 @@ def test_bdd_source_check_and_pm_receipt_discrimination(hermes_home: Path) -> No
         json.dumps(
             {
                 "ts": now - 60.0,
-                "identity": {"head": "aaa111"},
+                "identity": {
+                    "root": str((hermes_home / "hermes-agent").resolve()),
+                    "home": str(hermes_home.resolve()),
+                    "head": "aaa111",
+                },
                 "status": {
                     "supported": True,
                     "behind": -1,
@@ -1095,7 +1099,7 @@ def test_bdd_gateway_draining_stale_drain_relay_oom_unit_serve_and_rendezvous(
         json.dumps(
             {
                 "pid": 54321,
-                "start_time": 98765,
+                "start_time": int((now - 90.0) * 100),
                 "gateway_state": "draining",
                 "served_profiles": ["default", "coding"],
                 "platforms": {
@@ -1145,7 +1149,7 @@ def test_bdd_gateway_draining_stale_drain_relay_oom_unit_serve_and_rendezvous(
         encoding="utf-8",
     )
     # Forensic companion & exit-diag with watchdog exit
-    logs_dir = profiled_hermes_home / "logs"
+    logs_dir = coding / "logs"
     logs_dir.mkdir(exist_ok=True)
     (logs_dir / "gateway-shutdown-watchdog.log").write_text("watchdog dump\n", encoding="utf-8")
     (logs_dir / "gateway-exit-diag.log").write_text(
@@ -1188,6 +1192,8 @@ def test_bdd_gateway_draining_stale_drain_relay_oom_unit_serve_and_rendezvous(
             {
                 "role": "gateway",
                 "pid": 54321,
+                "protocolVersion": 1,
+                "startTime": int((now - 90.0) * 100),
                 "home": str(coding),
                 "profiles": ["default", "coding"],
             }
@@ -1199,7 +1205,7 @@ def test_bdd_gateway_draining_stale_drain_relay_oom_unit_serve_and_rendezvous(
         profiled_hermes_home,
         clock=lambda: now,
         pid_exists=lambda p: p in (54321, 55555),
-        process_start_times=lambda pids: {55555: now - 100.0},
+        process_start_times=lambda pids: {54321: now - 90.0, 55555: now - 100.0},
         host_rendezvous_path=rendezvous,
     )
     try:

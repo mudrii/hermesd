@@ -138,6 +138,7 @@ class PlatformStatus(BaseModel):
     # listener_base (``<listener_base>/p/<profile><mirror_path>``,
     # gateway/status.py:1289-1312), where a client reaches the profile on the
     # default listener. Empty unless the writer is live and the adapter serves.
+    mirrored_profiles: list[str] = Field(default_factory=list)
     mirror_urls: dict[str, str] = Field(default_factory=dict)
     # The synthesized roster is sliced to a display bound, so a short list must
     # not read as the complete set of served profiles.
@@ -241,6 +242,8 @@ class GatewayState(BaseModel):
     watchdog_exit_reason: str = ""
     platforms: list[PlatformStatus] = Field(default_factory=list)
     hermes_version: str = ""
+    running_code_version: str = ""
+    writer_identity_verified: bool = False
     updates_behind: int = 0
     # True when source-checks/<id>.json reports updateAvailable (including behind == -1).
     update_available: bool = False
@@ -3721,5 +3724,6 @@ class DashboardState(BaseModel):
     profiles: ProfilesState = Field(default_factory=ProfilesState)
     logs: LogState = Field(default_factory=LogState)
     version_behind: int = 0
+    update_available: bool = False
     active_skin: str = "default"
     curator: CuratorRun = Field(default_factory=CuratorRun)

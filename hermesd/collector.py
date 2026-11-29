@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import hashlib
 import heapq
 import json
 import os
+import re
 import socket
 import sqlite3
 import subprocess  # also re-exported: tests patch hermesd.collector.subprocess.run
@@ -152,6 +154,7 @@ from hermesd.collect.gateway import (
     _claims_serving,
     _config_generation,
     _config_stale,
+    _current_instantiation_epoch,
     _dashboard_client_status,
     _dead_target_fields,
     _dead_target_rows,
@@ -164,6 +167,7 @@ from hermesd.collect.gateway import (
     _heartbeat_memory,
     _is_pm_receipt,
     _lifecycle_status,
+    _local_pid_namespace,
     _loop_tick_probe_plan,
     _loop_tick_verdict,
     _multiplex_standalone_reason,
@@ -358,6 +362,7 @@ from hermesd.collect.sqlite_util import (
 )
 from hermesd.collect.system import (
     _RECENT_ACTIVITY_WINDOW_SECONDS,
+    _fingerprint_start_epoch,
     _git_checkpoint_summary,
     _git_ref_signature,
     _git_v2_project_refs,
@@ -1093,6 +1098,7 @@ class Collector:
     ):
         self._root_home = hermes_home
         self._host_rendezvous_path = host_rendezvous_path
+        self._gateway_launch_readout: tuple[int, tuple[Path, str]] | None = None
         self._managed_config_path = managed_config_path
         self._config_yaml_had_content = False
         self._hosted_rooms_saw_shared = False
@@ -1964,7 +1970,16 @@ class Collector:
                     "log_health", results["logs"], ("health",)
                 ),
             ),
-            _SourceSpec("version_behind", "version_check", self._collect_version_behind, int),
+            _SourceSpec(
+                "version_behind",
+                "version_check",
+                lambda: (
+                    self._collect_version_behind()
+                    if "gateway" in health.failed_sources
+                    else results["gateway"].updates_behind
+                ),
+                int,
+            ),
             # Without a last good read the fallback is the shipped skin name,
             # not the "" that the str default factory would yield.
             _SourceSpec("active_skin", "skin", self._collect_skin, str, fallback=self._last_skin),
@@ -2121,6 +2136,7 @@ class Collector:
         # Every remaining `results` key is a DashboardState field name by
         # construction: _SourceSpec.field is what this expansion keys off.
         return DashboardState(
+            update_available=results["gateway"].update_available,
             hermes_home=self._paths.root_home,
             selected_profile=self._paths.profile_name,
             profile_mode_label=self._paths.profile_mode_label,
@@ -2371,6 +2387,14 @@ class Collector:
         return Path("/etc/hermes/config.yaml")
 
     def _gateway_launch_home(self) -> tuple[Path, str]:
+        prior = self._gateway_launch_readout
+        if prior is not None and prior[0] == self._collect_pass:
+            return prior[1]
+        resolved = self._resolve_gateway_launch_home()
+        self._gateway_launch_readout = (self._collect_pass, resolved)
+        return resolved
+
+    def _resolve_gateway_launch_home(self) -> tuple[Path, str]:
         """``(launch_home, launch_profile)`` for the active host gateway.
 
         Always resolves through ``self._paths.shared_path()`` by default; when
@@ -2387,11 +2411,26 @@ class Collector:
                 return default_root, ""
         except (OSError, ValueError):
             return default_root, ""
-        data = self._read_json_cached(rendezvous)
+        try:
+            data = _as_dict(json.loads(_read_text_capped(rendezvous, rendezvous.parent)))
+        except (OSError, ValueError, RecursionError):
+            return default_root, ""
         if not data or data.get("role") != "gateway":
             return default_root, ""
+        if data.get("protocolVersion", 1) != 1:
+            return default_root, ""
+        recorded_epoch = data.get("bootEpoch")
+        if recorded_epoch and recorded_epoch != _current_instantiation_epoch():
+            return default_root, ""
         pid = _coerce_pid(data.get("pid"))
-        if pid <= 0 or not self._pid_exists(pid):
+        if (
+            self._gateway_process_matches(
+                pid,
+                data.get("startTime"),
+                create_time=data.get("createTime"),
+            )
+            is not True
+        ):
             return default_root, ""
         raw_home = data.get("home")
         if not isinstance(raw_home, str) or not raw_home.strip() or "\x00" in raw_home:
@@ -2410,12 +2449,47 @@ class Collector:
             return default_root, ""
         if resolved_cand == resolved_root:
             return default_root, ""
-        if resolved_cand.parent == resolved_root / "profiles":
-            return resolved_cand, resolved_cand.name
-        return resolved_cand, ""
+        if resolved_cand.parent != resolved_root / "profiles":
+            return default_root, ""
+        state = self._read_json_confined(resolved_cand / "gateway_state.json")
+        runtime_namespace = state.get("pidns")
+        if runtime_namespace and runtime_namespace != _local_pid_namespace():
+            return default_root, ""
+        return resolved_cand, resolved_cand.name
+
+    def _gateway_process_matches(
+        self, pid: int, start_time: object, *, create_time: object = None
+    ) -> bool | None:
+        if pid <= 0 or not self._pid_exists(pid):
+            return False
+        start = _coerce_int(start_time)
+        expected = None
+        if start > 0 and not isinstance(start_time, bool):
+            expected = _fingerprint_start_epoch(str(start))
+        elif not isinstance(create_time, bool):
+            expected = _coerce_finite_float_or_none(create_time)
+        if expected is None or expected <= 0:
+            return None
+        observed = self._process_start_times((pid,)).get(pid)
+        return None if observed is None else abs(observed - expected) <= 2.0
 
     def _collect_gateway(self) -> GatewayState:
         launch_home, launch_profile = self._gateway_launch_home()
+        now = self._clock()
+        version, source_check = self._collect_hermes_version_and_source_check(
+            launch_home=launch_home
+        )
+        update_state = {
+            "hermes_version": version,
+            "gateway_launch_profile": launch_profile,
+            **source_check,
+            **_read_update_runtime_markers(
+                self._paths.shared_path(),
+                now=now,
+                pid_exists=self._pid_exists,
+                read_json=self._read_json_cached,
+            ),
+        }
         path = launch_home / "gateway_state.json"
         had_gw = self._gateway_last_good_state_path == path
         if not self._present_or_confirmed_absent(
@@ -2424,15 +2498,15 @@ class Collector:
             had_last_good=had_gw,
         ):
             self._gateway_last_good_state_path = None
-            return GatewayState()
+            return GatewayState(**update_state)
         if not _safe_child_path(path, self._paths.root_home):
             if had_gw:
                 raise RuntimeError(f"{path.name} became unsafe")
-            return GatewayState()
+            return GatewayState(**update_state)
         data = self._read_json_reporting_stale(path)
         if not data:
             self._gateway_last_good_state_path = None
-            return GatewayState()
+            return GatewayState(**update_state)
         state_signature = _file_signature(path)
         if (
             state_signature is not None
@@ -2440,21 +2514,29 @@ class Collector:
             and state_signature != self._invalidated_gateway_state_signature
         ):
             self._invalidated_gateway_state_signature = None
-        now = self._clock()
         writer = _record_writer(data)
         # A non-positive PID is absent, never a target: os.kill(0)/os.kill(-1)
         # would signal a process group or every process the user owns.
         recorded_pid = writer.pid or 0
         pid = recorded_pid
         recorded_state = str(data.get("gateway_state") or "unknown")
-        running = _claims_serving(recorded_state)
+        recorded_namespace = data.get("pidns")
+        same_namespace = not recorded_namespace or recorded_namespace == _local_pid_namespace()
+        recorded_home = data.get("hermes_home")
+        same_home = not recorded_home or recorded_home == str(launch_home)
+        if not (same_namespace and same_home):
+            pid = 0
+        running = _claims_serving(recorded_state) and same_namespace and same_home
+        writer_verified = False
         recorded_writer_live = False
         # The PID in gateway_state.json can be stale if launchd restarted
         # the gateway. A replacement PID proves a process is running, but it does
         # not make topology written by the previous process current.
         if running:
             if pid:
-                if self._pid_exists(pid):
+                match = self._gateway_process_matches(pid, writer.start_time)
+                if match is not False:
+                    writer_verified = match is True
                     recorded_writer_live = self._invalidated_gateway_state_signature is None
                 else:
                     if state_signature is not None:
@@ -2496,7 +2578,6 @@ class Collector:
             for name, raw_info in _as_dict(data.get("platforms")).items()
             if (info := _as_dict(raw_info))
         ]
-        version, source_check = self._collect_hermes_version_and_source_check()
         cfg = self._read_yaml_reporting_stale()
         gateway_cfg = _as_dict(cfg.get("gateway"))
         scale_cfg = _as_dict(cfg.get("scale_to_zero")) or _as_dict(gateway_cfg.get("scale_to_zero"))
@@ -2511,7 +2592,13 @@ class Collector:
                 drain_path
             )
         drain_request = self._read_json_confined(drain_path) if drain_present else {}
-        current_boot_epoch = str(data.get("boot_epoch") or data.get("epoch") or "")
+        current_boot_epoch = ""
+        if same_namespace and same_home:
+            current_boot_epoch = str(data.get("boot_epoch") or data.get("epoch") or "")
+            # A PID namespace inode alone is not a host identity. Compare the
+            # host's boot epoch only after identifying the local gateway writer.
+            if not current_boot_epoch and recorded_namespace and writer_verified:
+                current_boot_epoch = _current_instantiation_epoch()
         drain_active, drain_stale = _drain_request_status(
             drain_request,
             present=drain_present,
@@ -2536,15 +2623,18 @@ class Collector:
             _as_dict(_as_dict(data.get("platforms")).get("api_server")).get("metrics")
         )
         api_p95_ms = _coerce_finite_float_or_none(api_metrics.get("p95_ms"))
-        update_markers = _read_update_runtime_markers(
-            self._paths.shared_path(),
-            now=now,
-            pid_exists=self._pid_exists,
-            read_json=self._read_json_cached,
-        )
+        reported_version = _excerpt(data.get("code_version") or "", 64)
         state = GatewayState(
             code_sha=str(data.get("code_sha") or ""),
             code_version=str(data.get("code_version") or ""),
+            running_code_version=(
+                reported_version
+                if recorded_writer_live
+                and writer_verified
+                and reported_version not in {"0.0.0", "unknown"}
+                else ""
+            ),
+            writer_identity_verified=recorded_writer_live and writer_verified,
             config_fingerprint=config_generation.fingerprint,
             config_generation_short=config_generation.short,
             config_sources=config_generation.sources,
@@ -2556,15 +2646,6 @@ class Collector:
             state=recorded_state,
             watchdog_exit_reason=_watchdog_exit_reason(data, running=running),
             platforms=platforms,
-            hermes_version=version,
-            updates_behind=source_check["updates_behind"],
-            update_available=source_check["update_available"],
-            update_channel=source_check["update_channel"],
-            update_source_version=source_check["update_source_version"],
-            update_ahead_of_release=source_check["update_ahead_of_release"],
-            update_rollback=source_check["update_rollback"],
-            update_held=source_check["update_held"],
-            update_dirty=source_check["update_dirty"],
             active_agents=active_agents,
             restart_requested=_coerce_bool(data.get("restart_requested")),
             busy=running and active_agents > 0,
@@ -2580,7 +2661,6 @@ class Collector:
             drain_suppress_notification=(
                 _coerce_bool(drain_request.get("suppress_notification")) if drain_active else False
             ),
-            gateway_launch_profile=launch_profile,
             served_profiles=served_names,
             served_profiles_recorded=served_recorded,
             multiplex_standalone_reason=_multiplex_standalone_reason(
@@ -2594,7 +2674,7 @@ class Collector:
             api_requests_total=max(0, _coerce_int(api_metrics.get("requests"))),
             api_errors_total=max(0, _coerce_int(api_metrics.get("errors"))),
             api_p95_ms=api_p95_ms,
-            **update_markers,
+            **update_state,
         )
         self._gateway_last_good_state_path = path
         return state
@@ -2684,7 +2764,7 @@ class Collector:
         plan = _loop_tick_probe_plan(
             heartbeat,
             gateway.pid,
-            running=_claims_serving(gateway.state),
+            running=gateway.running,
         )
         if plan is None:
             self._loop_tick_silent_strikes = 0
@@ -2724,7 +2804,8 @@ class Collector:
         launch input.
         """
         cap, window_seconds = _respawn_storm_policy(self._read_yaml_cached())
-        path = self._paths.shared_path("gateway-starts.log")
+        launch_home, _ = self._gateway_launch_home()
+        path = launch_home / "gateway-starts.log"
         storm = _read_start_storm(
             path,
             self._paths.root_home,
@@ -2743,8 +2824,10 @@ class Collector:
         the log panels use, because upstream never rotates this file.
         """
         now = self._clock()
+        launch_home, _ = self._gateway_launch_home()
+        logs = launch_home / "logs"
         diag = _read_exit_diag(
-            self._paths.shared_path("logs", "gateway-exit-diag.log"),
+            logs / "gateway-exit-diag.log",
             self._paths.root_home,
             now,
             self._log_tail_bytes,
@@ -2760,15 +2843,14 @@ class Collector:
                 "exit_diag_size_bytes": diag.size_bytes,
                 "exit_diag_oversized": diag.oversized,
                 "exit_diag_state_db_integrity": diag.state_db_integrity,
-                "forensic_files": _read_forensic_companions(
-                    self._paths.shared_path("logs"), self._paths.root_home, now
-                ),
+                "forensic_files": _read_forensic_companions(logs, self._paths.root_home, now),
             }
         )
 
     def _with_dashboard_client(self, gateway: GatewayState) -> GatewayState:
         """Web dashboard attachment from the marker file's mtime; the socket is never touched."""
-        path = self._paths.shared_path("state", "dashboard_clients.heartbeat")
+        launch_home, _ = self._gateway_launch_home()
+        path = launch_home / "state" / "dashboard_clients.heartbeat"
         status = _dashboard_client_status(path, self._paths.root_home, self._clock())
         return gateway.model_copy(
             update={
@@ -2782,7 +2864,13 @@ class Collector:
         path = launch_home / "state" / "gateway.lifecycle.json"
         last = self._last_good_by_source.get("gateway_lifecycle")
         data = self._read_liveness_json(path, bool(last is not None and last.lifecycle_phase))
-        status = _lifecycle_status(data, self._pid_exists)
+        recorded_namespace = data.get("pidns")
+        status = _lifecycle_status(
+            data,
+            self._pid_exists,
+            namespace_comparable=not recorded_namespace
+            or recorded_namespace == _local_pid_namespace(),
+        )
         return gateway.model_copy(
             update={
                 "lifecycle_phase": status.phase,
@@ -3032,14 +3120,39 @@ class Collector:
         return None
 
     def _collect_hermes_version(self) -> tuple[str, int]:
-        """Read hermes-agent version from pyproject.toml and update status."""
+        """Read the local installation version and update count."""
         version, info = self._collect_hermes_version_and_source_check()
         return version, info["updates_behind"]
 
-    def _collect_hermes_version_and_source_check(self) -> tuple[str, dict[str, Any]]:
-        """Read hermes-agent version from pyproject.toml and v0.23 source-check status."""
+    def _collect_hermes_version_and_source_check(
+        self, *, launch_home: Path | None = None
+    ) -> tuple[str, dict[str, Any]]:
+        version, commit = self._read_installed_hermes_version()
+        return version, self._read_source_check_info(
+            launch_home=launch_home, installed_commit=commit
+        )
+
+    def _read_installed_hermes_version(self) -> tuple[str, str]:
+        install = self._paths.shared_path("hermes-agent")
+        stamp = self._read_json_confined(install / "install-stamp.json")
+        commit = stamp.get("commit")
+        if (
+            isinstance(commit, str)
+            and re.fullmatch(r"[0-9a-f]{7,64}", commit) is not None
+            and commit.strip("0")
+            and stamp.get("payload") != "light"
+        ):
+            version = _excerpt(stamp.get("displayVersion") or stamp.get("baseVersion") or "", 64)
+            if version and version not in {"0.0.0", "unknown"}:
+                if stamp.get("source") != "git" or not (install / ".git").is_dir():
+                    return version, commit
+                git_version, git_commit = self._read_installed_git_version(install)
+                return (version, commit) if commit == git_commit else (git_version, git_commit)
+        version, git_commit = self._read_installed_git_version(install)
+        if git_commit:
+            return version, git_commit
+        pyproject = install / "pyproject.toml"
         version = ""
-        pyproject = self._paths.shared_path("hermes-agent", "pyproject.toml")
         if _exists_strict(pyproject) and (
             # Bounded, confined, regular-file-only read. An I/O failure (FIFO,
             # unreadable file) propagates so the gateway source falls back to
@@ -3061,35 +3174,112 @@ class Collector:
                 )
             except tomllib.TOMLDecodeError:
                 project = {}
-            version = str(project.get("version") or "")
-        return version, self._read_source_check_info()
+            version = _excerpt(project.get("version") or "", 64)
+        return ("" if version == "0.0.0" else version), ""
 
-    def _read_source_check_info(self) -> dict[str, Any]:
-        """Read ``source-checks/<install_id>.json`` (v0.23), falling back to ``.update_check``."""
-        status: dict[str, Any] = {}
-        sc_dir = self._paths.shared_path("source-checks")
-        if _safe_child_path(sc_dir, self._paths.root_home) and sc_dir.is_dir():
-            candidates: list[tuple[float, str, Path]] = []
-            with contextlib.suppress(OSError), os.scandir(sc_dir) as entries:
-                for entry in islice(entries, 32):
-                    if (
-                        not entry.name.endswith(".json")
-                        or entry.name == "release-runtime.json"
-                        or entry.is_symlink()
-                    ):
-                        continue
-                    try:
-                        if not entry.is_file(follow_symlinks=False):
-                            continue
-                        st = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    candidates.append((st.st_mtime, entry.name, Path(entry.path)))
-            if candidates:
-                candidates.sort(reverse=True)
-                raw = self._read_json_confined(candidates[0][2])
-                inner = _as_dict(raw.get("status"))
-                status = inner if inner else dict(raw)
+    def _read_installed_git_version(self, install: Path) -> tuple[str, str]:
+        git_dir = install / ".git"
+        if not _safe_child_path(git_dir, self._paths.root_home) or not git_dir.is_dir():
+            return "", ""
+        # A local metadata probe may not consult remotes or inherit a Git dir.
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env.update(
+            GIT_ALLOW_PROTOCOL="",
+            GIT_NO_LAZY_FETCH="1",
+            GIT_OPTIONAL_LOCKS="0",
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_CONFIG_GLOBAL=os.devnull,
+        )
+        try:
+            result = subprocess.run(
+                [
+                    "git",
+                    "--no-optional-locks",
+                    "--git-dir",
+                    str(git_dir),
+                    "describe",
+                    "--tags",
+                    "--long",
+                    "--always",
+                    "--abbrev=40",
+                    "--match",
+                    "v[0-9]*.[0-9]*.[0-9]*",
+                    "HEAD",
+                ],
+                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                timeout=1.0,
+                env=env,
+                check=False,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+        except (OSError, subprocess.SubprocessError):
+            return "", ""
+        if result.returncode:
+            return "", ""
+        described = result.stdout.strip()
+        match = re.fullmatch(r"v(\d+\.\d+\.\d+)-(\d+)-g([0-9a-f]{40,64})", described)
+        if match:
+            version, distance, commit = match.groups()
+            return (version if distance == "0" else f"{version}+{distance}"), commit
+        if re.fullmatch(r"[0-9a-f]{40,64}", described):
+            return f"git.{described[:8]}", described
+        return "", ""
+
+    def _matching_source_check(
+        self, home: Path, install: Path, installed_commit: str
+    ) -> dict[str, Any]:
+        sc_dir = home / "source-checks"
+        if not _safe_child_path(sc_dir, self._paths.root_home) or not sc_dir.is_dir():
+            return {}
+        install_id = hashlib.sha256(str(install).encode("utf-8")).hexdigest()[:16]
+        expected = sc_dir / f"{install_id}.json"
+
+        def matching_status(path: Path) -> dict[str, Any]:
+            raw = self._read_json_confined(path)
+            identity = _as_dict(raw.get("identity"))
+            if identity.get("root") != str(install) or identity.get("home") not in (
+                None,
+                str(home),
+            ):
+                return {}
+            if installed_commit and identity.get("head") != installed_commit:
+                return {}
+            return _as_dict(raw.get("status"))
+
+        if status := matching_status(expected):
+            return status
+        candidates: list[tuple[float, str, Path]] = []
+        with contextlib.suppress(OSError), os.scandir(sc_dir) as entries:
+            for entry in entries:
+                if not entry.name.endswith(".json") or entry.name == "release-runtime.json":
+                    continue
+                with contextlib.suppress(OSError):
+                    if entry.is_file(follow_symlinks=False) and entry.path != str(expected):
+                        candidate = (
+                            entry.stat(follow_symlinks=False).st_mtime,
+                            entry.name,
+                            Path(entry.path),
+                        )
+                        if len(candidates) < 32:
+                            heapq.heappush(candidates, candidate)
+                        else:
+                            heapq.heappushpop(candidates, candidate)
+        for _, _, path in sorted(candidates, reverse=True):
+            if status := matching_status(path):
+                return status
+        return {}
+
+    def _read_source_check_info(
+        self, *, launch_home: Path | None = None, installed_commit: str = ""
+    ) -> dict[str, Any]:
+        root = self._paths.shared_path()
+        install = self._paths.shared_path("hermes-agent")
+        status = self._matching_source_check(launch_home or root, install, installed_commit)
+        if not status and launch_home and launch_home != root:
+            status = self._matching_source_check(root, install, installed_commit)
         if not status:
             status = dict(self._read_json_confined(self._paths.shared_path(".update_check")))
         raw_behind = status.get("behind")
@@ -7083,7 +7273,10 @@ class Collector:
         v0.23 ``behind == -1`` ("update available, count unknown") never renders
         as ``-1 behind``.
         """
-        return int(self._read_source_check_info()["updates_behind"])
+        _, status = self._collect_hermes_version_and_source_check(
+            launch_home=self._gateway_launch_home()[0]
+        )
+        return int(status["updates_behind"])
 
     def _collect_skin(self) -> str:
         cfg = self._read_yaml_reporting_stale()

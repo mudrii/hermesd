@@ -1,0 +1,219 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from contextlib import closing
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from hermesd.collector import Collector
+from hermesd.panels.gateway import render_gateway
+from hermesd.theme import Theme
+from tests.conftest import render_to_str
+
+_NOW = 1_800_000_000.0
+_PID = 23456
+_START = _NOW - 180
+
+
+def _json(path: Path, **data: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_stopped_gateway_keeps_installed_version_and_matching_update(hermes_home: Path) -> None:
+    installed = hermes_home / "hermes-agent"
+    installed.mkdir()
+    (installed / "pyproject.toml").write_text('[project]\nversion = "0.0.0"\n', encoding="utf-8")
+    _json(
+        installed / "install-stamp.json",
+        commit="a" * 40,
+        displayVersion="0.23.4+2",
+        baseVersion="0.23.4",
+        updateMechanism="self",
+    )
+    _json(
+        hermes_home / "source-checks" / "matching.json",
+        identity={
+            "root": str(installed.resolve()),
+            "home": str(hermes_home.resolve()),
+            "head": "a" * 40,
+        },
+        status={"behind": -1, "updateAvailable": True, "sourceVersion": "0.23.5"},
+    )
+    _json(
+        hermes_home / "source-checks" / "other.json",
+        identity={"root": str(hermes_home / "other"), "home": str(hermes_home.resolve())},
+        status={"behind": 80, "updateAvailable": True, "sourceVersion": "9.0.0"},
+    )
+    _json(
+        hermes_home / "source-checks" / "previous-head.json",
+        identity={"root": str(installed.resolve()), "head": "b" * 40},
+        status={"behind": 100, "updateAvailable": True, "sourceVersion": "8.0.0"},
+    )
+    (hermes_home / "source-checks" / "corrupt.json").write_text("{", encoding="utf-8")
+    (hermes_home / ".hermes-update-in-progress").write_text(str(_PID), encoding="utf-8")
+
+    with closing(
+        Collector(hermes_home, pid_exists=lambda pid: pid == _PID, clock=lambda: _NOW)
+    ) as collector:
+        state = collector.collect()
+    assert not state.gateway.running
+    assert state.gateway.hermes_version == "0.23.4+2"
+    assert state.gateway.update_source_version == "0.23.5"
+    assert state.version_behind == 0
+    assert state.update_available
+    assert state.gateway.update_in_progress
+
+
+def test_unstamped_checkout_uses_installed_tag_when_pyproject_is_placeholder(
+    hermes_home: Path,
+) -> None:
+    git = shutil.which("git")
+    if git is None:
+        pytest.skip("requires Git")
+    installed = hermes_home / "hermes-agent"
+    installed.mkdir()
+    for args in (
+        ("init", "--quiet"),
+        (
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "Fixture",
+        ),
+        ("tag", "v0.23.5"),
+        (
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "Next",
+        ),
+    ):
+        subprocess.run([git, *args], cwd=installed, check=True, capture_output=True)
+    (installed / "pyproject.toml").write_text('[project]\nversion = "0.0.0"\n', encoding="utf-8")
+    with closing(Collector(hermes_home)) as collector:
+        assert collector.collect().gateway.hermes_version == "0.23.5+1"
+
+
+@pytest.mark.parametrize("recorded_start,launches", [(_START, True), (_START - 100, False)])
+def test_gateway_routes_to_validated_launch_home(
+    profiled_hermes_home: Path, tmp_path: Path, recorded_start: float, launches: bool
+) -> None:
+    root = profiled_hermes_home
+    coding = root / "profiles" / "coding"
+    rendezvous = tmp_path / "host-gateway.json"
+    _json(
+        rendezvous,
+        role="gateway",
+        pid=_PID,
+        home=str(coding),
+        protocolVersion=1,
+        startTime=int(recorded_start * 100),
+        createTime=_START,
+    )
+    _json(
+        coding / "gateway_state.json",
+        pid=_PID,
+        start_time=int(_START * 100),
+        gateway_state="running",
+        code_version="0.23.3",
+        served_profiles=["default", "coding"],
+        platforms={"relay": {"state": "disconnected"}},
+    )
+    _json(
+        coding / "logs" / "gateway-exit-diag.log",
+        ts=datetime.fromtimestamp(_NOW - 2, tz=UTC).isoformat(),
+        tag="profile-exit",
+    )
+    mark = coding / "state" / "dashboard_clients.heartbeat"
+    mark.parent.mkdir(exist_ok=True)
+    mark.touch()
+    os.utime(mark, (_NOW - 1, _NOW - 1))
+    (coding / "gateway-starts.log").write_text(f"{_NOW - 1}\n", encoding="utf-8")
+    with closing(
+        Collector(
+            root,
+            host_rendezvous_path=rendezvous,
+            pid_exists=lambda pid: pid == _PID,
+            process_start_times=lambda pids: {_PID: _START},
+            clock=lambda: _NOW,
+        )
+    ) as collector:
+        state = collector.collect()
+    assert state.gateway.running is launches
+    assert state.gateway.gateway_launch_profile == ("coding" if launches else "")
+    assert state.gateway.dashboard_client_attached is launches
+    assert state.gateway.exit_diag_recorded is launches
+    assert state.gateway.gateway_starts_window == int(launches)
+    if launches:
+        assert state.gateway.running_code_version == "0.23.3"
+        assert state.gateway.platforms[0].mirrored_profiles == ["coding"]
+        assert state.gateway.platforms[0].mirror_urls == {}
+        rendered = render_to_str(render_gateway(state, Theme(), detail=True), width=160)
+        assert "coding" in rendered
+
+
+def test_gateway_drain_boot_epoch_depends_on_pid_namespace(
+    hermes_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hermesd import collector as collector_module
+
+    monkeypatch.setattr(collector_module, "_local_pid_namespace", lambda: "17", raising=False)
+    monkeypatch.setattr(
+        collector_module, "_current_instantiation_epoch", lambda: "boot:new", raising=False
+    )
+    marker = hermes_home / ".drain_request.json"
+    _json(
+        marker, requested_at=datetime.fromtimestamp(_NOW - 5, tz=UTC).isoformat(), epoch="boot:old"
+    )
+    runtime = hermes_home / "gateway_state.json"
+
+    with closing(
+        Collector(
+            hermes_home,
+            pid_exists=lambda pid: pid == _PID,
+            process_start_times=lambda pids: {_PID: _START},
+            clock=lambda: _NOW,
+        )
+    ) as collector:
+        _json(runtime, pid=_PID, start_time=int(_START * 100), gateway_state="running", pidns="17")
+        local = collector.collect().gateway
+        assert local.drain_stale and not local.drain_active
+        _json(runtime, pid=_PID, gateway_state="running", pidns="18", served_profiles=[])
+        foreign = collector.collect().gateway
+        assert not foreign.drain_stale
+        assert not foreign.running
+        assert not foreign.served_profiles_recorded
+
+
+def test_previous_exit_prefers_critical_watchdog_over_host_oom(hermes_home: Path) -> None:
+    _json(
+        hermes_home / "state" / "gateway.lifecycle.json",
+        phase="running",
+        prior_oom_kill_seen=True,
+        prior_oom_kill_scope="host",
+        prior_suspected_oom=True,
+        prior_exit_reason="loop_liveness_watchdog",
+        prior_host_memory_pressure="critical",
+    )
+    with closing(Collector(hermes_home)) as collector:
+        assert collector.collect().gateway.previous_exit_class == "watchdog_memory_starved"

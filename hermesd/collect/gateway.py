@@ -269,6 +269,25 @@ def _record_writer(data: JsonMapping) -> _RecordWriter:
     )
 
 
+def _local_pid_namespace() -> str | None:
+    with contextlib.suppress(OSError):
+        match = re.fullmatch(r"pid:\[(\d+)\]", os.readlink("/proc/self/ns/pid"))
+        if match:
+            return match[1]
+    return None
+
+
+def _current_instantiation_epoch() -> str:
+    boot_id = ""
+    pid_one_start = ""
+    with contextlib.suppress(OSError):
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+    with contextlib.suppress(OSError, IndexError):
+        stat = Path("/proc/1/stat").read_text(encoding="utf-8")
+        pid_one_start = stat.rsplit(")", 1)[1].split()[19]
+    return f"{boot_id}:{pid_one_start}" if boot_id or pid_one_start else ""
+
+
 def _identity_stamp(value: object) -> int | None:
     """A writer-identity stamp, or None when it cannot be compared.
 
@@ -354,26 +373,23 @@ def _listener_mirror_urls(
     mean the URL is history rather than an endpoint, and the value is redacted at
     the data boundary. Only a bounded roster of served profiles is synthesized.
     """
-    if not record_current:
-        return {}
-    if name not in _SHARED_LISTENER_MIRROR_PLATFORMS:
-        return {}
-    # Relay serves every profile through the default's one adapter, so upstream
-    # mirrors it in every state (gateway/status_served.py:69-72); api_server and
-    # webhook only mirror while actively serving.
-    if name != "relay" and state not in _MIRROR_SERVING_STATES:
-        return {}
     base = info.get("listener_base")
     if not isinstance(base, str) or not base:
         return {}
     mirrors: dict[str, str] = {}
-    for profile in served_profiles[:_MIRROR_PROFILE_LIMIT]:
-        if not profile or profile == "default":
-            # "default" owns the listener; it needs no mirror of itself.
-            continue
+    for profile in _mirrored_profiles(name, state, served_profiles, current=record_current):
         path = _SHARED_LISTENER_MIRROR_PATHS.get(name, "")
         mirrors[profile] = _redact_secret_url(f"{base}/p/{profile}{path}")
     return mirrors
+
+
+def _mirrored_profiles(name: str, state: str, served: list[str], *, current: bool) -> list[str]:
+    if not current or name not in _SHARED_LISTENER_MIRROR_PLATFORMS:
+        return []
+    # Relay serves every profile through one adapter, even when it has failed.
+    if name != "relay" and state not in _MIRROR_SERVING_STATES:
+        return []
+    return [p for p in served if p and p != "default"][:_MIRROR_PROFILE_LIMIT]
 
 
 def _platform_status(
@@ -406,6 +422,9 @@ def _platform_status(
     return PlatformStatus(
         name=name,
         profile=profile,
+        mirrored_profiles=(
+            [] if profile else _mirrored_profiles(name, state, served, current=record_current)
+        ),
         mirror_urls=mirrors,
         # Only a built roster can be short: an empty one means nothing was
         # mirrored, not that the profile list was cut.
@@ -719,20 +738,22 @@ def _classify_previous_exit(
     """6-tier previous exit classification matching upstream lifecycle telemetry."""
     if prior_oom_kill_seen and prior_oom_kill_scope == "cgroup":
         return "oom_kill_cgroup"
+    if prior_exit_reason in _WATCHDOG_EXIT_REASONS:
+        if prior_host_memory_pressure == "critical":
+            return "watchdog_memory_starved"
+        return "watchdog_exit"
     if prior_oom_kill_seen and prior_oom_kill_scope == "host":
         return "oom_kill_host"
     if prior_suspected_oom:
         return "suspected_oom"
-    if prior_exit_reason and prior_host_memory_pressure in {"elevated", "critical"}:
-        return "watchdog_memory_starved"
-    if prior_exit_reason:
-        return "watchdog_exit"
     if prior_unclean_exit or unclean_previous_exit:
         return "unclean_unknown"
     return ""
 
 
-def _lifecycle_status(data: JsonMapping, pid_exists: Callable[[int], bool]) -> _LifecycleStatus:
+def _lifecycle_status(
+    data: JsonMapping, pid_exists: Callable[[int], bool], *, namespace_comparable: bool = True
+) -> _LifecycleStatus:
     """A ``running`` phase whose pid is gone means the previous life never wrote an exit.
 
     The running record can also carry the previous life's verdict
@@ -744,7 +765,7 @@ def _lifecycle_status(data: JsonMapping, pid_exists: Callable[[int], bool]) -> _
         return _LifecycleStatus()
     phase = str(data.get("phase") or "")
     pid = _coerce_pid(data.get("pid"))
-    unclean_prev = phase == "running" and pid > 0 and not pid_exists(pid)
+    unclean_prev = namespace_comparable and phase == "running" and pid > 0 and not pid_exists(pid)
     prior_unclean = data.get("prior_unclean_exit") is True
     prior_suspected = data.get("prior_suspected_oom") is True
     prior_oom_seen = data.get("prior_oom_kill_seen") is True

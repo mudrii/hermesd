@@ -58,13 +58,17 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     if gw.dashboard_client_attached:
         lines.append("  ⌁ web client", style=theme.ui_accent)
 
-    if gw.hermes_version:
-        lines.append(f"  v{sanitize_terminal_text(gw.hermes_version)}", style=theme.banner_dim)
-        behind = gw.updates_behind or state.version_behind
-        if behind > 0:
-            lines.append(f" ({behind} behind)", style=theme.ui_warn)
-        elif gw.update_available:
-            lines.append(" (update available)", style=theme.ui_warn)
+    version = gw.running_code_version or gw.hermes_version
+    if version:
+        label = sanitize_terminal_text(version)
+        lines.append(
+            f"  {label if label.startswith('git.') else 'v' + label}", style=theme.banner_dim
+        )
+    behind = gw.updates_behind or state.version_behind
+    if behind > 0:
+        lines.append(f" ({behind} behind)", style=theme.ui_warn)
+    elif gw.update_available or state.update_available:
+        lines.append(" (update available)", style=theme.ui_warn)
 
     if gw.platforms:
         lines.append("    ")
@@ -205,10 +209,22 @@ def _ingress_section(gw: GatewayState, theme: Theme) -> list[RenderableType]:
         for platform in gw.platforms
         for profile, url in platform.mirror_urls.items()
     ]
+    status_only_mirrors = [
+        (platform, profile)
+        for platform in gw.platforms
+        for profile in platform.mirrored_profiles
+        if profile not in platform.mirror_urls
+    ]
     entries = [platform for platform in gw.platforms if platform.ingress_url]
-    if not entries and not mirror_rows:
+    if not entries and not mirror_rows and not status_only_mirrors:
         return []
     sections: list[RenderableType] = []
+    if status_only_mirrors:
+        mirror_status = Text("\nShared platform status\n", style=theme.ui_label)
+        for platform, profile in status_only_mirrors:
+            label = sanitize_terminal_text(f"{platform.name} / {profile}: {platform.state}")
+            mirror_status.append(f"  {label}\n", style=theme.banner_text)
+        sections.append(mirror_status)
     if mirror_rows:
         mirrors = Text()
         mirrors.append(
@@ -304,15 +320,23 @@ def _status_header(state: DashboardState, theme: Theme) -> Text:
             wording = _WATCHDOG_EXIT_WORDING.get(gw.watchdog_exit_reason, "")
             if wording:
                 header.append(f"\n    {wording}", style=theme.banner_dim)
-    if gw.hermes_version:
+    installed_version = sanitize_terminal_text(gw.hermes_version)
+    running_version = sanitize_terminal_text(gw.running_code_version)
+    if running_version:
+        header.append(f"\n  Running Hermes v{running_version}", style=theme.ui_accent)
+    if installed_version:
+        prefix = "" if installed_version.startswith("git.") else "v"
         header.append(
-            f"\n  Hermes v{sanitize_terminal_text(gw.hermes_version)}",
+            f"\n  Installed Hermes {prefix}{installed_version}",
             style=theme.ui_accent,
         )
+    if installed_version or gw.update_available or state.update_available or state.version_behind:
+        if not installed_version:
+            header.append("\n  Hermes updates", style=theme.ui_accent)
         behind = gw.updates_behind or state.version_behind
         if behind > 0:
             header.append(f"  ({behind} commits behind — run 'hermes update')", style=theme.ui_warn)
-        elif gw.update_available:
+        elif gw.update_available or state.update_available:
             target = (
                 f" → v{sanitize_terminal_text(gw.update_source_version)}"
                 if gw.update_source_version
