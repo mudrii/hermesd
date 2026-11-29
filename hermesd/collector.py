@@ -1171,6 +1171,12 @@ class _ProfileDirectoryReadout(NamedTuple):
     truncated: bool
 
 
+class _ConfigYamlReadout(NamedTuple):
+    data: JsonMapping
+    stale: bool = False
+    error: str = ""
+
+
 # hermes_constants.py declares the named-profile grammar and identity files.
 _PROFILE_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _PROFILE_IDENTITY_MARKERS = (
@@ -1225,7 +1231,7 @@ class Collector:
             tuple[tuple[GitStoreSignature, str], float, tuple[str, str]] | None
         ) = None
         self._managed_config_path = managed_config_path
-        self._config_yaml_had_content = False
+        self._config_yaml_pass: tuple[int, _ConfigYamlReadout] | None = None
         self._desktop_plugin_scan = DesktopPluginScan()
         self._desktop_installed_app_count = 0
         self._hosted_rooms_primary: _HostedRoomsRaw | None = None
@@ -2629,12 +2635,43 @@ class Collector:
     def _read_json_list_cached(self, path: Path) -> JsonObjectList:
         return self._file_cache.read_json_list(path)
 
-    def _read_yaml_cached(self) -> JsonMapping:
+    def _read_config_yaml(self) -> _ConfigYamlReadout:
+        previous = self._config_yaml_pass
+        if previous is not None and previous[0] == self._collect_pass:
+            return previous[1]
+
+        path = self._paths.shared_path("config.yaml")
+        prior = previous[1].data if previous is not None else {}
+
+        def confirm_absence() -> None:
+            self._present_or_confirmed_absent(path.name, False, had_last_good=bool(prior))
+
         # config.yaml is the one shared file explicitly permitted to be a
         # dotfiles symlink (see tests/test_collector_config.py).
-        return self._file_cache.read_yaml_mapping(
-            self._paths.shared_path("config.yaml"), follow_symlinks=True
-        )
+        try:
+            data = self._file_cache.read_yaml_mapping(
+                path, follow_symlinks=True, confirm_absence=confirm_absence
+            )
+        except RuntimeError as exc:
+            # During the removal grace, consumers can still use the same
+            # mapping while Config reports the unconfirmed absence.
+            readout = _ConfigYamlReadout(prior, error=str(exc))
+        else:
+            if self._file_cache.last_read_failed(path):
+                stale = self._file_cache.last_read_was_stale(path)
+                error = "config.yaml is unreadable"
+                if stale:
+                    error += ". Keeping last-good values"
+                readout = _ConfigYamlReadout(data, stale, error)
+            else:
+                self._absent_passes.pop(path.name, None)
+                readout = _ConfigYamlReadout(data)
+
+        self._config_yaml_pass = (self._collect_pass, readout)
+        return readout
+
+    def _read_yaml_cached(self) -> JsonMapping:
+        return self._read_config_yaml().data
 
     def _read_yaml_reporting_stale(self) -> JsonMapping:
         """Read config.yaml, raising when the file cache had to serve last-good.
@@ -2644,10 +2681,10 @@ class Collector:
         source's health instead of silently showing the stale mapping. A file
         that was never readable (or is absent) is not stale and does not raise.
         """
-        data = self._read_yaml_cached()
-        if self._file_cache.last_read_was_stale(self._paths.shared_path("config.yaml")):
-            raise RuntimeError("config.yaml is unreadable; keeping last-good values")
-        return data
+        readout = self._read_config_yaml()
+        if readout.stale:
+            raise RuntimeError(readout.error)
+        return readout.data
 
     def search_session_ids_by_message(self, query: str) -> set[str]:
         # Intentionally no self._lock here: HermesDB serializes its own reads,
@@ -4337,18 +4374,12 @@ class Collector:
         return self._available_tools_cache_value
 
     def _collect_config(self) -> ConfigSummary:
-        path = self._paths.shared_path("config.yaml")
-        cfg = self._read_yaml_reporting_stale()
-        if self._file_cache.last_read_failed(path):
-            raise RuntimeError("config.yaml is unreadable")
-        self._present_or_confirmed_absent(
-            path.name,
-            bool(cfg) or _exists_strict(path),
-            had_last_good=self._config_yaml_had_content,
-        )
+        readout = self._read_config_yaml()
+        if readout.error:
+            raise RuntimeError(readout.error)
+        cfg = readout.data
         config_backend_remote = self._config_backend_is_remote()
         if not cfg:
-            self._config_yaml_had_content = False
             return ConfigSummary(
                 config_backend_remote=config_backend_remote,
             )
@@ -4378,7 +4409,7 @@ class Collector:
             or dashboard_cfg.get("auth")
             or self._env.get("HERMES_DASHBOARD_AUTH_PROVIDER", "")
         )
-        summary = ConfigSummary(
+        return ConfigSummary(
             # Raw YAML may hold null or a wrong type for any of these keys; a
             # bare .get(key, default) would fail the whole config source.
             model=str(model_cfg.get("default") or ""),
@@ -4444,8 +4475,6 @@ class Collector:
             **_security_and_webapp_config(cfg),
             config_backend_remote=config_backend_remote,
         )
-        self._config_yaml_had_content = True
-        return summary
 
     def _config_backend_is_remote(self) -> bool:
         if (self._env.get("HERMES_CONFIG_BACKEND") or "").strip().lower() != "remote":

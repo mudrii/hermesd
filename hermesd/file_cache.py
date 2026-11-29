@@ -111,7 +111,15 @@ class LastGoodFileCache:
             default_factory=list,
         )
 
-    def read_yaml_mapping(self, path: Path, *, follow_symlinks: bool = False) -> JsonMapping:
+    def read_yaml_mapping(
+        self,
+        path: Path,
+        *,
+        follow_symlinks: bool = False,
+        confirm_absence: Callable[[], None] | None = None,
+    ) -> JsonMapping:
+        """Read YAML and let the caller confirm absence before discarding history."""
+
         def load() -> object:
             document = (
                 _load_yaml(path, follow_symlinks=True) if follow_symlinks else _load_yaml(path)
@@ -133,6 +141,7 @@ class LastGoodFileCache:
             is_valid=_is_json_mapping,
             default_factory=dict,
             follow_symlinks=follow_symlinks,
+            confirm_absence=confirm_absence,
         )
 
     def _cached_read(
@@ -149,6 +158,7 @@ class LastGoodFileCache:
         follow_symlinks: bool = False,
         max_bytes: int = _MAX_PARSED_FILE_BYTES,
         prior: T | None = None,
+        confirm_absence: Callable[[], None] | None = None,
     ) -> T:
         with self._lock:
             key = str(path)
@@ -172,6 +182,8 @@ class LastGoodFileCache:
                         return self._stale(key, cached, default_factory)
                 # The source is gone, not transiently unreadable: evict rather
                 # than serve a deleted file's value forever.
+                if confirm_absence is not None:
+                    confirm_absence()
                 signatures.pop(key, None)
                 bad_signatures.pop(key, None)
                 values.pop(key, None)

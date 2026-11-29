@@ -49,19 +49,27 @@ def test_ambient_remote_backend_is_scoped_to_default_home(
 
 def test_config_preserves_last_good_until_missing_yaml_is_confirmed(hermes_home: Path) -> None:
     path = hermes_home / "config.yaml"
-    path.write_text("model:\n  default: starting-model\n", encoding="utf-8")
+    path.write_text(
+        "model: {default: starting-model}\nlocal_runtime: {enabled: true}\n", encoding="utf-8"
+    )
     with closing(Collector(hermes_home)) as collector:
         assert collector.collect().config.model == "starting-model"
         path.unlink()
         stale = collector.collect()
         assert stale.config.model == "starting-model"
+        assert stale.operations.local_runtime.config_enabled
         assert "config" in stale.health.failed_sources
         absent = collector.collect()
         assert absent.config.model == ""
+        assert not absent.operations.local_runtime.config_enabled
         assert "config" not in absent.health.failed_sources
 
-        path.write_text("model:\n  default: restored-model\n", encoding="utf-8")
-        assert collector.collect().config.model == "restored-model"
+        path.write_text(
+            "model: {default: restored-model}\nlocal_runtime: {enabled: true}\n", encoding="utf-8"
+        )
+        restored = collector.collect()
+        assert restored.config.model == "restored-model"
+        assert restored.operations.local_runtime.config_enabled
 
 
 def test_prompt_cache_preserves_last_good_until_removal_is_confirmed(hermes_home: Path) -> None:
