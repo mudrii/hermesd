@@ -16,6 +16,12 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import re
+import socket
+import subprocess
+import sys
+from collections.abc import Callable, Sequence
+from functools import cache
 from typing import Any
 
 from hermesd.collect.common import (
@@ -23,9 +29,12 @@ from hermesd.collect.common import (
     _coerce_bool,
     _coerce_finite_float_or_none,
     _coerce_int,
+    _coerce_pid,
     _iso_to_epoch,
     _printable_capped,
 )
+from hermesd.collect.gateway import _current_instantiation_epoch
+from hermesd.collect.system import _EPOCH_CENTISECONDS_FLOOR, _fingerprint_start_epoch
 from hermesd.models import CuratorLedgerAction, CuratorRun, SkillCurationWindow
 
 
@@ -63,7 +72,7 @@ def _duration_or_none(value: object) -> float | None:
 _LEDGER_TAIL_BYTES = 64 * 1024
 _LEDGER_RECENT_LIMIT = 5
 _LEDGER_FIELD_CHARS = 120
-# agent/curator.py:1116 — a claim older than this is a crashed holder.
+# agent/curator.py — expiry when the claim's owner is unknown.
 _CURATOR_CLAIM_STALE_SECONDS = 3600.0
 
 
@@ -95,27 +104,75 @@ def _ledger_recent(text: str) -> tuple[CuratorLedgerAction, ...]:
     return tuple(rows)
 
 
-def _claim_pid(text: str) -> int | None:
-    """The pid ``_claim_run`` writes into skills/.locks/curator-run.
-
-    v0.23+ writes JSON ``{"pid", "start", "machine", "image"}``; older versions
-    wrote a bare ASCII decimal pid.
-    """
-    stripped = text.strip()
-    if not stripped:
-        return None
+def _claim_owner(text: str) -> tuple[int | None, dict[str, Any] | None]:
+    stripped = text.removeprefix("\ufeff").strip()
     if stripped.startswith("{"):
         with contextlib.suppress(json.JSONDecodeError, RecursionError):
             data = json.loads(stripped)
             if isinstance(data, dict):
                 raw_pid = data.get("pid")
-                if isinstance(raw_pid, int) and not isinstance(raw_pid, bool):
-                    return raw_pid if 0 < raw_pid <= 2**31 - 1 else None
-        return None
-    if not (len(stripped) <= 10 and stripped.isascii() and stripped.isdigit()):
-        return None
-    pid = int(stripped)
-    return pid if 0 < pid <= 2**31 - 1 else None
+                if type(raw_pid) is int:
+                    return _coerce_pid(raw_pid) or None, data
+                return None, data
+    elif len(stripped) <= 10 and stripped.isascii() and stripped.isdigit():
+        return _coerce_pid(stripped) or None, None
+    return None, None
+
+
+def _claim_pid(text: str) -> int | None:
+    """The recorded PID in a modern or legacy curator run claim."""
+    return _claim_owner(text)[0]
+
+
+@cache
+def _curator_machine() -> str:
+    """Reproduce Agent's machine and boot identity without depending on psutil."""
+    epoch = _current_instantiation_epoch()
+    if epoch or sys.platform != "darwin":
+        return epoch
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        boot = subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "kern.boottime"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=0.5,
+        )
+        match = re.search(r"\bsec\s*=\s*(\d+)", boot.stdout)
+        if boot.returncode == 0 and match:
+            return f"host:{socket.gethostname()}:boot:{match[1]}"
+    return ""
+
+
+def _read_run_claim(
+    text: str,
+    *,
+    age: float | None,
+    pid_exists: Callable[[int], bool],
+    process_start_times: Callable[[Sequence[int]], dict[int, float]],
+) -> tuple[int | None, bool]:
+    """Return the recorded PID and whether the run claim is still held."""
+    pid, owner = _claim_owner(text)
+    if pid is None:
+        return None, False
+    fresh = age is not None and age <= _CURATOR_CLAIM_STALE_SECONDS
+    if owner is None:
+        return pid, fresh and pid_exists(pid)
+    start, machine = owner.get("start"), owner.get("machine")
+    if type(start) is not int or not machine or machine != _curator_machine():
+        return pid, fresh
+    expected = _fingerprint_start_epoch(str(start))
+    if expected is None:
+        return pid, fresh
+    if not pid_exists(pid):
+        return pid, False
+    observed = process_start_times((pid,)).get(pid)
+    if observed is None:
+        return pid, fresh
+    if start >= _EPOCH_CENTISECONDS_FLOOR:
+        return pid, round(observed * 100) == start
+    return pid, observed == expected
 
 
 # Curator transition thresholds, agent/curator.py:29 — 14 days to stale, 30 to

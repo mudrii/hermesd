@@ -59,7 +59,7 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
         if cur.llm_error:
             lines.append("  ⚠ error", style=theme.ui_warn)
     if cur.run_claim_live:
-        lines.append("\n  Running: ", style=theme.ui_label)
+        lines.append("\n  Claim held: ", style=theme.ui_label)
         lines.append(
             f"pid {cur.run_claim_pid} ({fmt_age_seconds(cur.run_claim_age_seconds)})",
             style=theme.ui_accent,
@@ -346,9 +346,9 @@ def _activity_sections(cur: CuratorRun, theme: Theme) -> list[RenderableType]:
 
 
 def _run_claim_label(cur: CuratorRun) -> str:
-    """skills/.locks/curator-run: live only while its pid runs and it is < 1h old."""
+    """Show whether the recorded claim currently blocks takeover."""
     if not cur.run_claim_present:
         return "none"
     pid = str(cur.run_claim_pid) if cur.run_claim_pid is not None else "?"
-    verdict = "live" if cur.run_claim_live else "stale"
+    verdict = "held" if cur.run_claim_live else "stale"
     return f"{verdict} — pid {pid}, {fmt_age_seconds(cur.run_claim_age_seconds)} old"

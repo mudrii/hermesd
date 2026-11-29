@@ -131,12 +131,11 @@ from hermesd.collect.cron import (
     _tail_latest_cron_output,
 )
 from hermesd.collect.curator import (
-    _CURATOR_CLAIM_STALE_SECONDS,
     _LEDGER_TAIL_BYTES,
-    _claim_pid,
     _curator_thresholds,
     _curator_with_scheduler_state,
     _ledger_recent,
+    _read_run_claim,
     _skill_curation_hygiene,
     _state_transition_label,
     _suppressed_count,
@@ -5858,10 +5857,16 @@ class Collector:
         )
         claim_pid: int | None = None
         claim_age: float | None = None
+        claim_held = False
         claim_present = _exists_strict(claim)
         if claim_present:
-            claim_pid = _claim_pid(self._text_reader(claim, root)[:4096])
             claim_age = _age_seconds(_mtime(claim), self._clock())
+            claim_pid, claim_held = _read_run_claim(
+                strict_reader(claim, root)[:4096],
+                age=claim_age,
+                pid_exists=self._pid_exists,
+                process_start_times=self._process_start_times,
+            )
         return current.model_copy(
             update={
                 "suppressed_count": suppressed_count,
@@ -5870,12 +5875,7 @@ class Collector:
                 "run_claim_present": claim_present,
                 "run_claim_pid": claim_pid,
                 "run_claim_age_seconds": claim_age,
-                "run_claim_live": (
-                    claim_pid is not None
-                    and claim_age is not None
-                    and claim_age <= _CURATOR_CLAIM_STALE_SECONDS
-                    and self._process_alive(claim_pid)
-                ),
+                "run_claim_live": claim_held,
             }
         )
 

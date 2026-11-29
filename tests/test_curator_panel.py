@@ -293,7 +293,7 @@ def _activity_run(**overrides: object) -> CuratorRun:
 
 def test_curator_compact_marks_a_live_run_claim() -> None:
     text = _plain(DashboardState(curator=_activity_run()), detail=False)
-    assert "Running: pid 4242 (2m)" in text
+    assert "Claim held: pid 4242 (2m)" in text
 
     idle = _plain(DashboardState(curator=_activity_run(run_claim_live=False)), detail=False)
     assert "Running" not in idle
@@ -305,7 +305,7 @@ def test_curator_detail_shows_activity_section() -> None:
     assert re.search(r"Last Duration\s+3\.2s", text)
     assert "Activity" in text
     assert re.search(r"Suppressed\s+12 built-in", text)
-    assert re.search(r"Run claim\s+live — pid 4242, 2m old", text)
+    assert re.search(r"Run claim\s+held — pid 4242, 2m old", text)
     assert "Recent ledger" in text
     assert "[red]xurl[/]" in text
     assert "restore" in text

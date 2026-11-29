@@ -3654,8 +3654,8 @@ class CuratorRun(BaseModel):
     run_claim_present: bool = False
     run_claim_pid: int | None = None
     run_claim_age_seconds: float | None = None
-    # A claim is a live run only while its pid is alive and it is younger than
-    # upstream's one-hour takeover window.
+    # The claim currently blocks takeover, including upstream's fallback for
+    # a recent claim whose process identity cannot be verified locally.
     run_claim_live: bool = False
 
 
