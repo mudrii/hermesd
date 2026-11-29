@@ -104,7 +104,10 @@ after creation. They do not prove protected-`main` ancestry; the
   2026-11-28):** upstream security support for `nixpkgs-26.05-darwin` ends
   2026-12-31. Before 2026-12-31, either migrate `nixpkgsIntelDarwin` to a
   supported Intel Darwin source or drop `x86_64-darwin` from `flake.nix` and
-  `.github/workflows/ci.yml` (`macos-15-intel`).
+  `.github/workflows/ci.yml` (`macos-15-intel`). Nixpkgs 26.05 is the final
+  upstream release supporting this target. The platform decision is still
+  open. The Intel job passed at the `17a61a6` feature code checkpoint.
+  [Nixpkgs 26.05 support announcement](https://nixos.org/blog/announcements/2026/nixos-2605/) · [Intel Nix CI job](https://github.com/mudrii/hermesd/actions/runs/46269013927/job/141365493430)
 - Dependabot opens weekly PRs for GitHub Actions (minor/patch grouped,
   majors separate), uv, and Docker. Security alerts and security updates
   from repository settings are always active and unaffected by cadence.
