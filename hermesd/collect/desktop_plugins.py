@@ -93,7 +93,11 @@ def read_desktop_plugins(root: Path, hermes_home: Path) -> tuple[list[DesktopPlu
             DesktopPluginInfo(
                 name=_printable_capped(child.name, 120),
                 package_version=_excerpt(
-                    origin.get("sha") or origin.get("pin") or pkg.get("sha") or pkg.get("version"),
+                    origin.get("sha")
+                    or origin.get("pin")
+                    or pkg.get("sha")
+                    or pkg.get("version")
+                    or "",
                     64,
                 ),
                 origin_source=_redact_url_capped(

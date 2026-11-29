@@ -825,7 +825,7 @@ def test_main_snapshot_json_includes_visibility_state(populated_hermes_home: Pat
                 "pid": 12345,
                 "gateway_state": "running",
                 "active_agents": 0,
-                "platforms": {"raft": {"state": "connected"}},
+                "platforms": {"relay": {"state": "connected"}},
             }
         )
     )
@@ -857,6 +857,7 @@ def test_main_snapshot_json_includes_visibility_state(populated_hermes_home: Pat
     )
     kanban_db = populated_hermes_home / "kanban" / "boards" / "alpha" / "kanban.db"
     kanban_db.parent.mkdir(parents=True)
+    kanban_db.with_name("board.json").write_text("{}")
     conn = sqlite3.connect(str(kanban_db))
     create_kanban_db_tables(conn)
     conn.execute("ALTER TABLE tasks ADD COLUMN block_kind TEXT")

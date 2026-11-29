@@ -111,6 +111,7 @@ def test_collect_missing_files(hermes_home: Path):
 def test_stale_path_caches_are_evicted_when_targets_disappear(hermes_home: Path):
     board_dir = hermes_home / "kanban" / "boards" / "alpha"
     board_dir.mkdir(parents=True)
+    (board_dir / "board.json").write_text("{}")
     conn = sqlite3.connect(str(board_dir / "kanban.db"))
     create_kanban_db_tables(conn)
     conn.commit()
