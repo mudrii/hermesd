@@ -74,11 +74,9 @@ dependency closure (`pydantic==2.13.4`, `pyyaml==6.0.3`, `rich==14.3.3`), which
 had zero advisories. `uv run python scripts/pip_audit_gate.py` now reports
 `no known vulnerabilities`.
 
-**Integration status on November 29, 2026.** The refreshed lock was verified
-on `feat/upstream-sync-v0.23` at code checkpoint `17a61a6`. The feature audit
-reported zero known vulnerabilities. The latest scheduled audit on `main` found 15 at
-`1183277`. GitHub still displayed open alerts for `certifi`, `filelock`, and
-`msgpack`. The exported lock audit also identified the three `urllib3`
-advisories listed above. Bring all four updates to `main` through the
-protected PR workflow and recheck the lockfile audit and alert status after
-integration. [Branch comparison](https://github.com/mudrii/hermesd/compare/main...feat/upstream-sync-v0.23) · [Feature CI](https://github.com/mudrii/hermesd/actions/runs/46269013927) · [Scheduled main audit](https://github.com/mudrii/hermesd/actions/runs/45126319154)
+**Integration checkpoint on November 29, 2026 (UTC).** All four lockfile
+updates reached protected `main` in `0181e7e` through PR #53. The PR dependency
+review and all four exact-commit main-push dependency audits passed. GitHub
+marked the `certifi`, `filelock`, and `msgpack` alerts fixed and reported zero
+open Dependabot alerts. The earlier scheduled audit at `1183277` recorded the
+15 findings before integration. [PR #53](https://github.com/mudrii/hermesd/pull/53) · [Main CI](https://github.com/mudrii/hermesd/actions/runs/46283740934) · [Dependabot alerts](https://github.com/mudrii/hermesd/security/dependabot) · [Earlier scheduled audit](https://github.com/mudrii/hermesd/actions/runs/45126319154)

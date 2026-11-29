@@ -62,14 +62,12 @@ This project uses **TDD/ATDD** — write the failing test first, then the smalle
 
 ## Release Checklist
 
-1. Merge the release PR only after the full local and CI gate set passes.
-2. Make sure `README.md`, `CHANGELOG.md`, and any affected contributor docs match the shipped behavior.
-3. Keep latest-release behavior and current-main behavior distinct: public release copy should describe the tag being released, while current-branch-only behavior stays under `[Unreleased]` or is clearly labeled unreleased.
-4. Move the current user-facing notes from `[Unreleased]` into a dated release section in `CHANGELOG.md`.
-5. Bump the package version in `pyproject.toml` and the editable-package entry in `uv.lock`.
-6. `flake.nix` derives its version from `pyproject.toml`; no separate Nix version bump is needed.
-7. Update README screenshot URLs when release screenshots change, and keep package metadata safe for PyPI rendering.
-8. Create and publish a GitHub Release tagged `vYYYY.M.D`; PyPI publishing runs from `.github/workflows/python-publish.yml` after the release is published. The workflow rejects mismatched package/changelog versions, skips prerelease build/publish after the test gate, pins GitHub Actions to immutable SHAs with version comments, and tracks action updates with Dependabot.
+1. Bump the package version in `pyproject.toml` and refresh `uv.lock`. Nix derives its version from `pyproject.toml`.
+2. Move the release entries from `[Unreleased]` into the dated section in `CHANGELOG.md` and add matching notes under `docs/releases/`. Make sure the README and affected docs reflect the candidate. Registry install instructions should reflect published availability.
+3. Review changed screenshots against the candidate and make sure the README's absolute image URLs resolve before publication. The README also supplies the PyPI description.
+4. Run the local gates and merge the release PR after its required CI gate passes.
+5. Verify the successful `main` push gate for the exact commit you plan to tag and complete [CI-24 human review](docs/ci-release-policy.md#manual-checks-ci-cannot-replace-ci-24). Record the commit, CI run, and review outcome with the release evidence.
+6. Publish the GitHub Release using `vYYYY.M.D` for the verified commit. Monitor the PyPI publication workflow and confirm the published version with `hermesd --version` after a fresh install. See the [release policy](docs/ci-release-policy.md#release-eligibility-ci-04) for the workflow's eligibility and artifact checks.
 
 ## Code Guidelines
 
@@ -116,7 +114,7 @@ uv run pytest tests/ -x --tb=short
 Test categories:
 - `test_models.py` — Pydantic model construction
 - `test_db_extended.py` / `test_db_null_tolerance.py` / `test_db_recovery.py` / `test_sqlite_snapshot_cache.py` / `test_sqlite_util_wal_probe.py` — SQLite reader, WAL snapshotting, caching, recovery artifacts, and NULL coalescing (including a static guard against `.get(col, default)` on rows)
-- `test_file_cache.py` — (mtime, size, inode)-keyed JSON/YAML cache
+- `test_file_cache.py` — (mtime, size, inode, mode, ctime)-keyed JSON/YAML cache
 - `test_collector.py` / `test_collector_orchestration.py` / `test_collect_memoization.py` — `Collector` construction, `collect()` orchestration, health/fallback, memoization, available tools
 - `test_collector_<source>.py` — per-domain collector readers: `sessions`, `cron`, `cron_ledgers`, `kanban`, `skills`, `gateway`, `gateway_sync`, `operations`, `config`, `config_integrations`, `integrations`, `credential_cooldowns`, `curator_activity`, `usage_analytics`, `logs`, `migration`, `hosted_rooms`, `api_runs`, `common`, `excerpts`, plus `profiles` (profile-scoped collection) and `profile_health`
 - `test_active_surface_liveness.py` / `test_session_capacity.py` / `test_system.py` — active-surface liveness, session capacity, and host/git/process probing

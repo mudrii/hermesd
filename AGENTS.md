@@ -67,7 +67,7 @@ hermesd/
                   fleet, local_runtime, security)
   defaults.py     Shared refresh-rate and log-tail-bytes defaults
   db.py           Read-only SQLite with PRAGMA data_version caching
-  file_cache.py   (mtime, size, inode)-keyed JSON/YAML cache
+  file_cache.py   (mtime, size, inode, mode, ctime)-keyed JSON/YAML cache
   models.py       Pydantic models for DashboardState
   paths.py        Profile-scoped path resolution
   theme.py        Skin/color system (inherits from hermes config.yaml)

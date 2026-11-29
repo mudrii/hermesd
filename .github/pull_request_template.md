@@ -23,3 +23,5 @@ Brief description of the change.
 ## Screenshots
 
 If this changes the TUI, include before/after screenshots.
+
+For release PRs, follow the [release eligibility and manual review policy](https://github.com/mudrii/hermesd/blob/main/docs/ci-release-policy.md#release-eligibility-ci-04).
