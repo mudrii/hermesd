@@ -3062,8 +3062,8 @@ def test_bdd_audit_hardening_markup_redaction_cache_hygiene_and_edge_coercions(
     """Pin audit fixes: Rich markup escape in authority panel, URL/SCP/SQLite redaction,
     zero secret retention in LastGoodFileCache, NUL/NaN/Overflow safety, FTS empty-string
     coercion, and Operations _has_no_artifacts completeness."""
+    from hermesd.collect.common import _coerce_finite_float_or_none
     from hermesd.collect.redaction import _redact_url_capped
-    from hermesd.collect.sessions import _finite_number
     from hermesd.models import (
         AuthorityState,
         DashboardState,
@@ -3114,9 +3114,9 @@ def test_bdd_audit_hardening_markup_redaction_cache_hygiene_and_edge_coercions(
         assert forbidden not in redacted
 
     # H4: Huge int overflow & NaN/inf never raise or leak.
-    assert _finite_number(10**400) is None
-    assert _finite_number(float("nan")) is None
-    assert _finite_number(float("inf")) is None
+    assert _coerce_finite_float_or_none(10**400) is None
+    assert _coerce_finite_float_or_none(float("nan")) is None
+    assert _coerce_finite_float_or_none(float("inf")) is None
 
     # M1 + H4 + M6: End-to-end collector run with secrets, NUL bytes, NaN, and empty FTS meta.
     now = 1_800_000_000.0

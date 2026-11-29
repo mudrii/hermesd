@@ -32,7 +32,6 @@ from hermesd.collect.gateway import (
     _restart_notice_fields,
     _serve_obligation_row,
 )
-from hermesd.collect.integrations import _finite_number
 from hermesd.collect.kanban import _read_kanban_notify_fields
 from hermesd.collect.logs import (
     LOG_HEALTH_SPECS,
@@ -74,7 +73,7 @@ def test_huge_int_overflow_immunity_across_collectors() -> None:
     assert _active_model_cooldowns([{"model_cooldowns": {"m": huge}}], now=1_700_000_000.0) == []
     assert _duration_or_none(huge) is None
     assert _days_remaining(100.0, huge) is None
-    assert _finite_number(huge) is None
+    assert _coerce_finite_float_or_none(huge) is None
     assert _dead_target_marked_at({"marked_at": huge}) is None
     assert _restart_loop_boots({"boots": [huge, 1_700_000_000.0]}) == [1_700_000_000.0]
     assert (

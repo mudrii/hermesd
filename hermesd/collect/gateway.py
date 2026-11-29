@@ -123,7 +123,6 @@ _DASHBOARD_CLIENT_ATTACHED_SECONDS = 60.0
 # out). Warn once the file is past a couple of megabytes; read only the tail.
 _EXIT_DIAG_SIZE_WARN_BYTES = 2 * 1024 * 1024
 _EXIT_DIAG_TAG_CHARS = 120
-_UNCLEAN_EXIT_TAG = "gateway.previous_unclean_exit"
 _UNCLEAN_EXIT_TAGS = frozenset({"gateway.previous_unclean_exit", "gateway.previous_watchdog_exit"})
 # Event-only companion logs. Signal-initiated shutdown blocks (POSIX), watchdog
 # dumps, freeze dumps, and macOS supervisor reload attempts: metadata only.

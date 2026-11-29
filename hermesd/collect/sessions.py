@@ -1213,10 +1213,6 @@ def _parse_prompt_cache_clock(
     }
 
 
-def _finite_number(value: object) -> float | None:
-    return _coerce_finite_float_or_none(value)
-
-
 def _distinct_sample_sessions(entry: Mapping[str, Any], field_name: str) -> int:
     values = _as_list(entry.get(field_name))
     if not values:
@@ -1224,7 +1220,11 @@ def _distinct_sample_sessions(entry: Mapping[str, Any], field_name: str) -> int:
     sids = [str(s) for s in _as_list(entry.get(f"{field_name}_sessions"))]
     aligned = ([""] * len(values) + sids)[-len(values) :]
     return len(
-        {sid for gap, sid in zip(values, aligned, strict=True) if _finite_number(gap) is not None}
+        {
+            sid
+            for gap, sid in zip(values, aligned, strict=True)
+            if _coerce_finite_float_or_none(gap) is not None
+        }
     )
 
 
@@ -1282,7 +1282,7 @@ def _parse_prompt_cache_routes(raw: Mapping[str, Any]) -> _PromptCacheRouteReado
     entries: list[tuple[float, PromptCacheRouteEntry]] = []
     for raw_key, raw_val in raw.items():
         entry = _as_dict(raw_val)
-        updated = _finite_number(entry.get("updated")) if entry else None
+        updated = _coerce_finite_float_or_none(entry.get("updated")) if entry else None
         if not entry or updated is None:
             malformed += 1
             continue
@@ -1302,7 +1302,9 @@ def _parse_prompt_cache_routes(raw: Mapping[str, Any]) -> _PromptCacheRouteReado
             attempts=max(0, _coerce_int(entry.get("attempts"))),
             write_on_hit=max(0, _coerce_int(entry.get("write_on_hit"))),
             samples=max(0, _coerce_int(entry.get("samples"))),
-            longest_hit_seconds=max(0.0, _finite_number(entry.get("longest_hit")) or 0.0),
+            longest_hit_seconds=max(
+                0.0, _coerce_finite_float_or_none(entry.get("longest_hit")) or 0.0
+            ),
         )
         entries.append((updated, route))
     # Surface degraded rules first, then newest updated.

@@ -933,20 +933,6 @@ def _cron_catch_up_policy(cron_cfg: Mapping[str, Any]) -> tuple[bool, bool]:
     return cron_cfg[_CATCH_UP_MISSED_KEY] is not False, True
 
 
-def _cron_ticker_ages(
-    cron_dir: Path,
-    *,
-    now: float,
-    root: Path,
-) -> tuple[float | None, float | None]:
-    """Ages of the ticker heartbeat and last-success stamps, clamped at zero."""
-    hb_epoch, _ = _cron_ticker_heartbeat(cron_dir / "ticker_heartbeat", root)
-    return (
-        _age_seconds(hb_epoch, now),
-        _age_seconds(_cron_ticker_epoch(cron_dir / "ticker_last_success", root), now),
-    )
-
-
 def _cron_ticker_status(
     cron_dir: Path,
     *,

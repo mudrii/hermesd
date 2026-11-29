@@ -30,10 +30,6 @@ RATE_LIMIT_NAMES = ("nous", "nous-anonymous")
 _MAX_LISTED_NAMES = 20
 
 
-def _finite_number(value: object) -> float | None:
-    return _coerce_finite_float_or_none(value)
-
-
 def pairing_platforms(file_names: list[str]) -> list[str]:
     """Platforms with a ``<platform>-{pending,approved}.json`` file.
 
@@ -61,13 +57,14 @@ def pairing_summary(
     """
     live_pending = 0
     for entry in pending.values():
-        created = _finite_number(_as_dict(entry).get("created_at"))
+        created = _coerce_finite_float_or_none(_as_dict(entry).get("created_at"))
         if created is not None and created > 0 and now - created <= _PAIRING_CODE_TTL_SECONDS:
             live_pending += 1
     approved_stamps = [
         stamp
         for entry in approved.values()
-        if (stamp := _finite_number(_as_dict(entry).get("approved_at"))) is not None and stamp > 0
+        if (stamp := _coerce_finite_float_or_none(_as_dict(entry).get("approved_at"))) is not None
+        and stamp > 0
     ]
     return PairingPlatformSummary(
         platform=platform,
@@ -98,10 +95,10 @@ def webhook_summary(subscriptions: dict[str, Any]) -> dict[str, Any]:
 
 def rate_limit_hold(name: str, data: dict[str, Any], *, now: float) -> RateLimitHold | None:
     """An active hold, as ``nous_rate_limit_remaining`` decides (``:89-102``)."""
-    reset_at = _finite_number(data.get("reset_at"))
+    reset_at = _coerce_finite_float_or_none(data.get("reset_at"))
     if reset_at is None or reset_at - now <= 0:
         return None
-    recorded = _finite_number(data.get("recorded_at"))
+    recorded = _coerce_finite_float_or_none(data.get("recorded_at"))
     return RateLimitHold(
         name=name,
         remaining_seconds=reset_at - now,

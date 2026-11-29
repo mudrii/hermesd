@@ -421,18 +421,18 @@ class HermesDB:
             "actual_cost_usd",
             "cost_source",
             # Rotation-stable gateway chat key; the session-hygiene join reads
-            # it (hermes_state_gateway.py:513-529). Absent on older databases.
+            # it. See Agent v0.23.5, persistence/sqlite/_schema_ddl.py:133.
             "session_key",
-            # Durable anti-thrash guard (hermes_state_common.py:375-379);
-            # absent on databases written before it landed.
+            # Durable anti-thrash fields from Agent v0.23.5
+            # persistence/sqlite/_schema_ddl.py:176-181.
             "compression_failure_cooldown_until",
             "compression_failure_error",
             "compression_fallback_streak",
             "compression_ineffective_count",
             "compression_overload_streak",
             "compression_recovery_deadline",
-            # Analytics columns (hermes_state_common.py:366,391); absent on
-            # databases written before they landed.
+            # Analytics columns from Agent v0.23.5
+            # persistence/sqlite/_schema_ddl.py:157,183.
             "git_repo_root",
             "transport_profile",
             "prompt_cache_clock",

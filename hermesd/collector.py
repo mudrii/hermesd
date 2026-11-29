@@ -3442,11 +3442,6 @@ class Collector:
             pass
         return None
 
-    def _collect_hermes_version(self) -> tuple[str, int]:
-        """Read the local installation version and update count."""
-        version, info = self._collect_hermes_version_and_source_check()
-        return version, info["updates_behind"]
-
     def _collect_hermes_version_and_source_check(
         self, *, launch_home: Path | None = None
     ) -> tuple[str, dict[str, Any]]:

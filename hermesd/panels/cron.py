@@ -162,7 +162,7 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
         lines.append(f"  ⚠ Low cron disk space ({free_str} free)\n", style=theme.ui_error)
     if c.dispatch_held:
         lines.append(
-            f"  ⚠ Dispatch held ({fmt_age_seconds(c.dispatch_held_age_seconds)})\n",
+            f"  ⚠ Dispatch held ({_fmt_error_age(c.dispatch_held_age_seconds)})\n",
             style=theme.ui_warn,
         )
     if c.ticker_error_recorded:
@@ -327,7 +327,7 @@ def _cron_header(c: CronState, theme: Theme) -> Text:
         )
     if c.dispatch_held:
         header.append(
-            f"\n⚠ Dispatch held ({fmt_age_seconds(c.dispatch_held_age_seconds)} ago)",
+            f"\n⚠ Dispatch held ({_fmt_error_age(c.dispatch_held_age_seconds)})",
             style=theme.ui_warn,
         )
     if c.notepad_present or c.admission_count or c.cancel_pending_count:

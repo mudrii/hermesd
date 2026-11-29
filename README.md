@@ -260,7 +260,7 @@ Use `]` from Operations or `--snapshot-panel 13` to expand. The Curator panel re
 
 A **Skill Hygiene** section reads `skills/.usage.json`: how many skills were patched but never re-used (the patch-reuse loop), state counts (`active`/`stale`/`archived`) with pinned skills kept separate, and each skill's distance to the curator's stale/archive thresholds, honouring `curator.stale_after_days` / `curator.archive_after_days` overrides (14/30 days by default, with values below one day falling back to those defaults). Windows run from the last use/view/patch; `created_at` stays excluded, as upstream excludes it.
 
-The scheduler table adds the last run's duration from `.curator_state`. An **Activity** section appears when any of its sources exists: the count of built-ins the curator pruned (`skills/.curator_suppressed`), the recent actions in a 64 KiB tail of `skills/.curator_ledger.jsonl` (actor, action, skill, time), and the `skills/.locks/curator-run` claim, which is live only while its pid runs and it is less than an hour old.
+The scheduler table adds the last run's duration from `.curator_state`. The **Activity** section shows pruned built-ins from `skills/.curator_suppressed`, recent actions from a 64 KiB tail of `skills/.curator_ledger.jsonl`, and whether `skills/.locks/curator-run` blocks takeover. Hermesd checks the recorded boot identity and process start time for modern claims. A verified local owner can hold a claim beyond one hour. Foreign or unverifiable modern claims use the one-hour aging rule, and legacy PID-only claims require both a live PID and a recent marker.
 
 ![Curator Detail](https://raw.githubusercontent.com/mudrii/hermesd/v2026.9.26/images/panel-13-curator.png)
 
@@ -578,17 +578,19 @@ hermesd/
     curator.py    Curator run reports, scheduler state, thresholds, skill hygiene
     desktop_plugins.py
                   Content-free app-level Desktop plugin inventory
+    fleet.py      Gateway connections, Bot Relay receipts, and plugin-update records
     gateway.py    Gateway heartbeat, lifecycle, updates, ledgers, memory,
                   dead targets, restart loop and restart backlog
     hosted_rooms.py
-                  Hosted-room coordination from the ROOT shared-state.db
-                  (counts only: grants, payloads, actors, link targets and
-                  policy transcripts are never read)
+                  Hosted-room summaries from profile state.db, shared-state.db,
+                  and default-gateway imports, with independent last-good reads
     integrations.py
                   Pairing, webhook subscriptions, shared metrics and rate-limit
                   holds (names, counts and timestamps only)
     kanban.py     Kanban board SQL readers and board discovery
     logs.py       Log line parsing and incremental log-health counters
+    local_runtime.py
+                  Bounded llama.cpp, model, package, and disk inventory readers
     migration.py  gateway_migration.json: recorded intent, progress,
                   and the verified-topology predicate
     operations.py Verification, goals, projects, MoA, delegations, receipts,
@@ -598,6 +600,7 @@ hermesd/
     recovery.py   state.db recovery evidence: repair ledger, forensic
                   backups, retired-WAL generations, lock files (stat only)
     redaction.py  Secret redaction for URLs, argv, config, log text
+    security.py   Managed config, approvals, vault posture, and integration journals
     sessions.py   Session, token and cost analytics, daily/source/repo usage
     skills.py     Skill, memory and SOUL filesystem readers
     sqlite_util.py Read-only SQLite helpers

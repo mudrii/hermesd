@@ -3,6 +3,7 @@ from __future__ import annotations
 from io import StringIO
 
 import pytest
+from rich.cells import cell_len
 from rich.console import Console
 from rich.layout import Layout
 from rich.style import Style
@@ -30,7 +31,7 @@ from hermesd.models import (
     SkillsMemory,
     TokenAnalytics,
 )
-from hermesd.panels import render_panel
+from hermesd.panels import PANEL_NAMES, render_panel
 from hermesd.panels.overview import _plugins_lifecycle_line
 from hermesd.theme import Theme
 from tests.conftest import render_to_str
@@ -65,6 +66,17 @@ def test_compact_operations_shows_priority_alert_in_four_body_lines(width: int) 
     console = Console(file=output, width=width, height=6, force_terminal=False)
     console.print(Layout(render_panel(12, state, Theme())))
     assert "Pre-update staging" in output.getvalue()
+
+
+@pytest.mark.parametrize("width", [40, 80])
+@pytest.mark.parametrize("panel_num", sorted(PANEL_NAMES))
+def test_compact_panel_stays_inside_narrow_terminal(panel_num: int, width: int) -> None:
+    output = StringIO()
+    console = Console(file=output, width=width, height=20, force_terminal=False)
+    console.print(render_panel(panel_num, DashboardState(), Theme()))
+    lines = output.getvalue().splitlines()
+    assert lines and f"[{panel_num}]" in lines[0]
+    assert all(cell_len(line) <= width for line in lines)
 
 
 def test_operations_detail_shows_runtime_refusal_room_work_and_relay_age() -> None:

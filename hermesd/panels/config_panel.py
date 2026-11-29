@@ -181,6 +181,11 @@ def _security_posture_rows(c: ConfigSummary) -> list[tuple[str, str]]:
             f"{c.approvals_deny_count} deny rules" if c.approvals_deny_count else "",
         ]
         rows.append(("Approvals Detail", " · ".join(b for b in bits if b)))
+    if c.outbound_webhook_urls:
+        shown = c.outbound_webhook_urls[:4]
+        targets = " · ".join(sanitize_terminal_text(url) for url in shown)
+        hidden = len(c.outbound_webhook_urls) - len(shown)
+        rows.append(("Outbound Targets", targets + (f" (+{hidden} more)" if hidden else "")))
     if c.security_acked_advisory_count or c.security_advisory_banner_seen:
         banner = "banner seen" if c.security_advisory_banner_seen else "banner unseen"
         rows.append(("Advisories", f"{c.security_acked_advisory_count} acked · {banner}"))
