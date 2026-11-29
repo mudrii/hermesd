@@ -92,6 +92,21 @@ def test_model_aliases_count_only_targets_inside_the_home(hermes_home: Path) -> 
         collector.close()
 
 
+def test_gguf_cache_retries_when_the_budget_recovers(hermes_home: Path) -> None:
+    models = hermes_home / "models"
+    models.mkdir()
+    (models / "fixture.gguf").write_bytes(b"model")
+    cache = local_runtime.GGUFInventoryCache()
+
+    assert cache.read(hermes_home, 1000, InventoryBudget(0)).truncated
+    recovered = cache.read(hermes_home, 1001, InventoryBudget(2))
+
+    assert recovered.file_count == recovered.model_count == 1
+    assert recovered.size_bytes == 5
+    assert not recovered.truncated
+    assert cache.read(hermes_home, 1002, InventoryBudget(0)) == recovered
+
+
 def test_uppercase_gguf_suffixes_count_complete_models(hermes_home: Path) -> None:
     models = hermes_home / "models"
     models.mkdir()
