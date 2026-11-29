@@ -28,7 +28,6 @@ from hermesd.collect.common import (
     _MAX_TEXT_READ_BYTES,
     _age_seconds,
     _as_dict,
-    _as_list,
     _coerce_float,
     _coerce_pid,
     _directory_entries,
@@ -144,7 +143,10 @@ def _read_fleet_connections(
         data = _read_ephemeral_json_strict(path, root_home, description="Gateway connections store")
     except FileNotFoundError:
         return {"corrupt_connections_backup_count": corrupt_count}
-    raw_conns = _as_list(data.get("connections"))
+    raw_conns = data.get("connections", [])
+    quarantined = data.get("quarantined", [])
+    if not isinstance(raw_conns, list) or not isinstance(quarantined, list):
+        raise ValueError("Gateway connections store has invalid collections")
     summaries: list[GatewayConnectionSummary] = []
     remote_count = 0
     for item in raw_conns:
@@ -170,7 +172,6 @@ def _read_fleet_connections(
                     header_names=header_names,
                 )
             )
-    quarantined = _as_list(data.get("quarantined"))
     return {
         "connections_present": True,
         "launch_mode": _printable_capped(data.get("launchMode"), 32),

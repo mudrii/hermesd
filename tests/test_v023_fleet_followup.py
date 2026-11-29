@@ -13,6 +13,30 @@ from hermesd.collect import fleet
 from hermesd.collector import Collector
 
 
+@pytest.mark.parametrize(
+    "replacement",
+    ['{"connections":{},"quarantined":[]}', '{"connections":[],"quarantined":{}}'],
+)
+def test_fleet_registry_keeps_last_good_when_collection_shape_changes(
+    hermes_home: Path, replacement: str
+) -> None:
+    registry = hermes_home / "gateway-connections.json"
+    registry.write_text('{"connections":[{"kind":"remote"}],"quarantined":[]}')
+
+    with closing(Collector(hermes_home)) as collector:
+        assert collector.collect().operations.fleet_relay.connection_count == 1
+        registry.write_text(replacement)
+
+        failed = collector.collect()
+        assert "fleet_connections" in failed.health.failed_sources
+        assert failed.operations.fleet_relay.connection_count == 1
+
+        registry.write_text('{"connections":[],"quarantined":[]}')
+        recovered = collector.collect()
+        assert "fleet_connections" not in recovered.health.failed_sources
+        assert recovered.operations.fleet_relay.connection_count == 0
+
+
 @pytest.mark.parametrize("failure", ["roster", "outbox"])
 def test_relay_failure_keeps_prior_status_while_connection_store_refreshes(
     hermes_home: Path, monkeypatch: pytest.MonkeyPatch, failure: str
