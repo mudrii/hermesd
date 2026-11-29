@@ -583,6 +583,7 @@ _FLEET_RELAY_FIELDS = ("fleet_relay",)
 _LOCAL_RUNTIME_FIELDS = ("local_runtime",)
 _PACKAGE_MANAGER_FIELDS = ("package_manager",)
 _INVENTORY_ENTRIES_PER_REFRESH = 12000
+_INSTALLED_GIT_PROBE_TTL_SECONDS = 15.0
 # skills/.hub — the fields the `skills_hub` source owns on SkillsMemory.
 _SKILLS_HUB_FIELDS = ("hub_lock_present", "hub_installed_count", "hub_quarantine_count")
 # skills/.hub/quarantine/ listing bound: one entry per quarantined skill.
@@ -1096,6 +1097,7 @@ class Collector:
         self._root_home = hermes_home
         self._host_rendezvous_path = host_rendezvous_path
         self._gateway_launch_readout: tuple[int, tuple[Path, str]] | None = None
+        self._installed_git_probe: tuple[tuple[str, int, int], float, tuple[str, str]] | None = None
         self._managed_config_path = managed_config_path
         self._config_yaml_had_content = False
         self._hosted_rooms_saw_shared = False
@@ -3215,6 +3217,22 @@ class Collector:
         git_dir = install / ".git"
         if not _safe_child_path(git_dir, self._paths.root_home) or not git_dir.is_dir():
             return "", ""
+        head_signature = _file_signature(git_dir / "HEAD")
+        if head_signature is None:
+            return "", ""
+        now = self._clock()
+        previous = self._installed_git_probe
+        if (
+            previous is not None
+            and previous[0] == head_signature
+            and 0 <= now - previous[1] < _INSTALLED_GIT_PROBE_TTL_SECONDS
+        ):
+            return previous[2]
+        described = self._describe_installed_git(git_dir)
+        self._installed_git_probe = (head_signature, now, described)
+        return described
+
+    def _describe_installed_git(self, git_dir: Path) -> tuple[str, str]:
         # A local metadata probe may not consult remotes or inherit a Git dir.
         env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
         env.update(
@@ -3287,7 +3305,7 @@ class Collector:
             return status
         candidates: list[tuple[float, str, Path]] = []
         with contextlib.suppress(OSError), os.scandir(sc_dir) as entries:
-            for entry in entries:
+            for entry in islice(entries, _BOUNDED_SCAN_LIMIT):
                 if not entry.name.endswith(".json") or entry.name == "release-runtime.json":
                     continue
                 with contextlib.suppress(OSError):

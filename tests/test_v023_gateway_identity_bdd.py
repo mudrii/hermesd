@@ -107,6 +107,7 @@ def test_stopped_gateway_keeps_installed_version_and_matching_update(hermes_home
 
 def test_unstamped_checkout_uses_installed_tag_when_pyproject_is_placeholder(
     hermes_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     git = shutil.which("git")
     if git is None:
@@ -145,8 +146,33 @@ def test_unstamped_checkout_uses_installed_tag_when_pyproject_is_placeholder(
     ):
         subprocess.run([git, *args], cwd=installed, check=True, capture_output=True)
     (installed / "pyproject.toml").write_text('[project]\nversion = "0.0.0"\n', encoding="utf-8")
-    with closing(Collector(hermes_home)) as collector:
+    run = subprocess.run
+    describes = 0
+    now = _NOW
+
+    def counted_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal describes
+        if "describe" in args:
+            describes += 1
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", counted_run)
+    with closing(Collector(hermes_home, clock=lambda: now)) as collector:
         assert collector.collect().gateway.hermes_version == "0.23.5+1"
+        now += 1
+        assert collector.collect().gateway.hermes_version == "0.23.5+1"
+        assert describes == 1
+        subprocess.run(
+            [git, "checkout", "--quiet", "--detach", "HEAD~1"],
+            cwd=installed,
+            check=True,
+            capture_output=True,
+        )
+        assert collector.collect().gateway.hermes_version == "0.23.5"
+        assert describes == 2
+        now += 30
+        assert collector.collect().gateway.hermes_version == "0.23.5"
+        assert describes == 3
 
 
 @pytest.mark.parametrize("recorded_start,launches", [(_START, True), (_START - 100, False)])
