@@ -26,6 +26,7 @@ from hermesd.models import (
     ProfileSummary,
     PromptCacheRouteEntry,
     PromptCacheRoutesState,
+    RuntimeStatus,
     SessionCoordinationState,
     SessionInfo,
     SkillsMemory,
@@ -66,6 +67,41 @@ def test_compact_operations_shows_priority_alert_in_four_body_lines(width: int) 
     console = Console(file=output, width=width, height=6, force_terminal=False)
     console.print(Layout(render_panel(12, state, Theme())))
     assert "Pre-update staging" in output.getvalue()
+
+
+@pytest.mark.parametrize("width", [40, 80])
+def test_compact_operations_shows_completed_backups(width: int) -> None:
+    state = DashboardState(
+        operations=OperationsState(db_recovery=DbRecoveryState(pre_update_emergency_backup_count=2))
+    )
+
+    assert "Pre-update backups: 2" in render_to_str(
+        render_panel(12, state, Theme()), width=width, no_color=True
+    )
+
+
+@pytest.mark.parametrize("width", [40, 80])
+def test_compact_operations_keeps_estop_backups_and_concurrent_alerts_visible(width: int) -> None:
+    state = DashboardState(
+        runtime=RuntimeStatus(estop_engaged=True),
+        operations=OperationsState(
+            db_recovery=DbRecoveryState(
+                pre_update_emergency_backup_count=2,
+                pre_update_emergency_abandoned_staging_count=1,
+            ),
+            state_db_fts_stale=True,
+            response_unsettled_key_count=3,
+        ),
+    )
+    output = StringIO()
+    console = Console(file=output, width=width, height=6, force_terminal=False)
+    console.print(Layout(render_panel(12, state, Theme())))
+
+    body = output.getvalue().splitlines()[1:5]
+    assert "PAUSED (ESTOP)" in body[0]
+    assert "Pre-update staging: 1 abandoned" in body[1]
+    assert "+2 more alerts" in body[2]
+    assert "Pre-update backups: 2" in body[3]
 
 
 @pytest.mark.parametrize("width", [40, 80])

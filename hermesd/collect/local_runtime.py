@@ -375,7 +375,12 @@ def _read_package_manager(
     """Read root package and backup inventory, and profile sandbox, paste and scratch state."""
 
     def walk(directory: Path) -> tuple[int, bool]:
-        snapshot = _cached_tree_bytes(directory, now=now, cache=tree_cache, budget=budget)
+        try:
+            snapshot = _cached_tree_bytes(
+                directory, now=now, cache=tree_cache, budget=budget, strict=True
+            )
+        except OSError:
+            raise OSError("Package inventory subtree is unreadable") from None
         return (0, True) if snapshot is None else snapshot[:2]
 
     install_count = 0

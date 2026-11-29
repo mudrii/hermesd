@@ -923,14 +923,18 @@ class InventoryBudget:
 
 
 def _bounded_tree_bytes(
-    directory: Path, max_entries: int | None = None, *, budget: InventoryBudget | None = None
+    directory: Path,
+    max_entries: int | None = None,
+    *,
+    budget: InventoryBudget | None = None,
+    strict: bool = False,
 ) -> tuple[int, bool]:
     """Total regular-file bytes under ``directory``, never following symlinks.
 
     Visits at most ``max_entries`` entries (default ``_TREE_WALK_MAX_ENTRIES``)
     and returns ``(bytes, truncated)``; a truncated total is a lower bound. An
-    entry that vanishes mid-walk contributes nothing, and an unreadable
-    subdirectory is skipped rather than failing the whole walk.
+    entry that vanishes mid-walk contributes nothing. Strict readers fail the
+    source on other filesystem errors to retain their last-good totals.
     """
     limit = _TREE_WALK_MAX_ENTRIES if max_entries is None else max_entries
     total = 0
@@ -939,7 +943,9 @@ def _bounded_tree_bytes(
     while stack:
         try:
             scan = os.scandir(stack.pop())
-        except OSError:
+        except OSError as error:
+            if strict and not isinstance(error, FileNotFoundError):
+                raise
             continue
         with scan as entries:
             for entry in entries:
@@ -953,7 +959,9 @@ def _bounded_tree_bytes(
                         stack.append(entry.path)
                     elif entry.is_file(follow_symlinks=False):
                         total += entry.stat(follow_symlinks=False).st_size
-                except OSError:
+                except OSError as error:
+                    if strict and not isinstance(error, FileNotFoundError):
+                        raise
                     continue
     return total, False
 
@@ -966,6 +974,7 @@ def _cached_tree_bytes(
     min_interval: float = 0.0,
     may_walk: bool = True,
     budget: InventoryBudget | None = None,
+    strict: bool = False,
 ) -> tuple[int, bool, bool] | None:
     """``_bounded_tree_bytes`` memoized per directory: ``(bytes, truncated, walked)``.
 
@@ -977,10 +986,14 @@ def _cached_tree_bytes(
     """
     may_walk = may_walk and (budget is None or budget.remaining > 0)
     if cache is None:
-        return (*_bounded_tree_bytes(directory, budget=budget), True) if may_walk else None
+        if not may_walk:
+            return None
+        return (*_bounded_tree_bytes(directory, budget=budget, strict=strict), True)
     try:
         stat = directory.stat()
-    except OSError:
+    except OSError as error:
+        if strict and not isinstance(error, FileNotFoundError):
+            raise
         return 0, False, False
     signature = (stat.st_mtime_ns, stat.st_ino)
     key = str(directory)
@@ -995,7 +1008,7 @@ def _cached_tree_bytes(
     if not may_walk:
         return None
     available = budget.remaining if budget is not None else _TREE_WALK_MAX_ENTRIES
-    size, truncated = _bounded_tree_bytes(directory, budget=budget)
+    size, truncated = _bounded_tree_bytes(directory, budget=budget, strict=strict)
     # A scan cut short by the remaining refresh budget can finish on a later
     # pass once preceding directories have warmed their cache entries.
     if truncated and available < _TREE_WALK_MAX_ENTRIES:

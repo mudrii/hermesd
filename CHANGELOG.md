@@ -76,9 +76,9 @@ and this project uses date-based versions in `YYYY.M.D` form.
 - Retry inventory walks cut short by the refresh budget, recognize uppercase GGUF files, and retain unrelated SQLite snapshots during eviction.
 - Reuse unchanged Cron notepad and response-store summaries and skip unnecessary session JSON lookups.
 - Preserve Fleet, plugin, and Gateway update-marker state during source errors without freezing healthy sibling reads.
-- Preserve package inventory, runtime presets, and authority outbox totals when their sources cannot be read.
+- Preserve package inventory, including unreadable nested environments and sandboxes, along with runtime presets and authority outbox totals when their sources cannot be read.
 - Normalize legacy Kanban claim times, isolate worker log errors, and reuse the root board query.
-- Keep priority alerts visible in compact panels, show runtime and Gateway evidence in detail, and disclose clipped lists.
+- Keep priority alerts, alert overflow, and completed emergency backup counts visible in compact Operations. Show runtime and Gateway evidence in detail, disclose clipped lists, and give subagent state counts a separate row from owner status.
 - Allow sub-second clock skew when reading active Cron hold markers.
 - Match saved prompt-cache route and generation eligibility to Agent v0.23.5 and cache only the redacted clock projection.
 - Reuse Cron delivery and API-run evidence across unchanged reads. Recompute ages, deadlines, and owner liveness every refresh.

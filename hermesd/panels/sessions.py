@@ -1297,8 +1297,6 @@ def _authority_section(coord: SessionCoordinationState, theme: Theme) -> Table:
             sparts.append(f"{auth.subagent_pinned_count} pinned")
         if auth.subagent_expired_count:
             sparts.append(f"{auth.subagent_expired_count} expired")
-        if auth.subagent_by_state:
-            sparts.extend(f"{count} {key}" for key, count in sorted(auth.subagent_by_state.items()))
         if auth.subagent_live_owner_count or auth.subagent_dead_owner_count:
             sparts.append(
                 f"owners {auth.subagent_live_owner_count} live / {auth.subagent_dead_owner_count} dead"
@@ -1308,6 +1306,11 @@ def _authority_section(coord: SessionCoordinationState, theme: Theme) -> Table:
         if auth.subagent_by_stop_cause.get("gateway_shutdown"):
             sparts.append(f"{auth.subagent_by_stop_cause['gateway_shutdown']} gateway shutdown")
         table.add_row("Subagents", escape(" · ".join(sparts)))
+        if auth.subagent_by_state:
+            counts = " · ".join(
+                f"{count} {key}" for key, count in sorted(auth.subagent_by_state.items())
+            )
+            table.add_row("Subagent States", escape(counts))
     return table
 
 

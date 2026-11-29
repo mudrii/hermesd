@@ -145,7 +145,11 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     if state.runtime.estop_engaged:
         lines.append(f"  {estop_banner(state.runtime)}\n", style=f"bold {theme.ui_error}")
     if alerts := _compact_alerts(state):
-        lines.append(f"  ⚠ {' · '.join(alerts)}\n", style=theme.ui_warn)
+        lines.append(f"  ⚠ {alerts[0]}\n", style=theme.ui_warn)
+        if len(alerts) > 1:
+            lines.append(f"  +{len(alerts) - 1} more alerts\n", style=theme.ui_warn)
+    if backups := ops.db_recovery.pre_update_emergency_backup_count:
+        lines.append(f"  Pre-update backups: {backups}\n", style=theme.ui_warn)
     lines.append("  Dashboard: ", style=theme.ui_label)
     lines.append(f"{ops.dashboard_process_count} proc\n", style=theme.banner_text)
     lines.append("  Model Caches: ", style=theme.ui_label)

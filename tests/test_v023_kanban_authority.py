@@ -120,3 +120,5 @@ def test_authority_counts_all_eligible_expiries_and_only_active_owners(
     panel = render_to_str(render_sessions(second, Theme(), detail=True), width=160, no_color=True)
     assert "owners unverified" in panel
     assert "completed:1" in panel
+    assert "Subagent States" in panel
+    assert "2 claimed · 501 completed" in panel

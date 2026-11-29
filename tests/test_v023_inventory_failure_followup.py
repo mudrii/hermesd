@@ -52,6 +52,46 @@ def test_unreadable_install_inventory_keeps_last_good_while_facts_refresh(
         assert recovered.operations.package_manager.env_count == 2
 
 
+@pytest.mark.parametrize(
+    ("relative_path", "byte_field"),
+    [
+        ("installs/default/environments/test", "env_total_bytes"),
+        ("sandboxes/test", "sandboxes_bytes"),
+    ],
+)
+def test_unreadable_nested_inventory_keeps_last_good_and_retries(
+    hermes_home: Path, monkeypatch: pytest.MonkeyPatch, relative_path: str, byte_field: str
+) -> None:
+    nested = hermes_home / relative_path / "nested"
+    nested.mkdir(parents=True)
+    package = nested / "package"
+    package.write_bytes(b"old")
+    scandir = os.scandir
+
+    def unreadable(directory: str | bytes | Path | int):
+        if directory in (nested, str(nested)):
+            raise PermissionError("nested inventory unavailable")
+        return scandir(directory)
+
+    now = _NOW
+    with closing(Collector(hermes_home, clock=lambda: now)) as collector:
+        first = collector.collect()
+        assert getattr(first.operations.package_manager, byte_field) == 3
+
+        # Expire the cached tree size without touching the top directory.
+        now += 900
+        package.write_bytes(b"updated")
+        with monkeypatch.context() as unable:
+            unable.setattr(os, "scandir", unreadable)
+            failed = collector.collect()
+        assert failed.health.failed_sources == ["package_manager"]
+        assert getattr(failed.operations.package_manager, byte_field) == 3
+
+        recovered = collector.collect()
+        assert "package_manager" not in recovered.health.failed_sources
+        assert getattr(recovered.operations.package_manager, byte_field) == 7
+
+
 def test_scratch_marker_read_failure_preserves_last_good(hermes_home: Path) -> None:
     marker = hermes_home / "cache" / "scratch" / ".prune_stuck.json"
     _put_json(marker, {"example": {"since": _NOW - 37}})
