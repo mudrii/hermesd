@@ -112,12 +112,22 @@ class LastGoodFileCache:
         )
 
     def read_yaml_mapping(self, path: Path, *, follow_symlinks: bool = False) -> JsonMapping:
+        def load() -> object:
+            document = (
+                _load_yaml(path, follow_symlinks=True) if follow_symlinks else _load_yaml(path)
+            )
+            # A blank document can be a transient truncation after a good read.
+            # An explicit empty mapping always clears the previous values.
+            return (
+                document if self._yaml_values.get(str(path)) else _empty_yaml_as_mapping(document)
+            )
+
         return self._cached_read(
             path,
             signatures=self._yaml_signatures,
             values=self._yaml_values,
             bad_signatures=self._yaml_bad_signatures,
-            load=lambda: _load_yaml(path, follow_symlinks=follow_symlinks),
+            load=load,
             # Deeply nested YAML exhausts the recursive composer the same way.
             load_errors=(OSError, UnicodeError, yaml.YAMLError, RecursionError),
             is_valid=_is_json_mapping,
@@ -151,6 +161,15 @@ class LastGoodFileCache:
             try:
                 stat = path.stat() if follow_symlinks else path.lstat()
             except FileNotFoundError:
+                if follow_symlinks:
+                    try:
+                        path.lstat()
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        return self._stale(key, cached, default_factory)
+                    else:
+                        return self._stale(key, cached, default_factory)
                 # The source is gone, not transiently unreadable: evict rather
                 # than serve a deleted file's value forever.
                 signatures.pop(key, None)
@@ -281,12 +300,9 @@ def _load_json_mapping(path: Path) -> JsonMapping:
 
 
 def _load_yaml(path: Path, *, follow_symlinks: bool = False) -> object:
-    return _empty_yaml_as_mapping(
-        _load_bounded_yaml(_read_capped(path, follow_symlinks=follow_symlinks))
-    )
+    return _load_bounded_yaml(_read_capped(path, follow_symlinks=follow_symlinks))
 
 
 def _empty_yaml_as_mapping(document: object) -> object:
-    # Only an empty document (None) reads as an empty mapping; other non-mapping
-    # documents (false, 0, [], a list, a scalar) stay as-is for callers to reject.
+    # Other non-mapping documents (false, 0, [], a list, a scalar) stay as-is.
     return {} if document is None else document

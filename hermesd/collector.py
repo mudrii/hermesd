@@ -4358,20 +4358,14 @@ class Collector:
         cfg = self._read_yaml_reporting_stale()
         if self._file_cache.last_read_failed(path):
             raise RuntimeError("config.yaml is unreadable")
-        if not self._present_or_confirmed_absent(
+        self._present_or_confirmed_absent(
             path.name,
             bool(cfg) or _exists_strict(path),
             had_last_good=self._config_yaml_had_content,
-        ):
-            self._config_yaml_had_content = False
+        )
         config_backend_remote = self._config_backend_is_remote()
         if not cfg:
-            # A config.yaml that parses to nothing after a good read is a
-            # truncated or emptied write, not a real "no configuration": fail
-            # the source so the last-good summary survives instead of blanking
-            # the config panel (same guard shape as the kanban.db readers).
-            if self._config_yaml_had_content:
-                raise RuntimeError("config.yaml parsed empty")
+            self._config_yaml_had_content = False
             return ConfigSummary(
                 config_backend_remote=config_backend_remote,
             )

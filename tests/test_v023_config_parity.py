@@ -16,6 +16,49 @@ from hermesd.theme import Theme
 from tests.conftest import render_to_str
 
 
+def test_dangling_config_symlink_retains_root_yaml_until_target_returns(
+    hermes_home: Path,
+) -> None:
+    target = hermes_home.parent / "dotfiles.yaml"
+    target.write_text("model: {default: saved-model}\nlocal_runtime: {enabled: true}\n")
+    (hermes_home / "config.yaml").symlink_to(target)
+
+    with closing(Collector(hermes_home)) as collector:
+        assert collector.collect().config.model == "saved-model"
+        target.unlink()
+        for _ in range(2):
+            state = collector.collect()
+            assert "config" in state.health.failed_sources
+            assert state.config.model == "saved-model"
+            assert state.operations.local_runtime.config_enabled
+
+        target.write_text("model: {default: restored-model}\n")
+        state = collector.collect()
+        assert "config" not in state.health.failed_sources
+        assert state.config.model == "restored-model"
+
+
+def test_explicit_empty_config_yaml_clears_overrides_after_truncated_write(
+    hermes_home: Path,
+) -> None:
+    config = hermes_home / "config.yaml"
+    config.write_text("model: {default: saved-model}\nlocal_runtime: {enabled: true}\n")
+
+    with closing(Collector(hermes_home)) as collector:
+        assert collector.collect().config.model == "saved-model"
+        config.write_text("")
+        truncated = collector.collect()
+        assert "config" in truncated.health.failed_sources
+        assert truncated.config.model == "saved-model"
+        assert truncated.operations.local_runtime.config_enabled
+
+        config.write_text("{}\n")
+        cleared = collector.collect()
+        assert "config" not in cleared.health.failed_sources
+        assert not cleared.config.model
+        assert not cleared.operations.local_runtime.config_enabled
+
+
 def test_install_path_evidence_is_scoped_to_local_default_home(
     hermes_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
