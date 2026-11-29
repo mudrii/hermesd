@@ -3713,7 +3713,11 @@ class Collector:
                 compression_recovery_deadline=_optional_epoch(
                     r.get("compression_recovery_deadline")
                 ),
-                **_parse_prompt_cache_clock(r.get("prompt_cache_clock"), session=r),
+                **(
+                    _parse_prompt_cache_clock(r["prompt_cache_clock"], session=r)
+                    if "prompt_cache_clock" in r and "prompt_cache_fields" not in r
+                    else _as_dict(r.get("prompt_cache_fields"))
+                ),
                 yolo_mode=_coerce_bool(r.get("yolo_mode")),
             )
             for r in rows

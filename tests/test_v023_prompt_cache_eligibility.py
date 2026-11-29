@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from hermesd.collector import Collector
+from hermesd.db import HermesDB
 from tests.conftest import create_state_db_tables
 
 _NOW = 1_800_000_000.0
@@ -35,7 +36,8 @@ def cache_db(hermes_home: Path) -> Path:
         ({"route": ["openai", "https://cache.example/v1", "old-model"]}, {}, "", ""),
         ({}, {"provider": "anthropic"}, "openai", ""),
         ({}, {"base_url": "https://new-cache.example/v1"}, "", ""),
-        ({}, {}, "anthropic", ""),
+        ({}, {}, "anthropic", "warm"),
+        ({"route": ["openai", "", "chat-model"]}, {"base_url": "https://cache.example/v1"}, "", ""),
         (
             {},
             {
@@ -52,7 +54,7 @@ def cache_db(hermes_home: Path) -> Path:
             "",
             "warm",
         ),
-        ({"session_id": "", "generation": None, "route": "legacy-route"}, {}, "", "warm"),
+        ({"session_id": "", "generation": None, "route": "legacy-route"}, {}, "", ""),
     ],
 )
 def test_saved_prompt_cache_deadlines_require_eligible_evidence(
@@ -120,3 +122,60 @@ def test_compacting_messages_invalidates_the_clock_during_the_next_refresh(
         (after,) = collector.collect().sessions
         assert after.prompt_cache_confidence == "unknown"
         assert after.prompt_cache_status(_NOW) == ""
+
+
+def test_legacy_clock_can_remain_warm_when_generation_is_unavailable(hermes_home: Path) -> None:
+    db = hermes_home / "state.db"
+    clock = {"confidence": "proven", "guaranteed_until": _NOW + 60}
+    with closing(sqlite3.connect(db)) as writer, writer:
+        create_state_db_tables(writer)
+        writer.execute("ALTER TABLE sessions ADD COLUMN prompt_cache_clock TEXT")
+        writer.execute(
+            "INSERT INTO sessions (id, source, started_at, prompt_cache_clock) "
+            "VALUES ('legacy', 'cli', ?, ?)",
+            (_NOW - 60, json.dumps(clock)),
+        )
+
+    with closing(Collector(hermes_home, clock=lambda: _NOW)) as collector:
+        (session,) = collector.collect().sessions
+    assert session.prompt_cache_status(_NOW) == "warm"
+
+
+def test_cached_database_rows_keep_only_the_redacted_prompt_clock(cache_db: Path) -> None:
+    base_url = "https://reader:private-fixture@cache.example/v1"
+    clock = {
+        "route": ["openai", base_url, "chat-model"],
+        "generation": 0,
+        "confidence": "proven",
+        "guaranteed_until": _NOW + 60,
+    }
+    with closing(sqlite3.connect(cache_db)) as writer, writer:
+        writer.execute(
+            "INSERT INTO sessions (id, source, model, model_config, started_at, prompt_cache_clock) "
+            "VALUES ('session', 'cli', 'chat-model', ?, ?, ?)",
+            (json.dumps({"provider": "openai", "base_url": base_url}), _NOW, json.dumps(clock)),
+        )
+
+    with closing(HermesDB(cache_db)) as reader:
+        (session,) = reader.read_sessions()
+        assert "prompt_cache_clock" not in session
+        assert "cache_route_base_url" not in session
+        assert "private-fixture" not in json.dumps(session)
+        assert reader.read_sessions() == [session]
+
+
+def test_injected_database_reader_can_still_supply_a_raw_clock(hermes_home: Path) -> None:
+    class CompatibilityDB(HermesDB):
+        def read_sessions(self) -> list[dict[str, object]]:
+            return [
+                {
+                    "id": "injected",
+                    "prompt_cache_clock": json.dumps(
+                        {"confidence": "proven", "guaranteed_until": _NOW + 60}
+                    ),
+                }
+            ]
+
+    with closing(Collector(hermes_home, db_factory=CompatibilityDB, clock=lambda: _NOW)) as c:
+        (session,) = c.collect().sessions
+    assert session.prompt_cache_status(_NOW) == "warm"

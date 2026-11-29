@@ -350,7 +350,20 @@ class HermesDB:
         )
         where = self._hidden_session_filter(conn)
         cur = conn.execute(f"SELECT {columns} FROM sessions{where} ORDER BY {order_by} DESC")
-        return [dict(row) for row in cur.fetchall()]
+        rows = [dict(row) for row in cur.fetchall()]
+        if has_cache_clock:
+            # The sessions reader imports SQLite helpers that depend on this module.
+            from hermesd.collect.sessions import _parse_prompt_cache_clock
+
+            for row in rows:
+                clock = row.pop("prompt_cache_clock", None)
+                if clock is not None:
+                    row["prompt_cache_fields"] = _parse_prompt_cache_clock(clock, session=row)
+                # Only the redacted projection survives in the cached session rows.
+                row.pop("cache_route_provider", None)
+                row.pop("cache_route_base_url", None)
+                row.pop("cache_generation", None)
+        return rows
 
     def _hidden_session_filter(self, conn: sqlite3.Connection) -> str:
         """Return the WHERE clause hiding soft-deleted sessions, or '' on old schemas."""

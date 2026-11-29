@@ -1168,22 +1168,14 @@ def _cache_route_changed(route: object, row: Mapping[str, Any]) -> bool:
     if not isinstance(route, list) or len(route) != 3:
         return False
     provider, base_url, model = route
-    saved_provider = row.get("cache_route_provider")
-    saved_base_url = row.get("cache_route_base_url")
-    if not (saved_provider or saved_base_url):
-        saved_provider = row.get("billing_provider")
-        saved_base_url = row.get("billing_base_url")
-    saved_model = row.get("model")
+    # Billing metadata describes usage, not the route a resumed session loads.
+    saved_provider = str(row.get("cache_route_provider") or "")
+    saved_base_url = _cache_route_url(str(row.get("cache_route_base_url") or ""))
+    saved_model = str(row.get("model") or "")
     return bool(
-        (saved_model and model and model != saved_model)
-        or (saved_provider and provider and provider not in ("custom", saved_provider))
-        or (
-            isinstance(saved_base_url, str)
-            and isinstance(base_url, str)
-            and saved_base_url
-            and base_url
-            and _cache_route_url(base_url) != _cache_route_url(saved_base_url)
-        )
+        (saved_model and model != saved_model)
+        or (saved_provider and provider not in ("custom", saved_provider))
+        or (saved_base_url and saved_base_url != _cache_route_url(str(base_url or "")))
     )
 
 
@@ -1202,11 +1194,7 @@ def _parse_prompt_cache_clock(
         if (
             (recorded_id and recorded_id != session.get("id"))
             or generation == -1
-            or (
-                generation is not None
-                and current_generation is not None
-                and generation != current_generation
-            )
+            or (current_generation is not None and generation != current_generation)
             or _cache_route_changed(data.get("route"), session)
         ):
             confidence = "unknown"
