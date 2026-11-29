@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import math
 import os
@@ -289,11 +290,19 @@ def _safe_child_path(path: Path, root: Path) -> bool:
 
 
 def _resolve_path_or_oserror(path: Path) -> Path:
-    """Resolve ``path``, converting Python 3.11's symlink-loop RuntimeError to OSError."""
+    """Resolve a possibly absent path and reject symlink loops on all supported Pythons."""
     try:
-        return path.resolve()
+        try:
+            return path.resolve(strict=True)
+        except FileNotFoundError:
+            # A first-run home or a new snapshot destination may not exist yet.
+            return path.resolve()
     except RuntimeError as exc:
-        raise OSError(f"Unable to resolve path: {path}") from exc
+        raise OSError(errno.ELOOP, "Unable to resolve path", path) from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise OSError(errno.ELOOP, "Unable to resolve path", path) from exc
+        raise
 
 
 def _path_is_within(path: Path, root: Path) -> bool:
