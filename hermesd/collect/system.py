@@ -783,7 +783,7 @@ def _kanban_worker_identity(
     observed: Mapping[int, float],
     pid_exists: Callable[[int], bool],
     *,
-    current_epoch: str,
+    current_epoch: str = "",
 ) -> WorkerIdentity:
     """Verdict for one kanban ``worker_pid``/``worker_started_at`` pair."""
     if fingerprint == _UNVERIFIED_FINGERPRINT:
