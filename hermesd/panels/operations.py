@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
 
 import rich.box
-from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
+from rich.console import Group, RenderableType
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -35,14 +34,15 @@ from hermesd.models import (
     WorkerIdentity,
     checkpoint_prune_overdue_after,
 )
-from hermesd.panels.formatting import escape_terminal_text as escape
 from hermesd.panels.formatting import (
+    CompactPanelBody,
     fmt_age_seconds,
     fmt_bytes,
     sanitize_single_line_text,
     sanitize_terminal_text,
     truncate_terminal_text,
 )
+from hermesd.panels.formatting import escape_terminal_text as escape
 from hermesd.panels.logs import log_health_summary
 from hermesd.theme import Theme
 
@@ -137,21 +137,6 @@ def render_operations(state: DashboardState, theme: Theme, detail: bool = False)
     if detail:
         return _render_detail(state, theme)
     return _render_compact(state, theme)
-
-
-@dataclass(frozen=True, slots=True)
-class _CompactOperationsBody:
-    full: Text
-    alerts: Text
-    summary: Text
-
-    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
-        if options.height is None or options.height >= 4 or not self.alerts:
-            yield self.full
-        elif self.alerts.cell_len <= options.max_width:
-            yield self.alerts
-        else:
-            yield self.summary
 
 
 def _render_compact(state: DashboardState, theme: Theme) -> Panel:
@@ -264,15 +249,16 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
         short.append(f"Staging {staging}" if staging else alerts[0])
         if len(alerts) > 1:
             short.append(f"+{len(alerts) - 1} alerts")
-        summary.append(f"{len(alerts)} {'alert' if len(alerts) == 1 else 'alerts'}")
+        summary.append(f"⚠{len(alerts)}")
     if backups:
         short.append(f"Backups {backups}")
-        summary.append(f"Backups {backups}")
+        summary.append(f"{backups} {'backup' if backups == 1 else 'backups'}")
     return Panel(
-        _CompactOperationsBody(
+        CompactPanelBody(
             lines,
             Text(" · ".join(short), style=theme.ui_warn, no_wrap=True, overflow="ellipsis"),
             Text(" · ".join(summary), style=theme.ui_warn, no_wrap=True, overflow="ellipsis"),
+            full_height=4,
         ),
         title=f"[{theme.panel_title_style}]\\[12] Operations[/]",
         title_align="left",

@@ -19,15 +19,16 @@ from hermesd.models import (
     PlatformStatus,
 )
 from hermesd.panels.formatting import (
-    escape_terminal_text as escape,
-)
-from hermesd.panels.formatting import (
+    CompactPanelBody,
     fmt_age_seconds,
     fmt_bytes,
     fmt_iso_timestamp,
     sanitize_terminal_text,
     section_heading,
     truncate_terminal_text,
+)
+from hermesd.panels.formatting import (
+    escape_terminal_text as escape,
 )
 from hermesd.theme import Theme
 
@@ -49,8 +50,9 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
         lines.append("  PID:", style=theme.ui_label)
         lines.append(f"{gw.pid}", style=theme.ui_accent)
     else:
+        label = "Stopped"
         lines.append("  ● ", style=f"bold {theme.ui_error}")
-        lines.append("Stopped", style=theme.banner_text)
+        lines.append(label, style=theme.banner_text)
         if gw.watchdog_exit_reason:
             lines.append("  ⚠ watchdog exit", style=theme.ui_error)
     lines.append("  loop:", style=theme.ui_label)
@@ -82,13 +84,24 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
                 lines.append("! ", style=f"bold {theme.ui_warn}")
             lines.append(" ")
     # The status strip ellipsizes so warnings keep the second body line.
-    _append_compact_warnings(lines, state, theme)
+    warnings = _append_compact_warnings(lines, state, theme)
     if state.channels.platform_count:
         lines.append("\n  Directory: ", style=theme.ui_label)
         lines.append(f"{state.channels.platform_count} platforms", style=theme.banner_text)
 
+    body: RenderableType = lines
+    if warnings:
+        short = [label, *warnings[:2]]
+        if len(warnings) > 2:
+            short.append(f"+{len(warnings) - 2} warnings")
+        body = CompactPanelBody(
+            lines,
+            Text(" · ".join(short), style=theme.ui_warn, no_wrap=True, overflow="ellipsis"),
+            Text(f"{label} · ⚠{len(warnings)}", style=theme.ui_warn, no_wrap=True),
+            full_height=2,
+        )
     return Panel(
-        lines,
+        body,
         title=f"[{theme.panel_title_style}]\\[1] Gateway & Platforms[/]",
         title_align="left",
         border_style=theme.panel_border_style,
@@ -672,11 +685,13 @@ def _text_or_dash(value: str) -> str:
     return sanitize_terminal_text(value) if value else "—"
 
 
-def _append_compact_warnings(lines: Text, state: DashboardState, theme: Theme) -> None:
+def _append_compact_warnings(lines: Text, state: DashboardState, theme: Theme) -> list[str]:
     gw = state.gateway
     warnings = []
     if gw.config_stale:
         warnings.append("⚠ config changed, restart needed")
+    if gw.prior_oom_kill_seen:
+        warnings.append("⚠ previous OOM kill")
     if gw.update_receipt_unfinished:
         warnings.append("⚠ update unfinished")
     if gw.runtime_code_skew:
@@ -700,9 +715,7 @@ def _append_compact_warnings(lines: Text, state: DashboardState, theme: Theme) -
         warnings.append("⚠ previous exit unclean")
     if gw.exit_diag_oversized:
         warnings.append("⚠ exit-diag log oversized")
-    if gw.prior_oom_kill_seen:
-        warnings.append("⚠ previous OOM kill")
-    elif gw.prior_suspected_oom:
+    if gw.prior_suspected_oom and not gw.prior_oom_kill_seen:
         warnings.append("⚠ suspected OOM")
     if gw.previous_exit_class:
         warnings.append(f"⚠ previous exit {sanitize_terminal_text(gw.previous_exit_class)}")
@@ -725,11 +738,15 @@ def _append_compact_warnings(lines: Text, state: DashboardState, theme: Theme) -
     if gw.update_pending_manual_serve_count:
         warnings.append(f"⚠ {gw.update_pending_manual_serve_count} manual serve restart(s) owed")
     if warnings:
-        lines.append("\n  " + "  ".join(warnings), style=theme.ui_warn)
+        shown = warnings[:3]
+        if len(warnings) > len(shown):
+            shown.append(f"+{len(warnings) - len(shown)} warnings")
+        lines.append("\n  " + "  ".join(shown), style=theme.ui_warn)
     if gw.pending_delivery_count or gw.failed_delivery_count:
         lines.append("\n  Deliveries: ", style=theme.ui_label)
         lines.append(f"{gw.pending_delivery_count} pending", style=theme.banner_text)
         lines.append(f"  {gw.failed_delivery_count} failed", style=theme.ui_error)
+    return warnings
 
 
 def _liveness_text(gw: GatewayState, theme: Theme) -> Text:

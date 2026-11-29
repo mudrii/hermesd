@@ -108,7 +108,13 @@ def test_compact_operations_keeps_estop_backups_and_concurrent_alerts_visible(wi
     assert "Pre-update backups: 2" in body[3]
 
 
-def test_short_overview_shows_operations_alerts_and_backups(hermes_home: Path) -> None:
+@pytest.mark.parametrize(
+    ("width", "notice"),
+    [(40, "⚠3 · 2 backups"), (80, "Staging 1 · +2 alerts · Backups 2")],
+)
+def test_short_overview_shows_operations_alerts_and_backups(
+    hermes_home: Path, width: int, notice: str
+) -> None:
     state = DashboardState(
         runtime=RuntimeStatus(estop_engaged=True),
         operations=OperationsState(
@@ -121,22 +127,29 @@ def test_short_overview_shows_operations_alerts_and_backups(hermes_home: Path) -
         ),
     )
     output = StringIO()
-    console = Console(file=output, width=80, height=24, force_terminal=False)
+    console = Console(file=output, width=width, height=24, force_terminal=False)
     with closing(DashboardApp(hermes_home)) as app:
         app._set_state(state)
         console.print(app._build_layout(console))
 
     assert "PAUSED (ESTOP)" in output.getvalue().splitlines()[0]
-    assert "Staging 1 · +2 alerts · Backups 2" in output.getvalue()
+    assert notice in output.getvalue()
 
 
-def test_wide_overview_keeps_gateway_warnings_ahead_of_platforms(hermes_home: Path) -> None:
+@pytest.mark.parametrize("crowded", [False, True])
+def test_wide_overview_keeps_gateway_warnings_ahead_of_platforms(
+    hermes_home: Path, crowded: bool
+) -> None:
     state = DashboardState(
         gateway=GatewayState(
             running=True,
             pid=123,
             config_stale=True,
             prior_oom_kill_seen=True,
+            update_receipt_unfinished=crowded,
+            runtime_code_skew=crowded,
+            bootstrap_failed_count=int(crowded),
+            paused_gateways_orphaned_count=int(crowded),
             platforms=[
                 PlatformStatus(name=name, state="connected", profile="coding")
                 for name in ("telegram", "discord", "slack", "whatsapp", "matrix", "email")
@@ -152,6 +165,27 @@ def test_wide_overview_keeps_gateway_warnings_ahead_of_platforms(hermes_home: Pa
     text = output.getvalue()
     assert "Running" in text
     assert "coding/telegram" in text
+    assert "config changed, restart needed" in text
+    assert "previous OOM kill" in text
+    if crowded:
+        assert "+3 warnings" in text
+
+
+@pytest.mark.parametrize("height", [24, 26, 42])
+def test_short_overview_shows_gateway_status_and_priority_warnings(
+    hermes_home: Path, height: int
+) -> None:
+    state = DashboardState(
+        gateway=GatewayState(running=True, pid=123, config_stale=True, prior_oom_kill_seen=True)
+    )
+    output = StringIO()
+    console = Console(file=output, width=80, height=height, force_terminal=False)
+    with closing(DashboardApp(hermes_home)) as app:
+        app._set_state(state)
+        console.print(app._build_layout(console))
+
+    text = output.getvalue()
+    assert "Running" in text
     assert "config changed, restart needed" in text
     assert "previous OOM kill" in text
 

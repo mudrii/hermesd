@@ -3,9 +3,11 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Generic, TypeVar
 
+from rich.console import Console, ConsoleOptions, RenderResult
 from rich.markup import escape
 from rich.text import Text
 
@@ -27,6 +29,22 @@ _ANSI_STRIP_PATTERN = re.compile(
 )
 
 T = TypeVar("T")
+
+
+@dataclass(frozen=True, slots=True)
+class CompactPanelBody:
+    full: Text
+    short: Text
+    summary: Text
+    full_height: int
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        if not self.short or options.height is None or options.height >= self.full_height:
+            yield self.full
+        elif self.short.cell_len <= options.max_width:
+            yield self.short
+        else:
+            yield self.summary
 
 
 class IdentityMemo(Generic[T]):
