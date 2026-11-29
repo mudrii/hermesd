@@ -1886,6 +1886,7 @@ class Collector:
                 "cron_deliveries",
                 self._collect_cron_deliveries,
                 CronDeliveryQueueState,
+                fallback=self._last_cron_deliveries,
             ),
             _SourceSpec(
                 "cron_bot_chat",
@@ -4838,6 +4839,14 @@ class Collector:
         job_names = {job.job_id: job.name for job in cron.jobs if job.job_id and job.name}
         return _cron_usage_state(audit, job_names, now=self._clock())
 
+    def _last_cron_deliveries(self) -> CronDeliveryQueueState:
+        cached = self._cron_delivery_cache
+        now = self._clock()
+        if cached is not None and cached[1].covers_window(now):
+            return cached[1].at(now)
+        last = self._last_good_by_source.get("cron_deliveries")
+        return last if isinstance(last, CronDeliveryQueueState) else CronDeliveryQueueState()
+
     def _collect_cron_deliveries(self) -> CronDeliveryQueueState:
         """The cron delivery handoff queue, ``cron/deliveries.db``.
 
@@ -4854,13 +4863,19 @@ class Collector:
         signature = _read_db_source_signature(db_path)
         now = self._clock()
         cached = self._cron_delivery_cache
-        if cached is not None and cached[0] == signature and cached[1].covers_window(now):
+        if (
+            cached is not None
+            and cached[0] == signature
+            and cached[1].failure_epochs is not None
+            and cached[1].covers_window(now)
+        ):
             return cached[1].at(now)
         readout = _read_cron_delivery_readout(
             db_path, now=now, protected_home=self._paths.root_home
         )
-        if readout.failure_epochs is not None and _read_db_source_signature(db_path) == signature:
-            self._cron_delivery_cache = (signature, readout)
+        self._cron_delivery_cache = (
+            (signature, readout) if _read_db_source_signature(db_path) == signature else None
+        )
         return readout.at(now)
 
     def _collect_cron_bot_chat(self) -> CronBotChatState:
@@ -5755,7 +5770,12 @@ class Collector:
         except (OSError, sqlite3.Error, RuntimeError) as exc:
             shared_fresh = False
             errors.append(f"shared-state.db: {_safe_exception_text(exc)}")
-        shared = self._hosted_rooms_shared
+        cached_shared = self._hosted_rooms_shared_cache
+        shared = (
+            cached_shared.at(now)
+            if not shared_fresh and cached_shared is not None
+            else self._hosted_rooms_shared
+        )
         standalone = shared.rooms if shared is not None else None
         pending = shared.pending if shared is not None else _PendingRoomHandoffs()
         known_pending_ids = self._hosted_rooms_resolved_pending & pending.room_ids
@@ -5855,6 +5875,7 @@ class Collector:
             cached is not None
             and cached.signature == signature
             and cached.include_standalone_ids == include_standalone_ids
+            and cached.raw.peer_counts_at_read is None
         ):
             return cached.at(now)
 
@@ -5875,8 +5896,9 @@ class Collector:
                 else frozenset(),
                 pending=_read_pending_room_handoffs(conn),
             )
-        if raw.peer_counts_at_read is None and _read_db_source_signature(db_path) == signature:
-            self._hosted_rooms_shared_cache = readout
+        self._hosted_rooms_shared_cache = (
+            readout if _read_db_source_signature(db_path) == signature else None
+        )
         return readout.at(now)
 
     def _read_imported_hosted_rooms(

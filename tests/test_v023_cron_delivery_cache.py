@@ -121,6 +121,36 @@ def test_oversized_delivery_queue_keeps_exact_counts_across_clock_changes(
         assert collector.collect().cron_deliveries.failed_24h == 0
 
 
+@pytest.mark.parametrize("failure_count", [1, 1001], ids=["retained-epochs", "exact-overflow"])
+def test_degraded_delivery_queue_advances_only_covered_clock_fields(
+    hermes_home: Path, failure_count: int
+) -> None:
+    path = hermes_home / "cron" / "deliveries.db"
+    edge = _iso(_NOW - _DAY)
+    with closing(sqlite3.connect(path)) as db, db:
+        _create_queue(db)
+        db.execute(_INSERT, ("pending", "pending", _iso(_NOW - 10), None, None))
+        db.executemany(
+            _INSERT,
+            [(f"failed-{index}", "failed", edge, edge, None) for index in range(failure_count)],
+        )
+    now = _NOW
+    with closing(Collector(hermes_home, clock=lambda: now)) as collector:
+        first = collector.collect().cron_deliveries
+        assert first.failed_24h == failure_count
+        assert first.oldest_pending_age_seconds == 10
+        path.write_bytes(b"unreadable SQLite fixture")
+        now += 2
+        stale = collector.collect()
+
+    assert "cron_deliveries" in stale.health.failed_sources
+    queue = stale.cron_deliveries
+    assert queue.pending_count == 1
+    assert queue.oldest_pending_age_seconds == 12
+    assert queue.recent_failures[0].finished_age_seconds == _DAY + 2
+    assert queue.failed_24h == (0 if failure_count == 1 else failure_count)
+
+
 def test_historical_tombstones_do_not_prevent_cron_delivery_cache_reuse(
     hermes_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

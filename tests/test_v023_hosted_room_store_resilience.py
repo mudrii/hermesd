@@ -18,6 +18,7 @@ from tests.test_collector_hosted_rooms import (
     create_shared_state_db,
     insert_hosted_room,
     insert_hosted_room_event,
+    insert_peer_reservation,
 )
 
 _NOW = 1_800_000_000.0
@@ -74,6 +75,42 @@ def test_healthy_room_stores_refresh_while_the_failed_component_stays_last_good(
     assert rooms.active_room_count == len(expected)
     assert rooms.event_count == len(expected)
     assert "hosted_rooms" in current.health.failed_sources
+
+
+@pytest.mark.parametrize(
+    "exact_peer_counts", [False, True], ids=["retained-epochs", "exact-overflow"]
+)
+def test_degraded_shared_rooms_advances_only_covered_clock_fields(
+    hermes_home: Path, exact_peer_counts: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shared = hermes_home / "shared-state.db"
+    _seed_room(shared, "standalone", initialize=True)
+    if exact_peer_counts:
+        monkeypatch.setattr(hosted_rooms, "_PEER_EXPIRY_ROW_LIMIT", 1)
+    with closing(sqlite3.connect(shared)) as db, db:
+        db.execute(
+            "CREATE TABLE hosted_room_driver_leases "
+            "(room_id TEXT PRIMARY KEY, expires_at REAL, released_at REAL)"
+        )
+        db.execute(
+            "INSERT INTO hosted_room_driver_leases VALUES ('standalone', ?, NULL)", (_NOW + 5,)
+        )
+        for peer in ("peer1", "peer2"):
+            insert_peer_reservation(db, "standalone", peer, expires_at=_NOW + 5)
+    now = _NOW
+    with closing(Collector(hermes_home, clock=lambda: now)) as collector:
+        initial = collector.collect().operations.hosted_rooms
+        assert initial.driver_active_lease_count == 1
+        assert initial.live_peer_reservation_count == 2
+        shared.write_bytes(b"unreadable SQLite fixture")
+        now += 5
+        stale = collector.collect()
+
+    assert "hosted_rooms" in stale.health.failed_sources
+    rooms = stale.operations.hosted_rooms
+    assert rooms.active_room_count == 1
+    assert rooms.driver_active_lease_count == 0
+    assert rooms.live_peer_reservation_count == (2 if exact_peer_counts else 0)
 
 
 def test_a_new_handoff_cannot_double_count_a_stale_standalone_room(hermes_home: Path) -> None:
