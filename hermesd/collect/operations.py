@@ -1333,21 +1333,20 @@ def _moa_latest_record_summary(path: Path, max_bytes: int) -> tuple[str, list[st
     A line nested deeply enough to exhaust the decoder raises RecursionError,
     which counts as junk here for the same reason a torn line does.
     """
-    with contextlib.suppress(OSError):
-        for line in reversed(_read_tail_text(path, max_bytes).splitlines()):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            with contextlib.suppress(json.JSONDecodeError, RecursionError):
-                data = json.loads(stripped)
-                if isinstance(data, dict):
-                    keys = [_excerpt(key, 48) for key in sorted(str(key) for key in data)[:8]]
-                    labels = [
-                        _excerpt(data.get(field) or "", 64)
-                        for field in ("event", "type", "status", "phase", "preset")
-                        if data.get(field)
-                    ]
-                    return (" ".join(labels[:3])[:120] or "json record", keys)
+    for line in reversed(_read_tail_text(path, max_bytes).splitlines()):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        with contextlib.suppress(json.JSONDecodeError, RecursionError):
+            data = json.loads(stripped)
+            if isinstance(data, dict):
+                keys = [_excerpt(key, 48) for key in sorted(str(key) for key in data)[:8]]
+                labels = [
+                    _excerpt(data.get(field) or "", 64)
+                    for field in ("event", "type", "status", "phase", "preset")
+                    if data.get(field)
+                ]
+                return (" ".join(labels[:3])[:120] or "json record", keys)
     return "", []
 
 

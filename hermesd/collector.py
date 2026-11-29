@@ -6448,6 +6448,7 @@ class Collector:
         deduped: dict[str, PRMonitorSummary] = {}
         for path in sorted(paths):
             data = self._read_json_cached(path)
+            incomplete |= self._file_cache.last_read_failed(path)
             if not data:
                 continue
             summary = _pr_monitor_summary(path.name, data)

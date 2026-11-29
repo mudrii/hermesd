@@ -141,6 +141,7 @@ def test_collect_operations_handles_empty_caches_and_corrupt_pr_monitor(hermes_h
     assert caches["models_dev_cache.json"].provider_count == 0
     assert caches["models_dev_cache.json"].model_count == 0
     assert state.operations.pr_monitors == []
+    assert state.operations.pr_monitor_scan_incomplete
     c.close()
 
 
@@ -408,6 +409,86 @@ def test_operations_discloses_capped_pr_monitor_and_moa_scans(
         assert complete_empty.moa_trace_count == 0
         assert not complete_empty.pr_monitor_scan_incomplete
         assert complete_empty.moa_trace_scan_status == "complete"
+
+
+def test_pr_monitor_file_read_failure_preserves_rows_and_discloses_incomplete_scan(
+    hermes_home: Path,
+) -> None:
+    path = hermes_home / "pr-monitor-demo.json"
+    path.write_text('{"repo": "acme/widget"}')
+    with closing(Collector(hermes_home)) as collector:
+        first = collector.collect()
+        assert not first.operations.pr_monitor_scan_incomplete
+        assert [monitor.repo for monitor in first.operations.pr_monitors] == ["acme/widget"]
+
+        path.chmod(0)
+        try:
+            if not _unreadable(path):
+                pytest.skip("cannot enforce file read permissions")
+            degraded = collector.collect()
+            with closing(Collector(hermes_home)) as cold:
+                cold_state = cold.collect()
+        finally:
+            path.chmod(0o600)
+
+        assert degraded.operations.pr_monitor_scan_incomplete
+        assert degraded.operations.pr_monitors == first.operations.pr_monitors
+        assert "operations" not in degraded.health.failed_sources
+        assert cold_state.operations.pr_monitor_scan_incomplete
+        assert cold_state.operations.pr_monitors == []
+
+        assert not collector.collect().operations.pr_monitor_scan_incomplete
+        path.write_text('{"repo":')
+        torn = collector.collect()
+        assert torn.operations.pr_monitor_scan_incomplete
+        assert torn.operations.pr_monitors == first.operations.pr_monitors
+
+        path.write_text('{"repo": "acme/recovered"}')
+        recovered = collector.collect()
+        assert not recovered.operations.pr_monitor_scan_incomplete
+        assert [monitor.repo for monitor in recovered.operations.pr_monitors] == ["acme/recovered"]
+
+
+def test_moa_latest_trace_read_failure_preserves_last_good_details(hermes_home: Path) -> None:
+    trace_dir = hermes_home / "moa-traces"
+    trace_dir.mkdir()
+    trace = trace_dir / "session.jsonl"
+    trace.write_text('{"status": "ok"}\n{"torn":\n')
+    build_stamp = hermes_home / "desktop-build-stamp.json"
+    build_stamp.write_text('{"stamp": "old"}')
+
+    with closing(Collector(hermes_home)) as collector:
+        first = collector.collect()
+        assert first.operations.moa_trace_latest_record_summary == "ok"
+        assert first.operations.moa_trace_latest_record_keys == ["status"]
+        assert first.operations.moa_trace_scan_status == "complete"
+
+        build_stamp.write_text('{"stamp": "new"}')
+        trace.chmod(0)
+        try:
+            if not _unreadable(trace):
+                pytest.skip("cannot enforce file read permissions")
+            degraded = collector.collect()
+            with closing(Collector(hermes_home)) as cold:
+                cold_state = cold.collect()
+        finally:
+            trace.chmod(0o600)
+
+        assert degraded.operations.moa_trace_count == 1
+        assert degraded.operations.moa_trace_latest_record_summary == "ok"
+        assert degraded.operations.moa_trace_latest_record_keys == ["status"]
+        assert degraded.operations.moa_trace_scan_status == "unreadable"
+        assert degraded.operations.desktop_build_stamp == "new"
+        assert "moa_traces" in degraded.health.failed_sources
+        assert "operations" not in degraded.health.failed_sources
+        assert cold_state.operations.moa_trace_scan_status == "unreadable"
+        assert "moa_traces" in cold_state.health.failed_sources
+
+        trace.write_text('{"event": "recovered"}\n')
+        recovered = collector.collect()
+        assert recovered.operations.moa_trace_latest_record_summary == "recovered"
+        assert recovered.operations.moa_trace_scan_status == "complete"
+        assert "moa_traces" not in recovered.health.failed_sources
 
 
 def test_collect_moa_permission_failure_preserves_traces_and_updates_unrelated_operations(
