@@ -145,6 +145,7 @@ def test_unstamped_checkout_uses_installed_tag_when_pyproject_is_placeholder(
         ),
     ):
         subprocess.run([git, *args], cwd=installed, check=True, capture_output=True)
+    subprocess.run([git, "tag", "v2026.11.29"], cwd=installed, check=True, capture_output=True)
     (installed / "pyproject.toml").write_text('[project]\nversion = "0.0.0"\n', encoding="utf-8")
     run = subprocess.run
     describes = 0
@@ -163,13 +164,34 @@ def test_unstamped_checkout_uses_installed_tag_when_pyproject_is_placeholder(
         assert collector.collect().gateway.hermes_version == "0.23.5+1"
         assert describes == 1
         subprocess.run(
-            [git, "checkout", "--quiet", "--detach", "HEAD~1"],
+            [
+                git,
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "Branch advanced",
+            ],
+            cwd=installed,
+            check=True,
+            capture_output=True,
+        )
+        assert collector.collect().gateway.hermes_version == "0.23.5+2"
+        assert describes == 2
+        subprocess.run(
+            [git, "checkout", "--quiet", "--detach", "HEAD~2"],
             cwd=installed,
             check=True,
             capture_output=True,
         )
         assert collector.collect().gateway.hermes_version == "0.23.5"
-        assert describes == 2
+        assert describes == 3
         now += 30
         assert collector.collect().gateway.hermes_version == "0.23.5"
         assert describes == 3

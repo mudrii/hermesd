@@ -90,6 +90,45 @@ def test_model_aliases_count_only_targets_inside_the_home(hermes_home: Path) -> 
         collector.close()
 
 
+def test_uppercase_gguf_suffixes_count_complete_models(hermes_home: Path) -> None:
+    models = hermes_home / "models"
+    models.mkdir()
+    for name in ("base.GGUF", "split-00001-of-00002.GGUF", "split-00002-of-00002.gguf"):
+        (models / name).write_bytes(b"sample")
+
+    collector = Collector(hermes_home)
+    try:
+        inventory = collector.collect().operations.local_runtime
+    finally:
+        collector.close()
+
+    assert inventory.gguf_file_count == 3
+    assert inventory.gguf_model_count == 2
+
+
+def test_package_environment_partial_tree_is_retried_when_budget_recovers(
+    hermes_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    environment = hermes_home / "installs" / "test" / "environments" / "test"
+    environment.mkdir(parents=True)
+    for index in range(3):
+        (environment / f"file-{index}").write_bytes(b"xyz")
+    monkeypatch.setattr("hermesd.collector._INVENTORY_ENTRIES_PER_REFRESH", 4)
+
+    collector = Collector(hermes_home)
+    try:
+        limited = collector.collect().operations.package_manager
+        assert limited.env_total_bytes == 6
+        assert limited.env_bytes_truncated
+
+        monkeypatch.setattr("hermesd.collector._INVENTORY_ENTRIES_PER_REFRESH", 5)
+        complete = collector.collect().operations.package_manager
+        assert complete.env_total_bytes == 9
+        assert not complete.env_bytes_truncated
+    finally:
+        collector.close()
+
+
 @pytest.mark.parametrize(
     ("birth", "identity"),
     [

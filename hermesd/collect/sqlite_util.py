@@ -159,9 +159,8 @@ class _SnapshotCache:
                 return fresh
             if key in self._entries:
                 self._retire(key)
-            if len(self._entries) >= self._limit:
-                for stale_key in list(self._entries):
-                    self._retire(stale_key)
+            if self._entries and len(self._entries) >= self._limit:
+                self._retire(next(iter(self._entries)))
             self._entries[key] = fresh
         return fresh
 

@@ -56,7 +56,7 @@ _SCAN_LIMIT = 200
 _PRESET_LIMIT = 32
 _INSTALL_SCAN_LIMIT = 32
 _GGUF_CACHE_TTL_SECONDS = 300.0
-_SPLIT_PART_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
+_SPLIT_PART_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 
 
 class GGUFInventory(NamedTuple):
@@ -133,8 +133,6 @@ def _scan_gguf_inventory(
     split_counts: dict[tuple[str, int], int] = {}
     single_count = 0
     for name in filenames:
-        if not name.endswith(".gguf"):
-            continue
         part = _SPLIT_PART_RE.search(name)
         if part is None:
             single_count += 1

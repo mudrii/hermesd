@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from hermesd import collector as collector_module
 from hermesd.collector import Collector
 from tests.conftest import create_state_db_tables
 
@@ -153,7 +154,10 @@ def test_removing_gateway_record_preserves_last_good_until_absence_confirmed(
             assert current.gateway.exit_reason == ""
 
 
-def test_switching_gateway_home_does_not_report_old_record_missing(hermes_home: Path) -> None:
+def test_switching_gateway_home_does_not_report_old_record_missing(
+    hermes_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(collector_module, "_proc_boot_epoch", lambda: 60.0)
     (hermes_home / "gateway_state.json").write_text(
         json.dumps({"gateway_state": "stopped", "exit_reason": "root exit"}), encoding="utf-8"
     )

@@ -8,12 +8,14 @@ import ctypes.util
 import functools
 import math
 import os
+import re
 import struct
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from stat import S_ISDIR, S_ISREG
 from typing import NamedTuple
 
 from hermesd.collect.common import (
@@ -25,6 +27,7 @@ from hermesd.collect.common import (
     _json_object_capped,
     _mtime,
     _mtime_ns,
+    _open_regular_file,
     _optional_epoch,
     _read_text_capped,
 )
@@ -284,6 +287,14 @@ def _lease_age_seconds(raw: object, now: float) -> float | None:
 
 
 _GIT_REF_SCAN_LIMIT = 500
+_GIT_LOOSE_REF_VALIDATION_LIMIT = 8192
+_GIT_OBJECT_VALIDATION_LIMIT = 100_000
+_GIT_CONFIG_BYTE_LIMIT = 256 * 1024
+_GIT_CONFIG_INCLUDE = re.compile(
+    rb'^[ \t\r\v\f]*\[[ \t]*include(?:if)?(?:[ .\t"]|\])', re.IGNORECASE | re.MULTILINE
+)
+
+GitStoreSignature = tuple[tuple[str, int, int, int, int, int], ...]
 
 
 def _git_ref_signature(repo_dir: Path) -> tuple[int, ...]:
@@ -322,29 +333,121 @@ def _is_checkpoint_oid(value: str) -> bool:
     return len(value) in (40, 64) and all(ch in "0123456789abcdef" for ch in value)
 
 
-def _validate_checkpoint_repo(repo_dir: Path) -> None:
-    for relative in (
-        "HEAD",
-        "config",
-        "packed-refs",
-        "refs",
-        "refs/hermes",
-        "objects",
-        "objects/info",
-        "objects/pack",
-        "info",
-        "info/grafts",
-        "shallow",
+def _git_entry_signature(
+    relative: str, info: os.stat_result
+) -> tuple[str, int, int, int, int, int]:
+    return relative, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _confined_git_signature(repo_dir: Path) -> GitStoreSignature:
+    """Validate loose refs and local store paths before comparing cached Git results."""
+    signature = []
+    for relative, is_directory in (
+        (".", True),
+        ("HEAD", False),
+        ("config", False),
+        ("config.worktree", False),
+        ("packed-refs", False),
+        ("refs", True),
+        ("objects", True),
+        ("objects/info", True),
+        ("objects/pack", True),
+        ("info", True),
+        ("info/grafts", False),
+        ("shallow", False),
     ):
-        if (repo_dir / relative).is_symlink():
-            raise OSError(f"Refusing to inspect symlinked checkpoint Git artifact: {relative}")
-    for relative in ("commondir", "objects/info/alternates", "objects/info/http-alternates"):
-        path = repo_dir / relative
-        if path.is_symlink() or path.exists():
-            raise OSError(f"Refusing to inspect redirected checkpoint Git store: {relative}")
+        try:
+            info = (repo_dir / relative).lstat()
+        except FileNotFoundError:
+            continue
+        if not (S_ISDIR(info.st_mode) if is_directory else S_ISREG(info.st_mode)):
+            raise OSError(f"Refusing to inspect unsafe Git artifact: {relative}")
+        # Project metadata lives alongside refs; a sibling write must not
+        # invalidate the Git inventory. Keep the store's identity only here.
+        if relative == ".":
+            signature.append((relative, info.st_dev, info.st_ino, 0, 0, 0))
+        else:
+            signature.append(_git_entry_signature(relative, info))
+    for relative in (
+        "commondir",
+        "objects/info/alternates",
+        "objects/info/http-alternates",
+        "reftable",
+    ):
+        try:
+            (repo_dir / relative).lstat()
+        except FileNotFoundError:
+            continue
+        raise OSError(f"Refusing to inspect redirected or unsupported Git store: {relative}")
+
+    directories = [repo_dir / "refs"]
+    visited = 0
+    while directories:
+        try:
+            entries = os.scandir(directories.pop())
+        except FileNotFoundError:
+            continue
+        with entries:
+            for entry in entries:
+                visited += 1
+                if visited > _GIT_LOOSE_REF_VALIDATION_LIMIT:
+                    raise OSError("Git loose-ref directory exceeded the verification limit")
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                path = Path(entry.path)
+                if S_ISDIR(info.st_mode):
+                    directories.append(path)
+                elif not S_ISREG(info.st_mode):
+                    raise OSError("Refusing to inspect unsafe nested Git ref")
+                signature.append(_git_entry_signature(str(path.relative_to(repo_dir)), info))
+    return tuple(sorted(signature))
 
 
-def _read_checkpoint_git(repo_dir: Path, *args: str) -> str:
+def _read_confined_git(
+    repo_dir: Path, *args: str, timeout: float = _GIT_SUBPROCESS_TIMEOUT_SECONDS
+) -> str:
+    _confined_git_signature(repo_dir)
+    _validate_confined_git_contents(repo_dir)
+    return _read_checkpoint_git(repo_dir, *args, timeout=timeout)
+
+
+def _validate_confined_git_contents(repo_dir: Path) -> None:
+    """Check deeper Git metadata only when a subprocess needs to read the store."""
+    for name in ("config", "config.worktree"):
+        try:
+            with _open_regular_file(repo_dir / name) as handle:
+                config = handle.read(_GIT_CONFIG_BYTE_LIMIT + 1)
+        except FileNotFoundError:
+            continue
+        if len(config) > _GIT_CONFIG_BYTE_LIMIT or _GIT_CONFIG_INCLUDE.search(
+            config.removeprefix(b"\xef\xbb\xbf")
+        ):
+            raise OSError("Refusing to inspect oversized or redirected Git configuration")
+
+    directories = [repo_dir / "objects"]
+    visited = 0
+    while directories:
+        try:
+            entries = os.scandir(directories.pop())
+        except FileNotFoundError:
+            continue
+        with entries:
+            for entry in entries:
+                visited += 1
+                if visited > _GIT_OBJECT_VALIDATION_LIMIT:
+                    raise OSError("Refusing to inspect Git objects beyond the verification limit")
+                if entry.is_dir(follow_symlinks=False):
+                    directories.append(Path(entry.path))
+                elif not entry.is_file(follow_symlinks=False):
+                    raise OSError("Refusing to inspect unsafe Git object metadata")
+
+
+def _read_checkpoint_git(
+    repo_dir: Path, *args: str, timeout: float = _GIT_SUBPROCESS_TIMEOUT_SECONDS
+) -> str:
+    """Read Git metadata after the caller has validated its local store."""
     git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     git_env.update(
         GIT_CONFIG_NOSYSTEM="1",
@@ -353,6 +456,7 @@ def _read_checkpoint_git(repo_dir: Path, *args: str) -> str:
         GIT_NO_LAZY_FETCH="1",
         GIT_NO_REPLACE_OBJECTS="1",
         GIT_OPTIONAL_LOCKS="0",
+        GIT_TERMINAL_PROMPT="0",
         LC_ALL="C",
     )
     git_prefix = [
@@ -371,13 +475,14 @@ def _read_checkpoint_git(repo_dir: Path, *args: str) -> str:
 
     result = subprocess.run(
         [*git_prefix, *args],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
         env=git_env,
         check=False,
-        timeout=_GIT_SUBPROCESS_TIMEOUT_SECONDS,
+        timeout=timeout,
     )
     if result.returncode != 0:
         raise OSError(f"git {args[0]} failed while reading checkpoint metadata")
@@ -392,16 +497,9 @@ class GitCheckpointRef(NamedTuple):
 
 def _git_v2_project_refs(store_dir: Path) -> dict[str, GitCheckpointRef]:
     """Read loose and packed v2 tips and their latest checkpoint metadata in one command."""
-    _validate_checkpoint_repo(store_dir)
     if not (store_dir / "HEAD").is_file():
         return {}
-    loose = store_dir / "refs" / "hermes"
-    if loose.is_dir():
-        with os.scandir(loose) as entries:
-            for entry in entries:
-                if entry.is_symlink():
-                    raise OSError("Refusing to inspect symlinked checkpoint Git ref")
-    output = _read_checkpoint_git(
+    output = _read_confined_git(
         store_dir,
         "for-each-ref",
         f"--count={_GIT_REF_SCAN_LIMIT}",
@@ -444,7 +542,8 @@ def _git_checkpoint_count(repo_dir: Path, ref: str) -> int:
 
 
 def _git_checkpoint_summary(repo_dir: Path, *, ref: str = "HEAD") -> tuple[int, float | None, str]:
-    _validate_checkpoint_repo(repo_dir)
+    _confined_git_signature(repo_dir)
+    _validate_confined_git_contents(repo_dir)
     commit_count = _git_checkpoint_count(repo_dir, ref)
     if commit_count == 0:
         return 0, None, ""

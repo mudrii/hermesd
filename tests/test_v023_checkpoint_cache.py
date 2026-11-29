@@ -74,7 +74,14 @@ def test_checkpoint_counts_reuse_tips_across_project_edits_and_ref_packing(
         }
 
         calls.clear()
+        assert collector.collect().checkpoints == initial.checkpoints
+        assert calls == []
+
         project.write_text(json.dumps({"workdir": "/projects/renamed", "last_touch": 1800000000}))
+        edited = collector.collect()
+        assert calls == []
+        assert edited.checkpoints[0].workdir_name == "renamed"
+
         _git(store, "pack-refs", "--all", "--prune")
         refreshed = collector.collect()
         assert calls == ["for-each-ref"]
@@ -102,7 +109,9 @@ def test_checkpoint_counts_reuse_tips_across_project_edits_and_ref_packing(
         collector.close()
 
 
-@pytest.mark.parametrize("artifact", ("config", "packed-refs", "objects"))
+@pytest.mark.parametrize(
+    "artifact", ("config", "packed-refs", "objects", "refs/hermes/nested/fixture")
+)
 def test_checkpoint_store_requires_local_git_artifacts(
     hermes_home: Path,
     checkpoint_store: tuple[Path, str, str, str],
@@ -113,18 +122,25 @@ def test_checkpoint_store_requires_local_git_artifacts(
     _git(store, "pack-refs", "--all")
     original = subprocess.run
     collector = Collector(hermes_home)
+    attempts: list[list[str]] = []
     try:
         good = collector.collect()
         parked = hermes_home.parent / "parked-test-artifact"
+        if artifact.startswith("refs/"):
+            (store / artifact).parent.mkdir(parents=True)
+            (store / artifact).write_text(checkpoint_store[1] + "\n")
         (store / artifact).rename(parked)
         (store / artifact).symlink_to(parked, target_is_directory=parked.is_dir())
 
         def checked(command, **kwargs):
-            assert str(store) not in command, "the unsafe store was passed to Git"
+            if str(store) in command:
+                attempts.append(command)
+                raise AssertionError("the unsafe store was passed to Git")
             return original(command, **kwargs)
 
         monkeypatch.setattr(subprocess, "run", checked)
         state = collector.collect()
+        assert attempts == []
         assert "checkpoints" in state.health.failed_sources
         assert state.checkpoints == good.checkpoints
     finally:

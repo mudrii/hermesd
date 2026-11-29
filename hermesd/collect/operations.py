@@ -994,7 +994,12 @@ def _cached_tree_bytes(
             return cached[2], cached[3], False
     if not may_walk:
         return None
+    available = budget.remaining if budget is not None else _TREE_WALK_MAX_ENTRIES
     size, truncated = _bounded_tree_bytes(directory, budget=budget)
+    # A scan cut short by the remaining refresh budget can finish on a later
+    # pass once preceding directories have warmed their cache entries.
+    if truncated and available < _TREE_WALK_MAX_ENTRIES:
+        return size, truncated, True
     if len(cache) >= 256:
         cache.clear()
     cache[key] = (signature, now, size, truncated)

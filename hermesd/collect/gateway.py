@@ -406,6 +406,9 @@ def _platform_status(
     retrying_since = str(info.get("retrying_since") or "")
     served = served_profiles or []
     non_default_served = [p for p in served if p and p != "default"]
+    mirrored_profiles = (
+        [] if profile else _mirrored_profiles(name, state, served, current=record_current)
+    )
     # Only the default profile's bare entry owns the shared listener; a
     # namespaced ``<profile>:api_server`` key is never a mirror source upstream.
     mirrors = (
@@ -422,13 +425,12 @@ def _platform_status(
     return PlatformStatus(
         name=name,
         profile=profile,
-        mirrored_profiles=(
-            [] if profile else _mirrored_profiles(name, state, served, current=record_current)
-        ),
+        mirrored_profiles=mirrored_profiles,
         mirror_urls=mirrors,
         # Only a built roster can be short: an empty one means nothing was
         # mirrored, not that the profile list was cut.
-        mirror_urls_truncated=bool(mirrors) and len(non_default_served) > _MIRROR_PROFILE_LIMIT,
+        mirror_urls_truncated=bool(mirrored_profiles)
+        and len(non_default_served) > _MIRROR_PROFILE_LIMIT,
         ingress_url=_recorded_ingress_url(info, state=state, record_current=record_current),
         state=state,
         updated_at=str(info.get("updated_at") or ""),

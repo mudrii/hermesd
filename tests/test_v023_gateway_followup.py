@@ -1,0 +1,236 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+from contextlib import closing
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from hermesd import collector as collector_module
+from hermesd.collect.system import _read_confined_git
+from hermesd.collector import Collector
+
+_NOW = 1_800_000_000.0
+_PID = 23456
+_START = _NOW - 300
+_COMMIT = "a" * 40
+
+
+def _write_json(path: Path, **data: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_aliased_home_matches_canonical_gateway_and_source_check(tmp_path: Path) -> None:
+    home = tmp_path / "canonical"
+    install = home / "hermes-agent"
+    alias = tmp_path / "monitor-home"
+    install.mkdir(parents=True)
+    alias.symlink_to(home, target_is_directory=True)
+    canonical_home, canonical_install = home.resolve(), install.resolve()
+    _write_json(
+        home / "gateway_state.json",
+        gateway_state="running",
+        pid=_PID,
+        hermes_home=str(canonical_home),
+        served_profiles=["default"],
+    )
+    _write_json(install / "install-stamp.json", displayVersion="0.23.4", commit=_COMMIT)
+    install_id = hashlib.sha256(str(canonical_install).encode()).hexdigest()[:16]
+    _write_json(
+        home / "source-checks" / f"{install_id}.json",
+        identity={"root": str(canonical_install), "home": str(canonical_home), "head": _COMMIT},
+        status={"behind": 2, "updateAvailable": True},
+    )
+
+    with closing(Collector(alias, pid_exists=lambda pid: pid == _PID)) as collector:
+        snapshot = collector.collect()
+
+    assert snapshot.gateway.running
+    assert snapshot.gateway.served_profiles_recorded
+    assert snapshot.update_available
+    assert snapshot.version_behind == 2
+
+
+def test_legacy_gateway_pid_does_not_reclaim_invalidated_state(hermes_home: Path) -> None:
+    alive = False
+    runtime = hermes_home / "gateway_state.json"
+    _write_json(runtime, pid=_PID, gateway_state="running", active_agents=3)
+    with closing(Collector(hermes_home, pid_exists=lambda _pid: alive)) as collector:
+        assert not collector.collect().gateway.running
+        alive = True
+        state = collector.collect().gateway
+        assert not state.running
+        assert not state.busy
+
+        _write_json(runtime, pid=_PID, gateway_state="running", active_agents=42)
+        assert collector.collect().gateway.running
+
+
+def test_installed_version_keeps_valid_stamp_when_git_is_unavailable(
+    hermes_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install = hermes_home / "hermes-agent"
+    (install / ".git").mkdir(parents=True)
+    _write_json(
+        install / "install-stamp.json", displayVersion="0.23.5", commit=_COMMIT, source="git"
+    )
+    (install / "pyproject.toml").write_text('[project]\nversion = "0.23.4"\n', encoding="utf-8")
+
+    with closing(Collector(hermes_home)) as collector:
+        monkeypatch.setattr(collector, "_read_installed_git_version", lambda _install: ("", ""))
+        assert collector.collect().gateway.hermes_version == "0.23.5"
+
+
+def test_installed_git_checks_metadata_before_starting_git(
+    hermes_home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install = hermes_home / "hermes-agent"
+    git_dir = install / ".git"
+    git_dir.mkdir(parents=True)
+    harmless_text = tmp_path / "unrelated-metadata.txt"
+    harmless_text.write_text("fixture\n", encoding="utf-8")
+    (git_dir / "HEAD").symlink_to(harmless_text)
+    (install / "pyproject.toml").write_text('[project]\nversion = "0.23.4"\n', encoding="utf-8")
+    original_run = subprocess.run
+    calls = []
+
+    def observe(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "--git-dir" in args:
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, _COMMIT, "")
+        return original_run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", observe)
+    with closing(Collector(hermes_home)) as collector:
+        assert collector.collect().gateway.hermes_version == "0.23.4"
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "entry",
+    ["include", "conditional include", "loose object directory", "packed object"],
+)
+def test_cold_git_read_rejects_redirected_config_and_objects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    git_dir = tmp_path / "checkout.git"
+    git_dir.mkdir()
+    if entry == "include":
+        (git_dir / "config").write_text("[include]\n  path = extra.cfg\n", encoding="utf-8")
+    elif entry == "conditional include":
+        (git_dir / "config.worktree").write_text(
+            '[includeIf "onbranch:main"]\n  path = extra.cfg\n', encoding="utf-8"
+        )
+    elif entry == "loose object directory":
+        sample = tmp_path / "sample-directory"
+        sample.mkdir()
+        (git_dir / "objects").mkdir()
+        (git_dir / "objects" / "ab").symlink_to(sample, target_is_directory=True)
+    else:
+        sample = tmp_path / "sample.txt"
+        sample.write_text("fixture data\n", encoding="utf-8")
+        (git_dir / "objects" / "pack").mkdir(parents=True)
+        (git_dir / "objects" / "pack" / "fixture.pack").symlink_to(sample)
+    calls = []
+
+    def observe(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, "fixture metadata", "")
+
+    monkeypatch.setattr(subprocess, "run", observe)
+    with pytest.raises(OSError, match="Refusing to inspect"):
+        _read_confined_git(git_dir, "describe", "HEAD")
+    assert calls == []
+
+
+@pytest.mark.parametrize("stopped_record", [True, False], ids=["stopped", "missing"])
+def test_stopped_gateway_marks_a_previous_boot_drain_stale(
+    hermes_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stopped_record: bool,
+) -> None:
+    monkeypatch.setattr(collector_module, "_local_pid_namespace", lambda: "17")
+    monkeypatch.setattr(collector_module, "_current_instantiation_epoch", lambda: "boot:new")
+    if stopped_record:
+        _write_json(hermes_home / "gateway_state.json", gateway_state="stopped", pidns="17")
+    _write_json(
+        hermes_home / ".drain_request.json",
+        requested_at=datetime.fromtimestamp(_NOW - 5, tz=UTC).isoformat(),
+        epoch="boot:old",
+    )
+    with closing(Collector(hermes_home, clock=lambda: _NOW)) as collector:
+        gateway = collector.collect().gateway
+    assert not gateway.running
+    assert not gateway.drain_active
+    assert gateway.drain_stale
+
+
+def test_legacy_rendezvous_predating_boot_is_not_the_launch_home(
+    hermes_home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coding = hermes_home / "profiles" / "coding"
+    rendezvous = tmp_path / "host-gateway.json"
+    _write_json(coding / "gateway_state.json", gateway_state="running", pid=_PID)
+    _write_json(
+        rendezvous,
+        role="gateway",
+        protocolVersion=1,
+        pid=_PID,
+        home=str(coding.resolve()),
+        startTime=int(_START * 100),
+        createTime=_START,
+    )
+    monkeypatch.setattr(collector_module, "_proc_boot_epoch", lambda: _NOW - 60, raising=False)
+    with closing(
+        Collector(
+            hermes_home,
+            host_rendezvous_path=rendezvous,
+            pid_exists=lambda pid: pid == _PID,
+            process_start_times=lambda _pids: {_PID: _START},
+        )
+    ) as collector:
+        assert collector.collect().gateway.gateway_launch_profile == ""
+
+
+def test_version_fallback_reports_an_update_after_gateway_read_failure(hermes_home: Path) -> None:
+    runtime = hermes_home / "gateway_state.json"
+    cache = hermes_home / ".update_check"
+    _write_json(runtime, gateway_state="stopped")
+    _write_json(cache, behind=0)
+
+    with closing(Collector(hermes_home)) as collector:
+        assert not collector.collect().update_available
+        runtime.write_text("{", encoding="utf-8")
+        _write_json(cache, behind=-1, updateAvailable=True)
+        snapshot = collector.collect()
+
+    assert "gateway" in snapshot.health.failed_sources
+    assert "version_check" not in snapshot.health.failed_sources
+    assert snapshot.version_behind == 0
+    assert snapshot.update_available
+
+
+def test_relay_discloses_truncated_mirrored_profiles_without_urls(hermes_home: Path) -> None:
+    profiles = [f"profile-{index}" for index in range(18)]
+    _write_json(
+        hermes_home / "gateway_state.json",
+        gateway_state="running",
+        pid=_PID,
+        served_profiles=["default", *profiles],
+        platforms={"relay": {"state": "disconnected"}},
+    )
+    with closing(Collector(hermes_home, pid_exists=lambda pid: pid == _PID)) as collector:
+        gateway = collector.collect().gateway
+    relay = gateway.platforms[0]
+    assert relay.mirrored_profiles == profiles[:16]
+    assert relay.mirror_urls == {}
+    assert relay.mirror_urls_truncated
