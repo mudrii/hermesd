@@ -62,10 +62,9 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
 
     version = gw.running_code_version or gw.hermes_version
     if version:
-        label = sanitize_terminal_text(version)
-        lines.append(
-            f"  {label if label.startswith('git.') else 'v' + label}", style=theme.banner_dim
-        )
+        version_label = sanitize_terminal_text(version)
+        prefix = "" if version_label.startswith("git.") else "v"
+        lines.append(f"  {prefix}{version_label}", style=theme.banner_dim)
     behind = gw.updates_behind or state.version_behind
     if behind > 0:
         lines.append(f" ({behind} behind)", style=theme.ui_warn)

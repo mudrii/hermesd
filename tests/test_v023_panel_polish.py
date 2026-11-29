@@ -190,6 +190,22 @@ def test_short_overview_shows_gateway_status_and_priority_warnings(
     assert "previous OOM kill" in text
 
 
+@pytest.mark.parametrize(("running", "label"), [(True, "Running"), (False, "Stopped")])
+def test_short_gateway_keeps_status_when_version_is_known(
+    hermes_home: Path, running: bool, label: str
+) -> None:
+    state = DashboardState(
+        gateway=GatewayState(running=running, pid=123, hermes_version="0.23.5", config_stale=True)
+    )
+    output = StringIO()
+    console = Console(file=output, width=80, height=24, force_terminal=False)
+    with closing(DashboardApp(hermes_home)) as app:
+        app._set_state(state)
+        console.print(app._build_layout(console))
+
+    assert f"{label} · ⚠ config changed, restart needed" in output.getvalue()
+
+
 @pytest.mark.parametrize("width", [40, 80])
 @pytest.mark.parametrize("panel_num", sorted(PANEL_NAMES))
 def test_compact_panel_stays_inside_narrow_terminal(panel_num: int, width: int) -> None:
