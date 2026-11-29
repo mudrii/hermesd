@@ -996,8 +996,11 @@ def test_kanban_store_presence_does_not_probe_the_link_target(
     monkeypatch.setattr(Path, "stat", tracked_stat)
     c = Collector(forensic_hermes_home)
     try:
-        state = c.collect()
-        assert state.kanban.task_count == 0
+        states = [c.collect() for _ in range(3)]
+        failed = ["kanban" in state.health.failed_sources for state in states]
+        assert failed == [False, False, False]
+        assert all(not state.kanban.db_present for state in states)
+        assert all(state.kanban.task_count == 0 for state in states)
         assert target_probes == []
     finally:
         c.close()

@@ -4994,7 +4994,8 @@ class Collector:
         if symlinked or not _path_resolves_under(db_path, self._paths.root_home):
             if last_kanban is not None and last_kanban.db_present:
                 raise RuntimeError("kanban.db replaced by unsafe path")
-            return self._with_kanban_boards(base_state)
+            # Keep the rejected entry out of the last-good database baseline.
+            return self._with_kanban_boards(base_state.model_copy(update={"db_present": False}))
         read_path, snapshotted = self._kanban_read_path(db_path)
         return self._with_kanban_boards(
             _read_kanban_state(

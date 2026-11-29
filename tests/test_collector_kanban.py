@@ -596,7 +596,8 @@ def test_collect_kanban_ignores_symlinked_db_outside_home(hermes_home: Path, tmp
     c = Collector(hermes_home)
     state = c.collect()
 
-    assert state.kanban.db_present is True
+    assert "kanban" not in state.health.failed_sources
+    assert state.kanban.db_present is False
     assert state.kanban.task_count == 0
     assert state.kanban.active_tasks == []
     c.close()
