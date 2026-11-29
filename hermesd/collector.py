@@ -3900,16 +3900,13 @@ class Collector:
         )
         outbox_dir = self._paths.profile_path("worker-outboxes")
         outbox_count = 0
-        if (
-            not outbox_dir.is_symlink()
-            and _path_resolves_under(outbox_dir, self._paths.profile_home)
-            and outbox_dir.is_dir()
-        ):
-            with contextlib.suppress(OSError), os.scandir(outbox_dir) as entries:
-                for entry in islice(entries, _BOUNDED_SCAN_LIMIT):
-                    if entry.name.startswith(".") or entry.is_symlink():
-                        continue
-                    outbox_count += 1
+        if not _safe_child_path(outbox_dir, self._paths.profile_home):
+            raise OSError("Worker outbox directory is unsafe or unreadable")
+        with contextlib.suppress(FileNotFoundError), os.scandir(outbox_dir) as entries:
+            for entry in islice(entries, _BOUNDED_SCAN_LIMIT):
+                if entry.name.startswith(".") or entry.is_symlink():
+                    continue
+                outbox_count += 1
         rows = readout.coordination if readout is not None else _SessionCoordinationRows()
         if rows.authority_present or outbox_count:
             expired = rows.subagent_by_state.get("expired", 0)
@@ -5894,7 +5891,6 @@ class Collector:
                 "local_runtime": _read_local_runtime(
                     self._paths.shared_path(),
                     cfg=self._read_yaml_cached(),
-                    read_json=self._read_json_cached,
                     inventory=self._gguf_inventory(),
                 )
             }
@@ -5916,7 +5912,6 @@ class Collector:
                     root_home=self._paths.shared_path(),
                     profile_home=self._paths.profile_path(),
                     now=self._clock(),
-                    read_json=self._read_json_cached,
                     tree_cache=self._tree_size_cache,
                     budget=self._inventory_budget,
                 )

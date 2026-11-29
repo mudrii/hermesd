@@ -15,7 +15,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from itertools import islice
 from pathlib import Path
-from stat import S_ISREG
+from stat import S_ISDIR, S_ISREG
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
@@ -31,9 +31,7 @@ from hermesd.collect.common import (
     _open_regular_file,
     _optional_epoch,
     _path_resolves_under,
-    _printable_capped,
-    _read_text_capped,
-    _safe_capped_file,
+    _resolve_path_or_oserror,
     _safe_child_path,
 )
 from hermesd.collect.operations import (
@@ -155,10 +153,8 @@ def _server_port(base_url: object, legacy_port: object) -> int:
     return port if 0 < port <= 65535 else 0
 
 
-def _read_runtime_artifact(
-    path: Path, root: Path, description: str
-) -> JsonMapping | list[object] | None:
-    """Read bounded JSON ephemerally and distinguish absence from failure."""
+def _read_runtime_text(path: Path, root: Path, description: str) -> str | None:
+    """Read bounded text ephemerally and distinguish absence from failure."""
     if not _safe_child_path(path, root):
         raise OSError(f"{description} path is unsafe")
     try:
@@ -171,7 +167,19 @@ def _read_runtime_artifact(
     if len(raw) > _MAX_TEXT_READ_BYTES:
         raise ValueError(f"{description} exceeds the read limit")
     try:
-        data = json.loads(raw.decode("utf-8-sig"))
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValueError(f"{description} is malformed") from None
+
+
+def _read_runtime_artifact(
+    path: Path, root: Path, description: str
+) -> JsonMapping | list[object] | None:
+    text = _read_runtime_text(path, root, description)
+    if text is None:
+        return None
+    try:
+        data = json.loads(text)
     except (ValueError, RecursionError):
         raise ValueError(f"{description} is malformed") from None
     if not isinstance(data, (dict, list)):
@@ -261,7 +269,6 @@ def _read_local_runtime(
     root_home: Path,
     *,
     cfg: Mapping[str, Any],
-    read_json: Callable[[Path], JsonMapping],
     inventory: GGUFInventory,
 ) -> LocalRuntimeState:
     """Read root runtime presets, model inventory, and configuration."""
@@ -270,36 +277,41 @@ def _read_local_runtime(
     cfg_models_max = max(0, _coerce_int(lr_cfg.get("models_max")))
 
     rt_dir = root_home / "runtimes" / "llamacpp"
-    dir_ok = _safe_child_path(rt_dir, root_home) and rt_dir.is_dir()
+    dir_ok = _inventory_directory_present(rt_dir, root_home)
     if not dir_ok and not cfg_enabled and not cfg_models_max and not any(inventory):
         return LocalRuntimeState()
 
     presets: list[LocalRuntimePresetDecision] = []
     window_override_count = 0
     if dir_ok:
-        presets_path = rt_dir / "presets.ini"
-        if _safe_capped_file(presets_path, root_home) and _exists_strict(presets_path):
-            text = _read_text_capped(presets_path, root_home)
-            for line in text.splitlines():
-                if not line.startswith("# hermes-decision: "):
-                    continue
-                if len(presets) >= _PRESET_LIMIT:
-                    break
-                with contextlib.suppress(json.JSONDecodeError, ValueError, RecursionError):
-                    fact = json.loads(line.removeprefix("# hermes-decision: "))
-                    if isinstance(fact, dict):
-                        presets.append(
-                            LocalRuntimePresetDecision(
-                                model_id=_printable_capped(fact.get("model_id"), 120),
-                                window=max(0, _coerce_int(fact.get("window"))),
-                                spilled=fact.get("spilled") is True,
-                                refusal=_excerpt(fact.get("refusal") or "", 160),
-                            )
-                        )
+        text = _read_runtime_text(rt_dir / "presets.ini", root_home, "Runtime presets") or ""
+        for line in text.splitlines():
+            if not line.startswith("# hermes-decision: "):
+                continue
+            if len(presets) >= _PRESET_LIMIT:
+                break
+            try:
+                fact = json.loads(line.removeprefix("# hermes-decision: "))
+            except (ValueError, RecursionError):
+                raise ValueError("Runtime preset decision is malformed") from None
+            if not isinstance(fact, dict):
+                raise ValueError("Runtime preset decision is not a JSON object")
+            presets.append(
+                LocalRuntimePresetDecision(
+                    model_id=_excerpt(fact.get("model_id") or "", 120),
+                    window=max(0, _coerce_int(fact.get("window"))),
+                    spilled=fact.get("spilled") is True,
+                    refusal=_excerpt(fact.get("refusal") or "", 160),
+                )
+            )
 
-        overrides_path = rt_dir / "window_overrides.json"
-        if _safe_capped_file(overrides_path, root_home) and _exists_strict(overrides_path):
-            window_override_count = len(read_json(overrides_path))
+        overrides = _read_runtime_artifact(
+            rt_dir / "window_overrides.json", root_home, "Runtime window overrides"
+        )
+        if overrides is not None:
+            if not isinstance(overrides, dict):
+                raise ValueError("Runtime window overrides are not a JSON object")
+            window_override_count = len(overrides)
 
     present = bool(
         cfg_enabled or cfg_models_max or presets or window_override_count or any(inventory)
@@ -319,12 +331,23 @@ def _read_local_runtime(
     )
 
 
+def _inventory_directory_present(path: Path, root: Path) -> bool:
+    if not _resolve_path_or_oserror(path.parent).is_relative_to(_resolve_path_or_oserror(root)):
+        raise OSError("Runtime inventory path is outside its Hermes home")
+    try:
+        entry = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not S_ISDIR(entry.st_mode):
+        raise OSError("Runtime inventory path is not a regular directory")
+    return True
+
+
 def _read_package_manager(
     *,
     root_home: Path,
     profile_home: Path,
     now: float,
-    read_json: Callable[[Path], JsonMapping],
     tree_cache: TreeSizeCache,
     budget: InventoryBudget,
 ) -> PackageManagerState:
@@ -340,8 +363,8 @@ def _read_package_manager(
     env_truncated = False
     inventory_truncated = False
     installs_dir = root_home / "installs"
-    if _safe_child_path(installs_dir, root_home) and installs_dir.is_dir():
-        with contextlib.suppress(OSError), os.scandir(installs_dir) as installs:
+    if _inventory_directory_present(installs_dir, root_home):
+        with contextlib.suppress(FileNotFoundError), os.scandir(installs_dir) as installs:
             for index, inst in enumerate(islice(installs, _INSTALL_SCAN_LIMIT + 1)):
                 if index >= _INSTALL_SCAN_LIMIT or not budget.visit():
                     inventory_truncated = True
@@ -351,8 +374,8 @@ def _read_package_manager(
                     continue
                 install_count += 1
                 envs_dir = Path(inst.path) / "environments"
-                if _safe_child_path(envs_dir, root_home) and envs_dir.is_dir():
-                    with contextlib.suppress(OSError), os.scandir(envs_dir) as envs:
+                if _inventory_directory_present(envs_dir, root_home):
+                    with contextlib.suppress(FileNotFoundError), os.scandir(envs_dir) as envs:
                         for env_index, env_entry in enumerate(islice(envs, _SCAN_LIMIT + 1)):
                             if env_index >= _SCAN_LIMIT or not budget.visit():
                                 inventory_truncated = True
@@ -370,20 +393,20 @@ def _read_package_manager(
     partials_files = 0
     partials_bytes = 0
     partials_dir = root_home / "cache" / "partials"
-    if _safe_child_path(partials_dir, root_home) and partials_dir.is_dir():
-        with contextlib.suppress(OSError), os.scandir(partials_dir) as entries:
+    if _inventory_directory_present(partials_dir, root_home):
+        with contextlib.suppress(FileNotFoundError), os.scandir(partials_dir) as entries:
             for entry in islice(entries, _SCAN_LIMIT):
                 if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
                     continue
-                with contextlib.suppress(OSError):
+                with contextlib.suppress(FileNotFoundError):
                     partials_bytes += entry.stat(follow_symlinks=False).st_size
                     partials_files += 1
 
     sandboxes_backends = 0
     sandboxes_bytes = 0
     sandboxes_dir = profile_home / "sandboxes"
-    if _safe_child_path(sandboxes_dir, profile_home) and sandboxes_dir.is_dir():
-        with contextlib.suppress(OSError), os.scandir(sandboxes_dir) as entries:
+    if _inventory_directory_present(sandboxes_dir, profile_home):
+        with contextlib.suppress(FileNotFoundError), os.scandir(sandboxes_dir) as entries:
             for index, entry in enumerate(islice(entries, _SCAN_LIMIT + 1)):
                 if index >= _SCAN_LIMIT or not budget.visit():
                     inventory_truncated = True
@@ -398,8 +421,8 @@ def _read_package_manager(
     pastes_count = 0
     pastes_bytes = 0
     pastes_dir = profile_home / "pastes"
-    if _safe_child_path(pastes_dir, profile_home) and pastes_dir.is_dir():
-        with contextlib.suppress(OSError), os.scandir(pastes_dir) as entries:
+    if _inventory_directory_present(pastes_dir, profile_home):
+        with contextlib.suppress(FileNotFoundError), os.scandir(pastes_dir) as entries:
             for entry in islice(entries, _SCAN_LIMIT):
                 if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
                     continue
@@ -409,14 +432,16 @@ def _read_package_manager(
                     or entry.name.endswith(".lock")
                 ):
                     continue
-                with contextlib.suppress(OSError):
+                with contextlib.suppress(FileNotFoundError):
                     pastes_bytes += entry.stat(follow_symlinks=False).st_size
                     pastes_count += 1
     prune_stuck_path = profile_home / "cache" / "scratch" / ".prune_stuck.json"
     prune_stuck = False
     prune_stuck_age: float | None = None
-    if _safe_capped_file(prune_stuck_path, profile_home):
-        sdata = read_json(prune_stuck_path)
+    sdata = _read_runtime_artifact(prune_stuck_path, profile_home, "Scratch prune marker")
+    if sdata is not None:
+        if not isinstance(sdata, dict):
+            raise ValueError("Scratch prune marker is not a JSON object")
         records = [record for record in sdata.values() if isinstance(record, dict)]
         legacy_since = _optional_epoch(sdata.get("ts"))
         since = min(
@@ -430,9 +455,9 @@ def _read_package_manager(
     inc_bytes = 0
     for home in dict.fromkeys((root_home, profile_home)):
         backups_dir = home / "backups"
-        if not _safe_child_path(backups_dir, home) or not backups_dir.is_dir():
+        if not _inventory_directory_present(backups_dir, home):
             continue
-        with contextlib.suppress(OSError), os.scandir(backups_dir) as entries:
+        with contextlib.suppress(FileNotFoundError), os.scandir(backups_dir) as entries:
             for entry in islice(entries, _SCAN_LIMIT):
                 if (
                     entry.is_symlink()
@@ -440,7 +465,7 @@ def _read_package_manager(
                     or not entry.name.endswith(".incomplete.zip")
                 ):
                     continue
-                with contextlib.suppress(OSError):
+                with contextlib.suppress(FileNotFoundError):
                     inc_bytes += entry.stat(follow_symlinks=False).st_size
                     inc_backups += 1
 
