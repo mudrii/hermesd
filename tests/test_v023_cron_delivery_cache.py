@@ -121,6 +121,49 @@ def test_oversized_delivery_queue_keeps_exact_counts_across_clock_changes(
         assert collector.collect().cron_deliveries.failed_24h == 0
 
 
+def test_historical_tombstones_do_not_prevent_cron_delivery_cache_reuse(
+    hermes_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = hermes_home / "cron" / "deliveries.db"
+    with closing(sqlite3.connect(path)) as db, db:
+        _create_queue(db)
+        db.execute("ALTER TABLE delivery_tombstones ADD COLUMN terminal_status TEXT")
+        db.execute("ALTER TABLE delivery_tombstones ADD COLUMN finished_at TEXT")
+        old = _iso(_NOW - _DAY - 60)
+        db.executemany(
+            "INSERT INTO delivery_tombstones VALUES (?, 'failed', ?)",
+            [(f"old-{index}", old) for index in range(2000)],
+        )
+        db.executemany(
+            "INSERT INTO delivery_tombstones VALUES (?, ?, ?)",
+            [("edge", "failed", _iso(_NOW - _DAY)), ("future", "unknown", _iso(_NOW + 3))],
+        )
+
+    original_connect = cron_module._connect_readonly_sqlite
+    opens: list[Path] = []
+
+    def track_connect(db_path: Path, **options):
+        if db_path == path:
+            opens.append(db_path)
+        return original_connect(db_path, **options)
+
+    monkeypatch.setattr(cron_module, "_connect_readonly_sqlite", track_connect)
+    now = _NOW
+    with closing(Collector(hermes_home, clock=lambda: now)) as collector:
+        initial = collector.collect().cron_deliveries
+        assert initial.tombstone_count == 2002
+        assert initial.failed_24h == 1
+        now += 2
+        assert collector.collect().cron_deliveries.failed_24h == 0
+        now += 1
+        assert collector.collect().cron_deliveries.failed_24h == 1
+        assert opens == [path]
+
+        now = _NOW - 60
+        assert collector.collect().cron_deliveries.failed_24h == 2001
+        assert opens == [path, path]
+
+
 @pytest.mark.parametrize("retained_count", [1, 1000])
 def test_delivery_failure_window_counts_pruned_outcomes(
     hermes_home: Path, retained_count: int

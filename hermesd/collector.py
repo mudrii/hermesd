@@ -4786,7 +4786,7 @@ class Collector:
         signature = _read_db_source_signature(db_path)
         now = self._clock()
         cached = self._cron_delivery_cache
-        if cached is not None and cached[0] == signature:
+        if cached is not None and cached[0] == signature and cached[1].covers_window(now):
             return cached[1].at(now)
         readout = _read_cron_delivery_readout(
             db_path, now=now, protected_home=self._paths.root_home

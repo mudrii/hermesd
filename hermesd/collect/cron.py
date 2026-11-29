@@ -1301,6 +1301,13 @@ class _CronDeliveryReadout:
     oldest_pending_epoch: float | None = None
     failure_epochs: tuple[float, ...] | None = ()
     recent_failure_epochs: tuple[float | None, ...] = ()
+    failure_epoch_cutoff: float | None = None
+
+    def covers_window(self, now: float) -> bool:
+        return (
+            self.failure_epoch_cutoff is None
+            or now - _EXECUTIONS_WINDOW_SECONDS >= self.failure_epoch_cutoff
+        )
 
     def at(self, now: float) -> CronDeliveryQueueState:
         epochs = self.failure_epochs
@@ -1369,10 +1376,12 @@ def _read_cron_delivery_readout(
                 " UNION ALL SELECT finished_at FROM delivery_tombstones "
                 f"WHERE terminal_status IN ({failed})"
             )
+        cutoff = now - _EXECUTIONS_WINDOW_SECONDS
         failure_rows = _query_rows(
             conn,
-            f"SELECT hermes_epoch(finished_at) AS epoch FROM ({outcomes}) LIMIT ?",
-            (_DELIVERY_TIMESTAMP_CACHE_LIMIT + 1,),
+            f"SELECT hermes_epoch(finished_at) AS epoch FROM ({outcomes}) "
+            "WHERE hermes_epoch(finished_at) >= ? LIMIT ?",
+            (cutoff, _DELIVERY_TIMESTAMP_CACHE_LIMIT + 1),
         )
         failed_24h = 0
         failure_epochs: tuple[float, ...] | None = None
@@ -1384,7 +1393,7 @@ def _read_cron_delivery_readout(
             failed_24h = _count_rows(
                 conn,
                 f"SELECT COUNT(*) FROM ({outcomes}) WHERE hermes_epoch(finished_at) BETWEEN ? AND ?",
-                (now - _EXECUTIONS_WINDOW_SECONDS, now),
+                (cutoff, now),
             )
         for_failure = (
             "for_failure"
@@ -1421,7 +1430,7 @@ def _read_cron_delivery_readout(
         ],
     )
     return _CronDeliveryReadout(
-        summary, oldest, failure_epochs, tuple(row.get("epoch") for row in rows)
+        summary, oldest, failure_epochs, tuple(row.get("epoch") for row in rows), cutoff
     )
 
 
