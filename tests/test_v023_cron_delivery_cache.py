@@ -119,3 +119,31 @@ def test_oversized_delivery_queue_keeps_exact_counts_across_clock_changes(
         assert collector.collect().cron_deliveries.failed_24h == 1001
         now += 1
         assert collector.collect().cron_deliveries.failed_24h == 0
+
+
+@pytest.mark.parametrize("retained_count", [1, 1000])
+def test_delivery_failure_window_counts_pruned_outcomes(
+    hermes_home: Path, retained_count: int
+) -> None:
+    path = hermes_home / "cron" / "deliveries.db"
+    edge = _iso(_NOW - _DAY)
+    with closing(sqlite3.connect(path)) as db, db:
+        _create_queue(db)
+        db.execute("ALTER TABLE delivery_tombstones ADD COLUMN terminal_status TEXT")
+        db.execute("ALTER TABLE delivery_tombstones ADD COLUMN finished_at TEXT")
+        db.executemany(
+            _INSERT,
+            [(f"id-{index}", "failed", edge, edge, None) for index in range(retained_count)],
+        )
+        db.executemany(
+            "INSERT INTO delivery_tombstones VALUES (?, ?, ?)",
+            [("pruned", "unknown", edge), ("passed", "delivered", edge)],
+        )
+    now = _NOW
+    with closing(Collector(hermes_home, clock=lambda: now)) as collector:
+        deliveries = collector.collect().cron_deliveries
+        assert deliveries.failed_24h == retained_count + 1
+        assert deliveries.tombstone_count == 2
+        assert all(row.execution_id != "pruned" for row in deliveries.recent_failures)
+        now += 1
+        assert collector.collect().cron_deliveries.failed_24h == 0

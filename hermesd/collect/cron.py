@@ -47,6 +47,7 @@ from hermesd.collect.sqlite_util import (
     _connect_readonly_sqlite,
     _count_rows,
     _query_rows,
+    _table_columns,
     _table_count_or_zero,
     _table_exists,
 )
@@ -1361,10 +1362,16 @@ def _read_cron_delivery_readout(
             f"SELECT MIN(hermes_epoch(created_at)) AS oldest FROM deliveries "
             f"WHERE status IN ({pending})",
         )[0].get("oldest")
+        outcomes = f"SELECT finished_at FROM deliveries WHERE status IN ({failed})"
+        if {"terminal_status", "finished_at"} <= _table_columns(conn, "delivery_tombstones"):
+            # Pruning moves a terminal delivery to this table in the same transaction.
+            outcomes += (
+                " UNION ALL SELECT finished_at FROM delivery_tombstones "
+                f"WHERE terminal_status IN ({failed})"
+            )
         failure_rows = _query_rows(
             conn,
-            f"SELECT hermes_epoch(finished_at) AS epoch FROM deliveries WHERE status IN ({failed}) "
-            "LIMIT ?",
+            f"SELECT hermes_epoch(finished_at) AS epoch FROM ({outcomes}) LIMIT ?",
             (_DELIVERY_TIMESTAMP_CACHE_LIMIT + 1,),
         )
         failed_24h = 0
@@ -1376,8 +1383,7 @@ def _read_cron_delivery_readout(
         else:
             failed_24h = _count_rows(
                 conn,
-                f"SELECT COUNT(*) FROM deliveries WHERE status IN ({failed}) "
-                "AND hermes_epoch(finished_at) >= ? AND hermes_epoch(finished_at) <= ?",
+                f"SELECT COUNT(*) FROM ({outcomes}) WHERE hermes_epoch(finished_at) BETWEEN ? AND ?",
                 (now - _EXECUTIONS_WINDOW_SECONDS, now),
             )
         for_failure = (
