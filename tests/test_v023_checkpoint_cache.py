@@ -110,6 +110,38 @@ def test_checkpoint_counts_reuse_tips_across_project_edits_and_ref_packing(
         collector.close()
 
 
+def test_legacy_checkpoint_count_tracks_shallow_history_with_the_same_tip(
+    hermes_home: Path, tmp_path: Path
+) -> None:
+    source = tmp_path / "source.git"
+    repo = hermes_home / "checkpoints" / _ALPHA
+    ref = "refs/heads/checkpoints"
+    _git(source, "init", "--bare", str(source))
+    tree = _git(source, "mktree", stdin="")
+    first = _git(source, "commit-tree", tree, "-m", "First checkpoint")
+    tip = _git(source, "commit-tree", tree, "-p", first, "-m", "Last checkpoint")
+    _git(source, "update-ref", ref, tip)
+    _git(repo, "init", "--bare", str(repo))
+    _git(repo, "symbolic-ref", "HEAD", ref)
+    _git(repo, "fetch", source.as_uri(), f"{ref}:{ref}")
+
+    with closing(Collector(hermes_home)) as collector:
+        initial = collector.collect()
+        assert initial.checkpoints[0].commit_count == 2
+        assert collector.collect().checkpoints == initial.checkpoints
+
+        _git(repo, "fetch", "--depth=1", source.as_uri(), f"{ref}:{ref}")
+        assert _git(repo, "rev-parse", "HEAD") == tip
+        assert _git(repo, "rev-list", "--count", "HEAD") == "1"
+        shallow = collector.collect()
+        assert "checkpoints" not in shallow.health.failed_sources
+        assert shallow.checkpoints[0].commit_count == 1
+
+        _git(repo, "fetch", "--unshallow", source.as_uri(), f"{ref}:{ref}")
+        assert _git(repo, "rev-parse", "HEAD") == tip
+        assert collector.collect().checkpoints == initial.checkpoints
+
+
 def test_incomplete_checkpoint_store_retains_last_good_until_head_returns(
     hermes_home: Path, checkpoint_store: tuple[Path, str, str, str]
 ) -> None:

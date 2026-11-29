@@ -1350,7 +1350,7 @@ class Collector:
         # inode and 24h event window survive between refreshes).
         self._log_health_scanners: dict[str, IncrementalLogScanner] = {}
         self._checkpoint_summary_cache: dict[
-            str, tuple[tuple[int, ...], tuple[int, float | None, str]]
+            str, tuple[tuple[object, ...], tuple[int, float | None, str]]
         ] = {}
         self._checkpoint_v2_counts: dict[str, int] = {}
         self._checkpoint_v2_history: tuple[object, ...] | None = None
@@ -7380,15 +7380,18 @@ class Collector:
         )
 
     def _checkpoint_summary(self, repo_dir: Path) -> tuple[int, float | None, str]:
-        # Two git subprocesses per repo per tick dominate a collect pass; the
-        # answer only changes when the repo's refs change.
+        # A shallow fetch or graft can change the ancestry of an unchanged ref.
         key = str(repo_dir)
         head_path = repo_dir / "HEAD"
         if head_path.is_symlink():
             raise OSError(f"Refusing to inspect symlinked checkpoint HEAD: {head_path}")
         if not _exists_strict(head_path):
             return 0, None, ""
-        signature = _git_ref_signature(repo_dir)
+        signature = (
+            _git_ref_signature(repo_dir),
+            _file_signature(repo_dir / "shallow"),
+            _file_signature(repo_dir / "info" / "grafts"),
+        )
         cached = self._checkpoint_summary_cache.get(key)
         if cached is not None and cached[0] == signature:
             return cached[1]
