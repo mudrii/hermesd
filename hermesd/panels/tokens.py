@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
 
 import rich.box
 from rich.console import Group, RenderableType
@@ -371,15 +372,19 @@ def _append_cache_health_compact(lines: Text, state: DashboardState, theme: Them
 def _prompt_cache_health_sections(state: DashboardState, theme: Theme) -> list[RenderableType]:
     now = state.collected_at
     pcr = state.token_analytics.prompt_cache_routes
-    warm = sum(1 for s in state.sessions if s.prompt_cache_status(now) == "warm")
-    cold = sum(1 for s in state.sessions if s.prompt_cache_status(now) == "cold")
-    if not pcr.present and not warm and not cold:
+    counts = Counter(session.prompt_cache_status(now) for session in state.sessions)
+    temperatures = [
+        f"{counts[status]} {status.replace('_', ' ')}"
+        for status in ("warm", "maybe_warm", "resident", "cold")
+        if counts[status]
+    ]
+    if not pcr.present and not temperatures:
         return []
     sections: list[RenderableType] = [section_heading("Prompt Cache Health", theme)]
     summary = Text("  ")
     bits: list[str] = []
-    if warm or cold:
-        bits.append(f"sessions: {warm} warm · {cold} cold")
+    if temperatures:
+        bits.append(f"sessions: {' · '.join(temperatures)}")
     if pcr.present:
         bits.append(f"routes: {pcr.active_route_count} active")
         if pcr.expired_route_count:

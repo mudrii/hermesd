@@ -58,6 +58,10 @@ _ACTIVE_TRUE_VALUES = {"1", "true", "yes", "active"}
 _ACTIVE_FALSE_VALUES = {"0", "false", "no", "inactive"}
 _DETAIL_MAX_SESSION_ROWS = 50
 _DETAIL_MAX_SURFACE_ROWS = 20
+_DETAIL_MAX_PROMPT_CACHE_ROWS = 8
+# Display only the Agent's clock vocabulary, never the saved route URL.
+_PROMPT_CACHE_ROUTE_LABELS = {"anthropic_spec": "Anthropic spec", "openai_spec": "OpenAI spec"}
+_PROMPT_CACHE_TIERS = frozenset({"5m", "30m", "1h", "12h"})
 # Display bound on an untrusted lease id: upstream mints a 32-hex uuid4, and the
 # panel only needs enough of it to grep the registry with.
 _LEASE_ID_CHARS = 8
@@ -262,6 +266,10 @@ def _render_detail(
     if billing_table is not None:
         sections.append(section_heading("Billing & Context", theme))
         sections.append(billing_table)
+    prompt_cache_table = _prompt_cache_table(sessions, theme, now=state.collected_at)
+    if prompt_cache_table is not None:
+        sections.append(section_heading("Prompt Cache", theme))
+        sections.append(prompt_cache_table)
     sections.extend(_usage_pattern_sections(state.usage_analytics, theme))
     sections.append(section_heading("Sessions", theme))
     sections.append(
@@ -925,6 +933,49 @@ def _billing_table(sessions: list[SessionInfo], theme: Theme) -> Table | None:
             _lifetime_context_label(session),
         )
     return table
+
+
+def _prompt_cache_table(sessions: list[SessionInfo], theme: Theme, *, now: float) -> Table | None:
+    rows = [
+        (session, status)
+        for session in sessions[:_DETAIL_MAX_SESSION_ROWS]
+        if (status := session.prompt_cache_status(now))
+    ]
+    if not rows:
+        return None
+    table = Table(box=None, show_header=True, padding=(0, 1))
+    table.add_column("ID", style=theme.session_label)
+    table.add_column("Status")
+    table.add_column("Route class", style=theme.banner_dim)
+    table.add_column("Tier", style=theme.banner_dim)
+    table.add_column("Deadline", style=theme.banner_text)
+    for session, status in rows[:_DETAIL_MAX_PROMPT_CACHE_ROWS]:
+        tier = session.prompt_cache_tier
+        table.add_row(
+            escape(tail_terminal_text(session.session_id, 8)),
+            Text(
+                status.replace("_", " "),
+                style=theme.ui_ok if status == "warm" else theme.banner_text,
+            ),
+            _PROMPT_CACHE_ROUTE_LABELS.get(session.prompt_cache_route_class, "—"),
+            tier if tier in _PROMPT_CACHE_TIERS else "—",
+            _prompt_cache_deadline_label(session, status, now),
+        )
+    return table
+
+
+def _prompt_cache_deadline_label(session: SessionInfo, status: str, now: float) -> str:
+    if status == "resident":
+        return "no timed expiry"
+    if status == "warm" and (remaining := session.prompt_cache_warm_remaining(now)) is not None:
+        return f"{_duration_label(remaining)} guaranteed"
+    if (
+        status == "maybe_warm"
+        and (estimated := session.prompt_cache_estimated_until) is not None
+        and math.isfinite(estimated)
+    ):
+        return f"{_duration_label(estimated - now)} estimated"
+    return "—"
 
 
 def _lifetime_context_label(session: SessionInfo) -> str:

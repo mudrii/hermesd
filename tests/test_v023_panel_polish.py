@@ -14,6 +14,7 @@ from hermesd.models import (
     PromptCacheRouteEntry,
     PromptCacheRoutesState,
     SessionCoordinationState,
+    SessionInfo,
     SkillsMemory,
     TokenAnalytics,
 )
@@ -68,6 +69,97 @@ def test_prompt_cache_rule_color_matches_each_route_verdict() -> None:
     }
 
     assert rendered == {rule: Style.parse(style).color for rule, style in styles.items()}
+
+
+def test_sessions_detail_displays_cache_evidence_and_deadline_at_snapshot_time() -> None:
+    now = 1_790_000_000.0
+    state = DashboardState(
+        collected_at=now,
+        sessions=[
+            SessionInfo(
+                session_id="warm-001",
+                prompt_cache_confidence="proven",
+                prompt_cache_route_class="anthropic_spec",
+                prompt_cache_tier="5m",
+                prompt_cache_guaranteed_until=now + 60,
+                prompt_cache_estimated_until=now + 240,
+                prompt_cache_route="https://user:route-private-value@example.test/private",
+            ),
+            SessionInfo(
+                session_id="maybe001",
+                prompt_cache_confidence="declared",
+                prompt_cache_route_class="openai_spec",
+                prompt_cache_tier="30m",
+                prompt_cache_guaranteed_until=now - 60,
+                prompt_cache_estimated_until=now + 180,
+            ),
+            SessionInfo(
+                session_id="resident",
+                prompt_cache_confidence="proven",
+                prompt_cache_route_class="https://user:class-private-value@example.test/",
+                prompt_cache_tier="https://user:tier-private-value@example.test/",
+            ),
+            SessionInfo(
+                session_id="cold-001",
+                prompt_cache_confidence="declared",
+                prompt_cache_estimated_until=now - 1,
+            ),
+            SessionInfo(
+                session_id="unknown1",
+                prompt_cache_confidence="unknown",
+                prompt_cache_route_class="openai_spec",
+                prompt_cache_guaranteed_until=now + 3600,
+            ),
+        ],
+    )
+    theme = Theme()
+    text = render_to_str(render_panel(2, state, theme, detail=True), width=80, no_color=True)
+    assert "Prompt Cache" in text
+    cache = text.split("Prompt Cache", 1)[1].split("Sessions", 1)[0]
+    warm = next(line for line in cache.splitlines() if "warm-001" in line)
+    maybe = next(line for line in cache.splitlines() if "maybe001" in line)
+    assert all(value in warm for value in ("warm", "Anthropic spec", "5m", "1m guaranteed"))
+    assert all(value in maybe for value in ("maybe warm", "OpenAI spec", "30m", "3m estimated"))
+    assert "no timed expiry" in cache
+    assert "cold" in cache
+    assert "unknown1" not in cache
+    assert "private-value" not in text
+
+    later = state.model_copy(update={"collected_at": now + 61})
+    text = render_to_str(render_panel(2, later, theme, detail=True), width=80, no_color=True)
+    assert "1m guaranteed" not in text
+    assert "2m estimated" in text
+
+
+def test_tokens_detail_counts_estimated_and_resident_cache_without_learned_routes() -> None:
+    now = 1_790_000_000.0
+    state = DashboardState(
+        collected_at=now,
+        sessions=[
+            SessionInfo(
+                session_id="maybe",
+                prompt_cache_confidence="assumed",
+                prompt_cache_estimated_until=now + 90,
+            ),
+            SessionInfo(session_id="resident1", prompt_cache_confidence="declared"),
+            SessionInfo(session_id="resident2", prompt_cache_confidence="declared"),
+            SessionInfo(
+                session_id="unknown",
+                prompt_cache_confidence="unknown",
+                prompt_cache_estimated_until=now - 1,
+            ),
+        ],
+    )
+
+    text = render_to_str(render_panel(3, state, Theme(), detail=True), width=80, no_color=True)
+
+    assert "Prompt Cache Health" in text
+    assert "sessions: 1 maybe warm · 2 resident" in text
+    assert "cold" not in text
+
+    later = state.model_copy(update={"collected_at": now + 91})
+    text = render_to_str(render_panel(3, later, Theme(), detail=True), width=80, no_color=True)
+    assert "sessions: 2 resident · 1 cold" in text
 
 
 def test_profile_tombstone_count_is_separated_from_the_profile_excerpt() -> None:
