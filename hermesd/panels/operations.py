@@ -538,8 +538,8 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
         if lr.gguf_file_count or lr.gguf_total_bytes or lr.gguf_truncated:
             prefix = "≥" if lr.gguf_truncated else ""
             ltable.add_row(
-                "GGUF Models",
-                f"{prefix}{lr.gguf_model_count} staged model(s) · "
+                "GGUF Inventory",
+                f"{prefix}{lr.gguf_model_count} complete model(s) · "
                 f"{prefix}{lr.gguf_file_count} file(s) · "
                 f"{_approx_size(lr.gguf_total_bytes, lr.gguf_truncated)}",
             )

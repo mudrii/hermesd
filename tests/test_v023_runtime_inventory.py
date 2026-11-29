@@ -57,7 +57,7 @@ def test_machine_models_without_router_share_one_cached_inventory(
 
         console = Console(record=True, width=160)
         console.print(render_operations(state, Theme(), detail=True))
-        assert "2 staged model(s) · 4 file(s)" in console.export_text()
+        assert "2 complete model(s) · 4 file(s)" in console.export_text()
 
         (assets / "projector.bin").write_bytes(b"projector")
         now += 1
@@ -100,12 +100,18 @@ def test_uppercase_gguf_suffixes_count_complete_models(hermes_home: Path) -> Non
 
     collector = Collector(hermes_home)
     try:
-        inventory = collector.collect().operations.local_runtime
+        state = collector.collect()
     finally:
         collector.close()
 
+    inventory = state.operations.local_runtime
     assert inventory.gguf_file_count == 3
     assert inventory.gguf_model_count == 2
+    console = Console(record=True, width=160)
+    console.print(render_operations(state, Theme(), detail=True))
+    text = console.export_text()
+    assert "GGUF Inventory" in text
+    assert "2 complete model(s) · 3 file(s)" in text
 
 
 def test_split_gguf_models_require_distinct_shard_indices(
