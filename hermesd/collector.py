@@ -2411,6 +2411,12 @@ class Collector:
     def _session_rows_or_read(self, rows: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
         return rows if rows is not None else self._db.read_sessions()
 
+    def _is_default_home(self) -> bool:
+        try:
+            return self._paths.shared_path().resolve() == default_hermes_home().resolve()
+        except (OSError, RuntimeError):
+            return False
+
     def _host_rendezvous_file(self) -> Path | None:
         """Path to ``host-gateway.json``, gated to default home unless injected.
 
@@ -2419,10 +2425,7 @@ class Collector:
         """
         if self._host_rendezvous_path is not None:
             return self._host_rendezvous_path
-        try:
-            if self._paths.root_home.resolve() != default_hermes_home().resolve():
-                return None
-        except (OSError, RuntimeError):
+        if not self._is_default_home():
             return None
         override = (self._env.get("HERMES_GATEWAY_LOCK_DIR") or "").strip()
         if override and "\x00" not in override and Path(override).is_absolute():
@@ -2438,10 +2441,7 @@ class Collector:
         """Path to IT-managed ``config.yaml``, gated to default home unless injected."""
         if self._managed_config_path is not None:
             return self._managed_config_path
-        try:
-            if self._paths.shared_path().resolve() != default_hermes_home().resolve():
-                return None
-        except (OSError, RuntimeError):
+        if not self._is_default_home():
             return None
         override = (self._env.get("HERMES_MANAGED_DIR") or "").strip()
         if override and "\x00" not in override and Path(override).is_absolute():
@@ -4201,7 +4201,7 @@ class Collector:
             moa_trace_dir=str(moa_cfg.get("trace_dir") or ""),
             **_config_agent_limits(cfg),
             **_integration_flags(cfg),
-            **_doctor_config_findings(cfg),
+            **_doctor_config_findings(cfg, probe_local_install_paths=self._is_default_home()),
             **_security_and_webapp_config(cfg),
             config_backend_remote=config_backend_remote,
         )
@@ -4213,10 +4213,7 @@ class Collector:
             return False
         if self._env_is_injected:
             return True
-        try:
-            return self._paths.shared_path().resolve() == default_hermes_home().resolve()
-        except (OSError, RuntimeError):
-            return False
+        return self._is_default_home()
 
     def _with_managed_config(self, current: ConfigSummary) -> ConfigSummary:
         present, locked = _read_managed_config(self._managed_config_file())

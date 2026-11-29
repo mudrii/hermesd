@@ -396,7 +396,9 @@ def _security_and_webapp_config(cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _doctor_config_findings(cfg: dict[str, Any]) -> dict[str, Any]:
+def _doctor_config_findings(
+    cfg: dict[str, Any], *, probe_local_install_paths: bool
+) -> dict[str, Any]:
     """The raw-file drift checks ``hermes doctor`` runs that need nothing but the file.
 
     ``_drift_stale_root_keys`` (``hermes_cli/doctor_config.py:341-361``): string
@@ -445,24 +447,14 @@ def _doctor_config_findings(cfg: dict[str, Any]) -> dict[str, Any]:
         if mode in _RETIRED_RESET_MODES:
             retired_reset = f"{path}.mode={mode} requires the {SESSION_RESET_POLICY_PLUGIN} plugin"
             break
-    stale_installs = 0
-    update_installs = _as_dict(_as_dict(cfg.get("update")).get("installs"))
-    for entry in islice(update_installs.values(), _MAX_LISTED_NAMES):
-        rec_path = str(_as_dict(entry).get("path") or "").strip()
-        if not rec_path or "\x00" in rec_path:
-            continue
-        try:
-            candidate = Path(rec_path).expanduser()
-            if candidate.is_absolute() and not candidate.exists():
-                stale_installs += 1
-        except (OSError, ValueError, RuntimeError):
-            continue
     return {
         "stale_root_keys": stale,
         "legacy_custom_provider_labels": labels[:_MAX_LISTED_NAMES],
         "shadowed_builtin_providers": shadowed,
         "retired_session_reset_warning": retired_reset,
-        "stale_update_installs_count": stale_installs,
+        "stale_update_installs_count": (
+            _missing_update_install_count(cfg) if probe_local_install_paths else 0
+        ),
     }
 
 
@@ -470,6 +462,24 @@ def _doctor_provider_enabled(value: object) -> bool:
     if isinstance(value, str):
         return value.strip().lower() not in {"false", "0", "no", "off"}
     return bool(value)
+
+
+def _missing_update_install_count(cfg: dict[str, Any]) -> int:
+    installs = _as_dict(_as_dict(cfg.get("update")).get("installs"))
+    missing = 0
+    for entry in islice(installs.values(), _MAX_LISTED_NAMES):
+        rec_path = _as_dict(entry).get("path")
+        if not isinstance(rec_path, str) or "\x00" in rec_path:
+            continue
+        try:
+            candidate = Path(rec_path.strip()).expanduser()
+            if candidate.is_absolute():
+                candidate.lstat()
+        except FileNotFoundError:
+            missing += 1
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return missing
 
 
 # Built-in platform credential env keys and the platform each makes an adapter

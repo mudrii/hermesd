@@ -15,6 +15,24 @@ from hermesd.theme import Theme
 from tests.conftest import render_to_str
 
 
+def test_install_path_evidence_is_scoped_to_local_default_home(
+    hermes_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alternate = hermes_home.parent / "mounted-home"
+    alternate.mkdir()
+    missing = hermes_home.parent / "missing-install"
+    linked = hermes_home.parent / "linked-install"
+    linked.symlink_to(missing)
+    payload = {"update": {"installs": {"a": {"path": str(missing)}, "b": {"path": str(linked)}}}}
+    for root in (hermes_home, alternate):
+        (root / "config.yaml").write_text(yaml.safe_dump(payload), encoding="utf-8")
+    monkeypatch.setattr("hermesd.collector.default_hermes_home", lambda: hermes_home)
+
+    with closing(Collector(hermes_home)) as local, closing(Collector(alternate)) as mounted:
+        assert local.collect().config.stale_update_installs_count == 1
+        assert mounted.collect().config.stale_update_installs_count == 0
+
+
 def test_mcp_event_renewal_horizon_is_separate_from_explicit_expiry(hermes_home: Path) -> None:
     now = 1_800_000_000.0
 

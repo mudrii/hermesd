@@ -2964,7 +2964,7 @@ def test_bdd_p2_5_lsp_fts_health_model_caches_idle_tasks_logs_and_doctor_parity(
     assert state.config.lsp_installed_servers == ["gopls", "pyright-langserver"]
     assert "openai" in state.config.shadowed_builtin_providers
     assert "session_reset" in state.config.retired_session_reset_warning
-    assert state.config.stale_update_installs_count == 1
+    assert state.config.stale_update_installs_count == 0
 
     ops = state.operations
     assert ops.state_db_fts_stale is True
