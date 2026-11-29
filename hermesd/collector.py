@@ -803,6 +803,14 @@ _GENERATION_FIELDS = (
 )
 _AUTHORITY_FIELDS = ("authority",)
 _PROMPT_CACHE_ROUTES_FIELDS = ("prompt_cache_routes",)
+_CRON_NOTEPAD_FIELDS = (
+    "notepad_present",
+    "notepad_job_count",
+    "notepad_key_count",
+    "notepad_bytes",
+    "notepad_at_cap_count",
+    "notepad_over_cap_count",
+)
 # terminal-sessions/ scan bounds. One file per terminal identity upstream
 # (writer hermes_cli/terminal_breadcrumbs.py:85-92); the count is an upper
 # bound on live terminals, and only the newest rows are retained for display.
@@ -1599,6 +1607,15 @@ class Collector:
                 ),
             ),
             _SourceSpec("cron", "cron", self._collect_cron, CronState),
+            _SourceSpec(
+                "cron",
+                "cron_notepad",
+                lambda: self._with_cron_notepad(results["cron"]),
+                lambda: results["cron"],
+                fallback=lambda: self._last_source_fields(
+                    "cron_notepad", results["cron"], _CRON_NOTEPAD_FIELDS
+                ),
+            ),
             # Split from "cron" so a corrupt executions.db keeps jobs.json data.
             _SourceSpec(
                 "cron_executions",
@@ -4107,13 +4124,26 @@ class Collector:
             suggestion_count=_cron_suggestion_count(cron_dir),
             disk_free_bytes=disk_free_bytes,
             disk_low_space=disk_low_space,
-            **_read_cron_notepad(cron_dir, root),
             **_read_cron_admissions(cron_dir, root, now=now),
             cancel_pending_count=_read_cron_cancels(cron_dir, root),
             dispatch_held=dispatch_held,
             dispatch_held_age_seconds=dispatch_held_age,
             jobs=jobs,
         )
+
+    def _with_cron_notepad(self, cron: CronState) -> CronState:
+        db_path = self._paths.shared_path("cron", "notepad.db")
+        root = self._paths.root_home
+        if not _safe_or_absent_child_path(db_path, root):
+            raise RuntimeError("unsafe cron notepad database path")
+        last = self._last_good_by_source.get("cron_notepad")
+        if not self._present_or_confirmed_absent(
+            "cron/notepad.db",
+            _exists_strict(db_path),
+            had_last_good=last is not None and last.notepad_present,
+        ):
+            return cron
+        return cron.model_copy(update=_read_cron_notepad(db_path, root))
 
     def _collect_cron_executions(self, cron: CronState) -> CronExecutionsState:
         """Execution history and incidents, named from the already-collected jobs."""

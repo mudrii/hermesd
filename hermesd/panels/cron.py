@@ -333,12 +333,13 @@ def _cron_header(c: CronState, theme: Theme) -> Text:
     if c.notepad_present or c.admission_count or c.cancel_pending_count:
         depth_parts = []
         if c.notepad_present:
+            at_cap = f" · {c.notepad_at_cap_count} at 64 KiB cap" if c.notepad_at_cap_count else ""
             over = (
                 f" ⚠ {c.notepad_over_cap_count} over 64 KiB cap" if c.notepad_over_cap_count else ""
             )
             depth_parts.append(
                 f"notepad {c.notepad_job_count} job(s) / {c.notepad_key_count} key(s) "
-                f"({fmt_bytes(c.notepad_bytes)}){over}"
+                f"({fmt_bytes(c.notepad_bytes)}){at_cap}{over}"
             )
         if c.admission_count:
             depth_parts.append(

@@ -1610,56 +1610,33 @@ def _cron_job_unreachable_retry(job: dict[str, Any]) -> int:
     return 0
 
 
-def _read_cron_notepad(cron_dir: Path, root: Path) -> dict[str, Any]:
-    """Aggregate counts and byte totals from ``cron/notepad.db`` — NEVER selects ``value``."""
-    db_path = cron_dir / "notepad.db"
-    if not _safe_child_path(db_path, root) or not _exists_strict(db_path) or not db_path.is_file():
+def _read_cron_notepad(db_path: Path, root: Path) -> dict[str, Any]:
+    """Return only aggregate metadata from the notepad database."""
+    with _connect_readonly_sqlite(db_path, protected_home=root) as conn:
+        conn.row_factory = sqlite3.Row
+        if not _table_exists(conn, "cron_notepad"):
+            return {"notepad_present": True}
+        # When available, octet_length obtains column sizes from SQLite metadata.
+        entry_size = (
+            "octet_length(key) + octet_length(value)"
+            if sqlite3.sqlite_version_info >= (3, 43, 0)
+            else "length(CAST(key AS BLOB)) + length(CAST(value AS BLOB))"
+        )
+        (totals,) = _query_rows(
+            conn,
+            f"WITH jobs AS (SELECT job_id, COUNT(*) AS keys, SUM({entry_size}) AS bytes "
+            "FROM cron_notepad GROUP BY job_id) "
+            "SELECT COUNT(job_id) AS jobs, SUM(keys) AS keys, SUM(bytes) AS total_bytes, "
+            "SUM(bytes = ?1) AS at_cap, SUM(bytes > ?1) AS over_cap FROM jobs",
+            (_CRON_NOTEPAD_JOB_CAP_BYTES,),
+        )
         return {
-            "notepad_present": False,
-            "notepad_job_count": 0,
-            "notepad_key_count": 0,
-            "notepad_bytes": 0,
-            "notepad_over_cap_count": 0,
-        }
-    try:
-        with _connect_readonly_sqlite(db_path, protected_home=root) as conn:
-            conn.row_factory = sqlite3.Row
-            if not _table_exists(conn, "cron_notepad"):
-                return {
-                    "notepad_present": True,
-                    "notepad_job_count": 0,
-                    "notepad_key_count": 0,
-                    "notepad_bytes": 0,
-                    "notepad_over_cap_count": 0,
-                }
-            totals = _query_rows(
-                conn,
-                "SELECT COUNT(DISTINCT job_id) AS jobs, COUNT(*) AS keys, "
-                "COALESCE(SUM(LENGTH(CAST(key AS BLOB)) + LENGTH(CAST(value AS BLOB))), 0) AS total_bytes "
-                "FROM cron_notepad",
-            )
-            over_cap = _count_rows(
-                conn,
-                "SELECT COUNT(*) FROM ("
-                "SELECT job_id FROM cron_notepad GROUP BY job_id "
-                f"HAVING COALESCE(SUM(LENGTH(CAST(key AS BLOB)) + LENGTH(CAST(value AS BLOB))), 0) > {_CRON_NOTEPAD_JOB_CAP_BYTES}"
-                ")",
-            )
-            row = totals[0] if totals else {}
-            return {
-                "notepad_present": True,
-                "notepad_job_count": _coerce_int(row.get("jobs")),
-                "notepad_key_count": _coerce_int(row.get("keys")),
-                "notepad_bytes": _coerce_int(row.get("total_bytes")),
-                "notepad_over_cap_count": over_cap,
-            }
-    except (sqlite3.Error, OSError):
-        return {
-            "notepad_present": False,
-            "notepad_job_count": 0,
-            "notepad_key_count": 0,
-            "notepad_bytes": 0,
-            "notepad_over_cap_count": 0,
+            "notepad_present": True,
+            "notepad_job_count": _coerce_int(totals.get("jobs")),
+            "notepad_key_count": _coerce_int(totals.get("keys")),
+            "notepad_bytes": _coerce_int(totals.get("total_bytes")),
+            "notepad_at_cap_count": _coerce_int(totals.get("at_cap")),
+            "notepad_over_cap_count": _coerce_int(totals.get("over_cap")),
         }
 
 

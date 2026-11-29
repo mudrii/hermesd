@@ -1639,6 +1639,7 @@ class CronState(BaseModel):
     notepad_job_count: int = 0
     notepad_key_count: int = 0
     notepad_bytes: int = 0
+    notepad_at_cap_count: int = 0
     notepad_over_cap_count: int = 0
     admission_count: int = 0
     admission_paused_count: int = 0
