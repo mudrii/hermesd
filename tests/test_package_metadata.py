@@ -574,7 +574,8 @@ def test_published_distributions_are_verified_against_built_digests() -> None:
     assert '["digests"]["sha256"]' in script
     assert "hashlib.sha256" in script
     assert "DEADLINE_SECONDS = 600" in script
-    assert "files.pythonhosted.org" in script
+    # Downloads are pinned to PyPI's file host by exact hostname comparison.
+    assert 'url.scheme != "https" or url.hostname != "files.pythonhosted.org"' in script
 
 
 def test_uv_build_uses_exact_build_backend_constraints() -> None:
