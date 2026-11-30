@@ -60,7 +60,8 @@ def test_deny_list_takes_precedence_over_the_allow_list():
     gate = _gate(enabled=frozenset({"weather"}), disabled=frozenset({"weather"}))
 
     assert gate.activation == ACTIVATION_DISABLED
-    assert gate.reason == "disabled via config"
+    assert gate.in_both_lists
+    assert gate.reason == "listed in both plugins.enabled and plugins.disabled — disabled wins"
 
 
 def test_conflicting_lists_never_report_enabled():

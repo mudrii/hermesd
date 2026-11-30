@@ -127,8 +127,8 @@ def test_detail_renders_state_db_section():
     text = render_to_str(render_operations(state, Theme(), detail=True), width=160)
     assert "State DB" in text
     assert "Schema Version" in text
-    assert "467.0M db" in text
-    assert "4.1M wal" in text
+    assert "445.4 MB db" in text
+    assert "3.9 MB wal" in text
     assert "3d" in text
 
 
@@ -142,7 +142,7 @@ def test_detail_renders_snapshot_and_web_ui_summary_rows():
     )
     text = render_to_str(render_operations(state, Theme(), detail=True), width=160)
     assert "Snapshots" in text
-    assert "1.1G" in text
+    assert "1.0 GB" in text
     assert "newest 3d ago" in text
     assert "314422207985" in text
 
@@ -734,7 +734,18 @@ def _api_runs(**fields: object) -> ApiRunReservationsState:
 
 
 def test_operations_detail_renders_hosted_room_section() -> None:
-    state = _ops_state(hosted_rooms=_hosted_rooms())
+    state = _ops_state(
+        hosted_rooms=_hosted_rooms(
+            driver_task_status_counts={"running": 2},
+            driver_active_lease_count=1,
+            owed_revoke_count=4,
+            owed_revoke_held_count=3,
+            attachment_count=5,
+            attachment_blob_bytes=1024,
+            replica_count=6,
+            replica_lag_events=7,
+        )
+    )
     text = render_to_str(render_operations(state, Theme(), detail=True), width=200, no_color=True)
 
     assert "Hosted Rooms" in text
@@ -745,8 +756,24 @@ def test_operations_detail_renders_hosted_room_section() -> None:
     # latest_seq is derived from next_seq, never stored beside it.
     assert "Latest Seq" in text
     assert "1 live · 1 expired · 1 revoked" in text
+    assert "2 running · 1 active lease" in text
+    assert "4 recorded · 3 held" in text
+    assert "5 attachments" in text
+    assert "6 replicas · 7 events behind" in text
     # The scope note is part of the section, not a footnote elsewhere.
     assert "shared-state.db" in text
+
+
+def test_operations_shows_unsettled_response_keys() -> None:
+    state = _ops_state(
+        response_store_present=True,
+        response_idem_count=9,
+        response_unsettled_key_count=2,
+    )
+    detail = render_to_str(render_operations(state, Theme(), detail=True), width=140, no_color=True)
+    compact = render_to_str(render_operations(state, Theme()), width=100, no_color=True)
+    assert "9 keys · 2 unsettled" in detail
+    assert "2 unsettled" in compact
 
 
 def test_operations_detail_omits_hosted_rooms_when_the_database_is_absent() -> None:
@@ -818,6 +845,19 @@ def test_operations_detail_reports_an_unverifiable_run_owner() -> None:
                     owner_pid=9999,
                     owner_started_recorded=False,
                 ),
+                ApiRunReservation(
+                    run_id="run-unverified-owner",
+                    status="running",
+                    owner_pid=5555,
+                    owner_started_recorded=True,
+                ),
+                ApiRunReservation(
+                    run_id="run-verified-owner",
+                    status="running",
+                    owner_pid=6666,
+                    owner_started_recorded=True,
+                    owner_alive=True,
+                ),
             ]
         )
     )
@@ -826,6 +866,9 @@ def test_operations_detail_reports_an_unverifiable_run_owner() -> None:
     assert "no pid" in text
     # A pid with no recorded start time cannot be told apart from a reused one.
     assert "identity unverified" in text
+    assert "pid 5555 · owner unverified" in text
+    assert "pid 6666 · owner verified" in text
+    assert "pid 5555 gone" not in text
     assert "unknown" in text
 
 
@@ -951,10 +994,10 @@ def test_verification_summary_shows_one_line_not_the_whole_output() -> None:
 
 
 def test_size_label_saturates_absurd_byte_counts() -> None:
-    """DB/JSON byte counts can be arbitrary-precision ints; dividing one into a
-    float raises OverflowError, so the label saturates at a bounded sentinel."""
+    """DB/JSON byte counts can be arbitrary-precision ints; _size_label delegates
+    to binary fmt_bytes and saturates at a bounded sentinel."""
     from hermesd.panels.operations import _size_label
 
-    assert _size_label(10**400) == ">=1000T"
-    assert _size_label(2 * 10**12) == "2000.0G"
-    assert _size_label(512) == "512"
+    assert _size_label(10**400) == ">=1024 TB"
+    assert _size_label(2 * 1024**4) == "2.0 TB"
+    assert _size_label(512) == "512 B"

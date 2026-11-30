@@ -19,12 +19,13 @@ def _run_audit_gate(
     *,
     exit_code: int,
     report_text: str | None,
+    extra_args: list[str] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[Path]]:
-    executable_dir = tmp_path / "bin"
-    executable_dir.mkdir()
-    executable = executable_dir / "pip-audit"
-    executable.write_text(
-        f"#!{sys.executable}\n"
+    fake_pkg_root = tmp_path / "fake_site"
+    fake_pkg = fake_pkg_root / "pip_audit"
+    fake_pkg.mkdir(parents=True)
+    (fake_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (fake_pkg / "__main__.py").write_text(
         """import os
 import sys
 from pathlib import Path
@@ -38,23 +39,32 @@ raise SystemExit(int(os.environ["FAKE_EXIT_CODE"]))
 """,
         encoding="utf-8",
     )
-    executable.chmod(0o755)
     attempts_path = tmp_path / "attempts.txt"
+    existing_pythonpath = os.environ.get("PYTHONPATH", "")
+    pythonpath = (
+        f"{fake_pkg_root}{os.pathsep}{existing_pythonpath}"
+        if existing_pythonpath
+        else str(fake_pkg_root)
+    )
     environment = os.environ | {
         "FAKE_ATTEMPTS": str(attempts_path),
         "FAKE_EXIT_CODE": str(exit_code),
-        "PATH": str(executable_dir),
+        "PYTHONPATH": pythonpath,
     }
     if report_text is not None:
         environment["FAKE_REPORT"] = report_text
     completed = subprocess.run(
-        [sys.executable, str(Path("scripts/pip_audit_gate.py").resolve())],
+        [sys.executable, str(Path("scripts/pip_audit_gate.py").resolve()), *(extra_args or [])],
         capture_output=True,
         text=True,
         env=environment,
         check=False,
     )
-    report_paths = [Path(line) for line in attempts_path.read_text(encoding="utf-8").splitlines()]
+    report_paths = (
+        [Path(line) for line in attempts_path.read_text(encoding="utf-8").splitlines()]
+        if attempts_path.exists()
+        else []
+    )
     return completed, report_paths
 
 
@@ -221,10 +231,138 @@ def test_wheel_pin_gate_rejects_duplicate_runtime_requirements(
 
 def test_requirement_marker_value_named_extra_is_not_treated_as_an_optional_extra() -> None:
     assert check_wheel_pins.split_requirement('ruff==0.16.6; extra == "dev"') is None
+    assert (
+        check_wheel_pins.split_requirement('tomli>=2; python_version < "3.11" and extra == "dev"')
+        is None
+    )
     assert check_wheel_pins.split_requirement('rich==14.3.3; platform_release == "extra"') == (
         "rich",
         "==14.3.3",
     )
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        'extra != "dev"',
+        'extra == ""',
+        'extra == "dev" or sys_platform == "linux"',
+        'extra == "dev" or (python_version >= "3.14" and sys_platform == "win32")',
+        '(extra == "dev" and python_version < "3.13") or sys_platform == "darwin"',
+    ],
+)
+def test_marker_exemptions_exclude_requirements_that_can_apply_without_an_extra(
+    marker: str,
+) -> None:
+    requirement = f"sample==1; {marker}"
+
+    assert check_wheel_pins.split_requirement(requirement) == ("sample", "==1")
+    assert not installed_smoke._is_extra_requirement(requirement)
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        '(extra == "dev" and python_version < "3.13") or ("docs" == extra)',
+        '(python_version < "3.13" or sys_platform == "linux") and extra == "dev"',
+    ],
+)
+def test_marker_exemptions_accept_conditions_that_always_require_a_named_extra(
+    marker: str,
+) -> None:
+    requirement = f"sample==1; {marker}"
+
+    assert check_wheel_pins.split_requirement(requirement) is None
+    assert installed_smoke._is_extra_requirement(requirement)
+
+
+def test_wheel_pin_gate_ignores_requires_dist_lines_in_readme_body(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "dist").mkdir()
+    _write_lock(tmp_path / "uv.lock")
+    wheel_path = tmp_path / "dist" / "hermesd-1-py3-none-any.whl"
+    metadata = (
+        "Metadata-Version: 2.5\n"
+        "Name: hermesd\n"
+        "Version: 1\n"
+        "Requires-Dist: pydantic==2.13.4\n"
+        "Requires-Dist: pyyaml==6.0.3\n"
+        "Requires-Dist: rich==14.3.3\n"
+        "\n"
+        "# README\n"
+        "Requires-Dist: not-a-real-dependency>=999\n"
+    )
+    with zipfile.ZipFile(wheel_path, "w") as wheel:
+        wheel.writestr("hermesd-1.dist-info/METADATA", metadata)
+    monkeypatch.chdir(tmp_path)
+
+    assert check_wheel_pins.main() == 0
+
+
+def test_wheel_pin_gate_rejects_runtime_markers_extras_and_conflicting_lock_entries(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (tmp_path / "dist").mkdir()
+    _write_lock(tmp_path / "uv.lock")
+    _write_wheel(
+        tmp_path / "dist" / "hermesd-1-py3-none-any.whl",
+        [
+            "pydantic[email]==2.13.4",
+            "pyyaml==6.0.3",
+            'rich==14.3.3; sys_platform == "linux"',
+            'platform-parser>=1; extra == "dev" or sys_platform == "linux"',
+        ],
+    )
+    monkeypatch.chdir(tmp_path)
+
+    assert check_wheel_pins.main() == 1
+    err = capsys.readouterr().err
+    assert "must not carry extras" in err
+    assert "must not have an environment marker" in err
+    assert "undeclared runtime dependencies in wheel: platform-parser" in err
+
+    conflict_lock = tmp_path / "conflict.lock"
+    conflict_lock.write_text(
+        '[[package]]\nname = "Rich"\nversion = "14.3.3"\n'
+        '[[package]]\nname = "rich"\nversion = "14.3.4"\n'
+        '[[package]]\nname = "pydantic"\nversion = "2.13.4"\n'
+        '[[package]]\nname = "pyyaml"\nversion = "6.0.3"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit, match="conflicting versions for rich"):
+        check_wheel_pins.locked_versions(conflict_lock)
+
+
+def test_pip_audit_gate_rejects_overriding_format_or_output_flags(tmp_path: Path) -> None:
+    completed, report_paths = _run_audit_gate(
+        tmp_path,
+        exit_code=0,
+        report_text='{"dependencies": [], "fixes": []}',
+        extra_args=["--format", "columns"],
+    )
+
+    assert completed.returncode == 2
+    assert report_paths == []
+    assert "does not allow overriding" in completed.stderr
+
+
+def test_installed_smoke_pin_helpers_reject_wildcards_and_compound_specs() -> None:
+    assert installed_smoke._is_extra_requirement('ruff>=0.6; extra == "dev"') is True
+    assert (
+        installed_smoke._is_extra_requirement('tomli>=2; python_version < "3.11" and extra=="dev"')
+        is True
+    )
+    assert (
+        installed_smoke._is_extra_requirement('rich==14.3.3; platform_release == "extra"') is False
+    )
+    assert installed_smoke._is_exact_pin("rich==14.3.3") is True
+    assert installed_smoke._is_exact_pin("rich==14.*") is False
+    assert installed_smoke._is_exact_pin("rich>=14,==14.3.3") is False
+    assert installed_smoke._is_exact_pin('rich==14.3.3; sys_platform == "linux"') is False
 
 
 def test_installed_smoke_removes_each_temporary_working_directory(

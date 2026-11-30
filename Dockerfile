@@ -11,15 +11,15 @@ RUN groupadd --gid 1000 hermesd \
     && useradd --uid 1000 --gid hermesd --create-home hermesd
 
 WORKDIR /app
+ENV UV_NO_CACHE=1
 
 COPY pyproject.toml uv.lock README.md LICENSE ./
-RUN pip install --no-cache-dir pip==26.2.1 uv==0.12.10 \
+RUN pip install --no-cache-dir pip==26.2.1 uv==0.13.10 \
     && uv sync --locked --no-dev --no-install-project
 
 COPY hermesd/ hermesd/
-RUN uv sync --locked --no-dev \
-    && chmod -R a+rX hermesd \
-    && rm -rf /root/.cache /root/.cache/uv
+RUN uv sync --locked --no-dev --no-editable \
+    && chmod -R a+rX /app/.venv
 
 USER hermesd
 

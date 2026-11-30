@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
 
 import rich.box
@@ -30,10 +31,12 @@ from hermesd.panels.formatting import (
 )
 from hermesd.panels.formatting import (
     fmt_age_seconds,
+    fmt_bytes,
     fmt_iso_timestamp,
     fmt_tokens,
     sanitize_terminal_text,
     section_heading,
+    truncate_terminal_text,
 )
 from hermesd.theme import Theme
 
@@ -65,6 +68,8 @@ _LAST_STATUS_STYLES = {
     "delivery_failed": "ui_warn",
     "delivery_queued": "ui_warn",
     "blocked_config": "ui_warn",
+    "cancelled": "banner_dim",
+    "missed": "ui_warn",
 }
 
 # Incident lifecycle is detected -> alerted -> resolved | closed
@@ -137,12 +142,11 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     c = state.cron
     executions = state.cron_executions
     lines = Text()
-    if c.last_tick_ago_seconds is not None:
-        lines.append("  Last tick: ", style=theme.ui_label)
-        tick_age = max(0, int(c.last_tick_ago_seconds))
-        lines.append(f"{tick_age}s ago\n", style=theme.ui_accent)
+    tick_age = fmt_age_seconds(c.last_tick_ago_seconds)
+    lines.append("  Last tick: ", style=theme.ui_label)
+    if tick_age != "—":
+        lines.append(f"{tick_age} ago\n", style=theme.ui_accent)
     else:
-        lines.append("  Last tick: ", style=theme.ui_label)
         lines.append("—\n", style=theme.banner_dim)
     lines.append("  Ticker: ", style=theme.ui_label)
     lines.append(
@@ -153,6 +157,14 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     # catch-up counter is history, so it stays in the detail view.
     if c.catch_up_missed_disabled:
         lines.append("  ⚠ Catch-up off: missed runs are skipped\n", style=theme.ui_warn)
+    if c.disk_low_space:
+        free_str = fmt_bytes(c.disk_free_bytes) if c.disk_free_bytes is not None else "low"
+        lines.append(f"  ⚠ Low cron disk space ({free_str} free)\n", style=theme.ui_error)
+    if c.dispatch_held:
+        lines.append(
+            f"  ⚠ Dispatch held ({_fmt_error_age(c.dispatch_held_age_seconds)})\n",
+            style=theme.ui_warn,
+        )
     if c.ticker_error_recorded:
         lines.append(
             f"  ⚠ Tick error {_fmt_error_age(c.ticker_last_error_age_seconds)}\n",
@@ -176,6 +188,16 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     lines.append_text(_delivery_queue_compact(state.cron_deliveries, theme))
     lines.append_text(_bot_chat_compact(state.cron_bot_chat, theme))
     lines.append_text(_recovery_compact(state.cron_recovery, theme))
+    if executions.wedged_claim_count:
+        lines.append(
+            f"  ⚠ {executions.wedged_claim_count} wedged live-owner claim(s)\n",
+            style=theme.ui_error,
+        )
+    if executions.silent_claim_count:
+        lines.append(
+            f"  ⚠ {executions.silent_claim_count} silent execution claim(s)\n",
+            style=theme.ui_warn,
+        )
     if executions.open_incident_count:
         lines.append("  Incidents: ", style=theme.ui_label)
         # ``acked_at`` is written only together with ``closed_at`` upstream, so an
@@ -207,7 +229,8 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
             color = theme.ui_ok if j.state == "scheduled" else theme.banner_dim
             lines.append(f"  {sym} ", style=color)
             lines.append(
-                sanitize_terminal_text(j.name or j.job_id[:8] or "—"), style=theme.banner_text
+                sanitize_terminal_text(j.name) or truncate_terminal_text(j.job_id, 8) or "—",
+                style=theme.banner_text,
             )
             markers = _job_markers(j)
             if markers:
@@ -236,7 +259,7 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
         flag_lines = [line for line in (_job_flags_line(j, theme) for j in c.jobs) if line]
         if flag_lines:
             sections.append(section_heading("Job Detail", theme))
-            sections.extend(flag_lines)
+            sections.append(_joined(flag_lines))
         delivery_lines = [
             line
             for line in (_job_delivery_line(j, stats_by_job.get(j.job_id), theme) for j in c.jobs)
@@ -244,10 +267,13 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
         ]
         if delivery_lines:
             sections.append(section_heading("Delivery Outcomes (24h)", theme))
-            sections.extend(delivery_lines)
-        if any(j.next_run_at or j.latest_output_excerpt or j.silent_run for j in c.jobs):
+            sections.append(_joined(delivery_lines))
+        if any(
+            j.next_run_at or j.latest_output_path or j.latest_output_excerpt or j.silent_run
+            for j in c.jobs
+        ):
             sections.append(section_heading("Latest Output", theme))
-            sections.extend(_latest_output_line(j, theme) for j in c.jobs)
+            sections.append(_joined(_latest_output_line(j, theme) for j in c.jobs))
     else:
         sections.append(Text("  No cron jobs configured\n", style=theme.banner_dim))
 
@@ -269,9 +295,9 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
 
 def _cron_header(c: CronState, theme: Theme) -> Text:
     header = Text()
-    if c.last_tick_ago_seconds is not None:
-        tick_age = max(0, int(c.last_tick_ago_seconds))
-        header.append(f"Last tick: {tick_age}s ago", style=theme.ui_accent)
+    tick_age = fmt_age_seconds(c.last_tick_ago_seconds)
+    if tick_age != "—":
+        header.append(f"Last tick: {tick_age} ago", style=theme.ui_accent)
     else:
         header.append("Last tick: —", style=theme.banner_dim)
     header.append(f"   Jobs: {c.job_count}   Errors: {c.error_count}\n\n", style=theme.banner_text)
@@ -282,9 +308,13 @@ def _cron_header(c: CronState, theme: Theme) -> Text:
     )
     header.append("Ticker: ", style=theme.ui_label)
     header.append(c.ticker_health.value, style=getattr(theme, _TICKER_STYLES[c.ticker_health]))
+    pid_suffix = ""
+    if c.ticker_heartbeat_pid is not None:
+        dead_mark = " ✗" if c.ticker_heartbeat_pid_alive is False else ""
+        pid_suffix = f", pid {c.ticker_heartbeat_pid}{dead_mark}"
     header.append(
         f"  (beat {fmt_age_seconds(c.ticker_heartbeat_age_seconds)}, "
-        f"success {fmt_age_seconds(c.ticker_last_success_age_seconds)})\n\n",
+        f"success {fmt_age_seconds(c.ticker_last_success_age_seconds)}{pid_suffix})\n\n",
         style=theme.banner_dim,
     )
     header.append(
@@ -295,6 +325,35 @@ def _cron_header(c: CronState, theme: Theme) -> Text:
         header.append(f"  suggestions={c.suggestion_count}", style=theme.banner_text)
     if c.provider == "chronos" or c.chronos_configured:
         header.append(f"  chronos {_chronos_label(c)}", style=theme.banner_text)
+    if c.disk_low_space:
+        free_str = fmt_bytes(c.disk_free_bytes) if c.disk_free_bytes is not None else "low"
+        header.append(
+            f"\n⚠ Low disk space on cron filesystem: {free_str} free", style=theme.ui_error
+        )
+    if c.dispatch_held:
+        header.append(
+            f"\n⚠ Dispatch held ({_fmt_error_age(c.dispatch_held_age_seconds)})",
+            style=theme.ui_warn,
+        )
+    if c.notepad_present or c.admission_count or c.cancel_pending_count:
+        depth_parts = []
+        if c.notepad_present:
+            at_cap = f" · {c.notepad_at_cap_count} at 64 KiB cap" if c.notepad_at_cap_count else ""
+            over = (
+                f" ⚠ {c.notepad_over_cap_count} over 64 KiB cap" if c.notepad_over_cap_count else ""
+            )
+            depth_parts.append(
+                f"notepad {c.notepad_job_count} job(s) / {c.notepad_key_count} key(s) "
+                f"({fmt_bytes(c.notepad_bytes)}){at_cap}{over}"
+            )
+        if c.admission_count:
+            depth_parts.append(
+                f"admissions {c.admission_count} ({c.admission_paused_count} paused, "
+                f"{c.admission_refused_count} refused, oldest {fmt_age_seconds(c.admission_oldest_age_seconds)})"
+            )
+        if c.cancel_pending_count:
+            depth_parts.append(f"cancels {c.cancel_pending_count}")
+        header.append("\nScheduler depth: " + " · ".join(depth_parts), style=theme.banner_text)
     header.append("\n\n")
     return header
 
@@ -368,7 +427,13 @@ def _dispatch_flag(job: CronJob) -> str:
     """
     kind = sanitize_terminal_text(job.dispatch_kind)
     label = _DISPATCH_KIND_LABELS.get(kind) or kind or "dispatch"
-    return f"{label} {job.dispatch_lateness_seconds:.1f}s"
+    lateness = (
+        f"{job.dispatch_lateness_seconds:.1f}s"
+        if job.dispatch_lateness_seconds is not None
+        and math.isfinite(job.dispatch_lateness_seconds)
+        else "—"
+    )
+    return f"{label} {lateness}"
 
 
 def _window_counters(stats: CronJobExecutionStats | None) -> str:
@@ -386,6 +451,10 @@ def _window_counters(stats: CronJobExecutionStats | None) -> str:
         parts.append(f"{stats.failed_24h}✗")
     if stats.running_24h:
         parts.append(f"{stats.running_24h}▶")
+    if stats.cancelled_24h:
+        parts.append(f"{stats.cancelled_24h}⊘")
+    if stats.missed_24h:
+        parts.append(f"{stats.missed_24h}⏭")
     if stats.unknown_24h:
         parts.append(f"{stats.unknown_24h}?")
     return " ".join(parts) if parts else "—"
@@ -419,7 +488,7 @@ def _jobs_table(
         window = [_window_counters(stats_by_job.get(j.job_id))] if show_window else []
         table.add_row(
             sym,
-            escape(j.name or j.job_id[:8]),
+            escape(j.name) if j.name else escape(truncate_terminal_text(j.job_id, 8)),
             escape(j.schedule_display),
             escape(j.delivery_target_label or j.deliver or "—"),
             Text(sanitize_terminal_text(j.state), style=state_color),
@@ -447,7 +516,7 @@ def _last_status_cell(job: CronJob, theme: Theme) -> Text:
 def _job_error_label(job: CronJob, stats: CronJobExecutionStats | None) -> str:
     """jobs.json ``last_error``, else the executions.db excerpt for the job."""
     error = job.last_error or (stats.last_error_excerpt if stats is not None else "")
-    return escape(error[:80]) if error else "—"
+    return escape(truncate_terminal_text(error, 80)) if error else "—"
 
 
 def _job_flags_line(j: CronJob, theme: Theme) -> Text | None:
@@ -472,6 +541,10 @@ def _job_flags_line(j: CronJob, theme: Theme) -> Text | None:
             f"fire forward failed {_fmt_error_age(j.last_fire_error_age_seconds)}: "
             f"{sanitize_terminal_text(j.last_fire_error)}"
         )
+    if j.last_failure_detail:
+        age = _fmt_error_age(j.last_failure_age_seconds)
+        detail = truncate_terminal_text(j.last_failure_detail, 80)
+        parts.append(f"last failure {age}: {detail}")
     if j.failure_streak:
         parts.append(f"streak {j.failure_streak}")
     if j.paused:
@@ -483,7 +556,11 @@ def _job_flags_line(j: CronJob, theme: Theme) -> Text | None:
             " (provider usage window)"
         )
     if j.last_delivery_error:
-        parts.append(f"delivery: {sanitize_terminal_text(j.last_delivery_error[:80])}")
+        parts.append(f"delivery: {truncate_terminal_text(j.last_delivery_error, 80)}")
+    if j.unreachable_retry_count:
+        parts.append(f"unreachable retry {j.unreachable_retry_count}")
+    if j.last_delivery_unverified:
+        parts.append("delivery unverified")
     if j.preflight_alerted:
         parts.append("config-block alert sent (alert-once)")
     if j.effective_model and j.model_source is not None:
@@ -498,14 +575,16 @@ def _job_flags_line(j: CronJob, theme: Theme) -> Text | None:
     if j.dispatch_lateness_seconds is not None:
         parts.append(_dispatch_flag(j))
     if j.repeat_completed or j.repeat_times is not None:
-        parts.append(f"repeat {j.repeat_completed}/{j.repeat_times or '∞'}")
+        limit = str(j.repeat_times) if j.repeat_times is not None else "∞"
+        parts.append(f"repeat {j.repeat_completed}/{limit}")
     if j.no_agent:
         parts.append("no-agent")
     if not parts:
         return None
     line = Text()
+    label = sanitize_terminal_text(j.name) or truncate_terminal_text(j.job_id, 8) or "—"
     line.append(
-        f"  {sanitize_terminal_text(j.name or j.job_id[:8] or '—')}: ",
+        f"  {label}: ",
         style=theme.ui_label,
     )
     line.append("  ".join(parts) + "\n", style=theme.banner_text)
@@ -573,6 +652,16 @@ def _retention_line(executions: CronExecutionsState, theme: Theme) -> Text | Non
             f" to {fmt_age_seconds(executions.oldest_claimed_age_seconds)} ago",
             style=theme.banner_dim,
         )
+    if executions.wedged_claim_count:
+        line.append(
+            f"\n  ⚠ {executions.wedged_claim_count} wedged live-owner execution claim(s)",
+            style=theme.ui_error,
+        )
+    if executions.silent_claim_count:
+        line.append(
+            f"\n  ⚠ {executions.silent_claim_count} silent execution claim(s) over 2h",
+            style=theme.ui_warn,
+        )
     if executions.at_retention_cap:
         line.append(
             f"\n  ⚠ at the {executions.retention_cap}-record retention cap — older terminal runs"
@@ -590,23 +679,34 @@ def _recent_executions_table(executions: CronExecutionsState, theme: Theme) -> T
     # when there is something to say, and never let an empty column imply that a
     # completed run was delivered.
     show_delivery = any(run.delivery_outcome or run.handoff_pending for run in executions.recent)
+    show_progress = any(run.progress_age_seconds is not None for run in executions.recent)
     table = Table(box=None, show_header=True, padding=(0, 2))
     table.add_column("Job", style=theme.banner_text)
     table.add_column("Status", style=theme.ui_label)
     if show_delivery:
         table.add_column("Delivery", style=theme.ui_label)
     table.add_column("Started", style=theme.banner_dim)
+    if show_progress:
+        table.add_column("Progress Ago", style=theme.banner_dim)
     table.add_column("Duration", style=theme.banner_dim)
     table.add_column("Error", style=theme.ui_error)
 
     for run in executions.recent:
-        status_color = theme.ui_error if run.status == "failed" else theme.banner_text
+        if run.status == "failed":
+            status_color = theme.ui_error
+        elif run.status == "missed":
+            status_color = theme.ui_warn
+        elif run.status == "cancelled":
+            status_color = theme.banner_dim
+        else:
+            status_color = theme.banner_text
         delivery = [_delivery_cell(run, theme)] if show_delivery else []
         table.add_row(
             escape(run.job_name or run.job_id or "—"),
             Text(sanitize_terminal_text(run.status) or "—", style=status_color),
             *delivery,
             fmt_age_seconds(run.started_age_seconds),
+            *([fmt_age_seconds(run.progress_age_seconds)] if show_progress else []),
             fmt_age_seconds(run.duration_seconds),
             escape(run.error_excerpt) if run.error_excerpt else "—",
         )
@@ -667,8 +767,9 @@ def _job_delivery_line(
     if not parts:
         return None
     line = Text()
+    label = sanitize_terminal_text(j.name) or truncate_terminal_text(j.job_id, 8) or "—"
     line.append(
-        f"  {sanitize_terminal_text(j.name or j.job_id[:8] or '—')}: ",
+        f"  {label}: ",
         style=theme.ui_label,
     )
     # Text.append does not parse markup, so the DB-sourced outcome names are
@@ -756,6 +857,13 @@ def _delivery_queue_sections(queue: CronDeliveryQueueState, theme: Theme) -> lis
     body = Text("  ")
     counts = "  ".join(f"{status} {count}" for status, count in queue.status_counts.items())
     body.append(sanitize_terminal_text(counts) or "empty", style=theme.banner_text)
+    if queue.suppressed_count or queue.tombstone_count:
+        extra = []
+        if queue.suppressed_count:
+            extra.append(f"{queue.suppressed_count} suppressed")
+        if queue.tombstone_count:
+            extra.append(f"{queue.tombstone_count} tombstones")
+        body.append(f"  ({' · '.join(extra)})", style=theme.banner_dim)
     if queue.pending_count:
         body.append(
             f"\n  ⚠ {queue.pending_count} waiting for a gateway, oldest "
@@ -839,7 +947,9 @@ def _recovery_compact(recovery: CronRecoveryState, theme: Theme) -> Text:
     """One warning line when the scheduler recovered a wedged job in the last 24h."""
     line = Text()
     parts = [
-        f"{ledger.count_24h} {ledger.label}" for ledger in recovery.ledgers if ledger.count_24h
+        f"{ledger.count_24h} {sanitize_terminal_text(ledger.label)}"
+        for ledger in recovery.ledgers
+        if ledger.count_24h
     ]
     if parts:
         line.append(f"  ⚠ Recoveries 24h: {'  '.join(parts)}\n", style=theme.ui_warn)
@@ -852,7 +962,7 @@ def _recovery_sections(recovery: CronRecoveryState, theme: Theme) -> list[Render
         return []
     body = Text()
     for ledger in recovery.ledgers:
-        body.append(f"  {ledger.label}: ", style=theme.ui_label)
+        body.append(f"  {sanitize_terminal_text(ledger.label)}: ", style=theme.ui_label)
         week = f"{ledger.count_7d}{'+' if ledger.window_truncated else ''}"
         parts = [f"24h {ledger.count_24h}  7d {week}"]
         if ledger.newest_age_seconds is not None:
@@ -903,7 +1013,7 @@ def _usage_sections(usage: CronUsageState, theme: Theme) -> list[RenderableType]
                 last.append(fmt_tokens(job.last_total_tokens))
             if job.last_model:
                 last.append(job.last_model)
-            if job.last_duration_seconds is not None:
+            if job.last_duration_seconds is not None and math.isfinite(job.last_duration_seconds):
                 last.append(f"{job.last_duration_seconds:.1f}s")
             parts.append(" ".join(last))
         if job.last_error_excerpt:
@@ -914,8 +1024,9 @@ def _usage_sections(usage: CronUsageState, theme: Theme) -> list[RenderableType]
 
 def _latest_output_line(j: CronJob, theme: Theme) -> Text:
     line = Text()
+    label = sanitize_terminal_text(j.name) or truncate_terminal_text(j.job_id, 8) or "—"
     line.append(
-        f"  {sanitize_terminal_text(j.name or j.job_id[:8] or '—')}: ",
+        f"  {label}: ",
         style=theme.ui_label,
     )
     if j.next_run_at:

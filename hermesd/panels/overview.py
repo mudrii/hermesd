@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import rich.box
 from rich.console import Group, RenderableType
 from rich.panel import Panel
@@ -20,6 +22,7 @@ from hermesd.panels.formatting import (
     fmt_age_seconds,
     sanitize_terminal_text,
     section_heading,
+    truncate_terminal_text,
 )
 from hermesd.theme import Theme
 
@@ -32,7 +35,19 @@ def render_overview(state: DashboardState, theme: Theme, detail: bool = False) -
 
 def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     sm = state.skills_memory
+    integrations = state.integrations
     lines = Text()
+    alerts = [
+        label
+        for enabled, label in (
+            (integrations.telegram_flood_active_count, "Telegram flood hold"),
+            (integrations.shell_hook_mtime_drift_count, "shell-hook drift"),
+            (integrations.vault_key_mode_safe is False, "unsafe vault permissions"),
+        )
+        if enabled
+    ]
+    if alerts:
+        lines.append(f"  ⚠ {' · '.join(alerts)}\n", style=theme.ui_warn)
     lines.append("  Skills: ", style=theme.ui_label)
     lines.append(f"{sm.skill_count}", style=theme.ui_accent)
     lines.append(f" ({sm.skill_categories} cat)\n", style=theme.banner_dim)
@@ -65,7 +80,6 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
         f"{plugin_count} plug (agent)  {desktop_count} plug (desktop)  {len(sm.mcp_servers)} mcp\n",
         style=theme.banner_text,
     )
-    integrations = state.integrations
     pending = sum(p.pending_count for p in integrations.pairing_platforms)
     if pending:
         lines.append("  Pairing: ", style=theme.ui_label)
@@ -136,15 +150,35 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
         sections.append(section_heading("Hooks", theme))
         sections.append(_hooks_table(sm, theme))
 
-    if sm.plugins:
+    lifecycle = _plugins_lifecycle_line(sm, theme)
+    has_plugin_inventory = bool(sm.plugins or sm.plugin_scan_truncated)
+    if has_plugin_inventory or lifecycle is not None:
         sections.append(section_heading("Plugins", theme))
-        sections.append(_plugins_table(sm, theme))
-        sections.append(_plugins_note(sm, theme))
+        if has_plugin_inventory:
+            sections.append(_plugins_table(sm, theme))
+        if lifecycle is not None:
+            sections.append(lifecycle)
+        if has_plugin_inventory:
+            sections.append(_plugins_note(sm, theme))
+        elif sm.plugin_catalog_cache_present and (
+            sm.plugin_catalog_cache_stale or not sm.plugin_catalog_cache_usable
+        ):
+            catalog_note = Text()
+            _append_catalog_note(sm, catalog_note, theme)
+            sections.append(catalog_note)
 
-    if sm.desktop_plugins or sm.desktop_plugin_scan_truncated:
+    has_desktop_plugins = bool(sm.desktop_plugins or sm.desktop_plugin_scan_truncated)
+    installed_apps = sm.desktop_installed_app_count
+    if has_desktop_plugins or installed_apps > 0:
         sections.append(section_heading("Desktop Plugins", theme))
-        sections.append(_desktop_plugins_table(sm, theme))
-        sections.append(_desktop_plugins_note(sm, theme))
+        if installed_apps > 0:
+            app_label = "app" if installed_apps == 1 else "apps"
+            sections.append(
+                Text(f"  {installed_apps} installed {app_label} recorded", style=theme.banner_text)
+            )
+        if has_desktop_plugins:
+            sections.append(_desktop_plugins_table(sm, theme))
+            sections.append(_desktop_plugins_note(sm, theme))
 
     if sm.mcp_servers:
         sections.append(section_heading("MCP Servers", theme))
@@ -195,9 +229,11 @@ def _mcp_cache_section(state: DashboardState, theme: Theme) -> list[RenderableTy
     table.add_column("Key", style=theme.ui_label)
     table.add_column("Value", style=theme.ui_accent)
     names = ", ".join(cache.mcp_cached_server_names)
+    hidden = cache.mcp_cached_server_count - len(cache.mcp_cached_server_names)
+    suffix = f" (+{hidden} more)" if hidden > 0 else ""
     table.add_row(
         "Cached servers",
-        escape(f"{cache.mcp_cached_server_count} ({names})") if names else "—",
+        escape(f"{cache.mcp_cached_server_count} ({names}{suffix})") if names else "—",
     )
     table.add_row("Cache age", fmt_age_seconds(cache.mcp_schema_cache_age_seconds))
     table.add_row("Entry validity", _validity_summary(cache))
@@ -282,11 +318,17 @@ def _entry_detail(entry: MCPCacheEntry) -> str:
     """The TTL story behind an entry's state, in the entry's own numbers."""
     if entry.state is MCPCacheEntryState.UNASSESSABLE:
         return entry.reason or "entry could not be assessed"
-    ttl = _duration_label(entry.ttl_ms / 1000.0) if entry.ttl_ms is not None else ""
+    ttl_seconds = (
+        entry.ttl_ms / 1000.0 if entry.ttl_ms is not None and math.isfinite(entry.ttl_ms) else None
+    )
+    ttl = _duration_label(ttl_seconds) if ttl_seconds is not None else ""
     if entry.state is MCPCacheEntryState.EXPIRED:
         head = f"{ttl} ttl elapsed" if ttl else "ttl elapsed"
-        elapsed = fmt_age_seconds(entry.age_seconds) if entry.age_seconds is not None else ""
-        return f"{head} {elapsed} ago" if elapsed else head
+        if entry.age_seconds is not None and math.isfinite(entry.age_seconds):
+            since_expiry = max(0.0, entry.age_seconds - (ttl_seconds or 0.0))
+            elapsed = fmt_age_seconds(since_expiry)
+            return f"{head} {elapsed} ago"
+        return head
     if not ttl:
         return "no ttl recorded — never expires"
     if entry.remaining_seconds is None:
@@ -296,6 +338,8 @@ def _entry_detail(entry: MCPCacheEntry) -> str:
 
 def _duration_label(seconds: float) -> str:
     """A TTL or a remaining window; sub-second values keep their milliseconds."""
+    if not math.isfinite(seconds) or seconds < 0:
+        return "—"
     if seconds < 1.0:
         return f"{seconds * 1000:.0f}ms"
     return fmt_age_seconds(seconds)
@@ -313,9 +357,13 @@ def _bounded_name_list(count: int, names: list[str]) -> str:
 def _prompted_skills_text(state: DashboardState, theme: Theme) -> Text:
     prompt = state.skills_prompt
     text = Text()
+    meta = [f"snapshot {fmt_age_seconds(prompt.prompt_snapshot_age_seconds)} ago"]
+    if prompt.snapshot_version:
+        meta.append(f"v{prompt.snapshot_version}")
+    if prompt.desc_limit:
+        meta.append(f"desc_limit={prompt.desc_limit}")
     text.append(
-        f"\nPrompted skills: {prompt.prompted_skill_count} "
-        f"(snapshot {fmt_age_seconds(prompt.prompt_snapshot_age_seconds)} ago)",
+        f"\nPrompted skills: {prompt.prompted_skill_count} ({', '.join(meta)})",
         style=theme.banner_text,
     )
     return text
@@ -410,7 +458,7 @@ def _plugins_table(sm: SkillsMemory, theme: Theme) -> Table:
         plugins_table.add_row(
             escape(plugin.name),
             escape(plugin.version),
-            _activation_label(plugin.activation),
+            _activation_label(plugin),
             _declares_label(plugin),
             _provenance_label(plugin),
             _catalog_state_label(plugin),
@@ -438,14 +486,59 @@ def _catalog_state_label(plugin: PluginInfo) -> str:
     return "—"
 
 
+def _plugins_lifecycle_line(sm: SkillsMemory, theme: Theme) -> Text | None:
+    """Compact summary of plugin auto-update settings, pending updates, and default-plugins preflight."""
+    parts: list[str] = []
+    if sm.plugin_auto_apply:
+        parts.append("auto-apply: on")
+    hours = sm.plugin_auto_update_check_hours
+    if hours is not None and math.isfinite(hours):
+        parts.append(f"checks every {hours:g}h" if hours > 0 else "automatic checks off")
+    last_check = fmt_age_seconds(sm.plugin_update_check_age_seconds)
+    if last_check != "—":
+        parts.append(f"last check attempt {last_check} ago")
+    if sm.plugin_isolation:
+        parts.append(f"isolation: {sanitize_terminal_text(sm.plugin_isolation)}")
+    if sm.plugin_update_available_names:
+        names = ", ".join(sanitize_terminal_text(n) for n in sm.plugin_update_available_names[:6])
+        if len(sm.plugin_update_available_names) > 6:
+            names += f" (+{len(sm.plugin_update_available_names) - 6} more)"
+        parts.append(f"updates available: {names}")
+    if sm.plugin_update_lock_count:
+        parts.append(f"{sm.plugin_update_lock_count} update lock(s)")
+    if sm.default_plugins_owed:
+        owed = ", ".join(sanitize_terminal_text(n) for n in sm.default_plugins_owed[:6])
+        if len(sm.default_plugins_owed) > 6:
+            owed += f" (+{len(sm.default_plugins_owed) - 6} more)"
+        parts.append(f"default plugins owed: {owed}")
+    elif sm.default_plugins_settled:
+        parts.append("default plugins: settled")
+    if sm.default_plugins_lock_present:
+        parts.append("default plugin lock holder observed")
+    if sm.default_plugins_rerun_requested:
+        parts.append("default plugin rerun requested")
+    if sm.plugin_idle_task_count:
+        parts.append(f"{sm.plugin_idle_task_count} idle task(s)")
+    if not parts:
+        return None
+    return Text("  " + " · ".join(parts) + "\n", style=theme.banner_dim)
+
+
 def _desktop_plugins_table(sm: SkillsMemory, theme: Theme) -> Table:
     plugins_table = Table(box=None, show_header=True, padding=(0, 1))
     plugins_table.add_column("Folder", style=theme.ui_accent, min_width=16)
     plugins_table.add_column("Entry", style=theme.banner_text)
     for plugin in sm.desktop_plugins:
+        bits = ["plugin.js present"]
+        if plugin.package_version:
+            bits.append(f"v{plugin.package_version}")
+        if plugin.origin_source:
+            bits.append(plugin.origin_source)
+        if plugin.paired_agent_plugin:
+            bits.append(f"paired:{plugin.paired_agent_plugin}")
         plugins_table.add_row(
-            escape(sanitize_terminal_text(plugin.name)),
-            "plugin.js present",
+            escape(plugin.name),
+            escape(" · ".join(bits)),
         )
     return plugins_table
 
@@ -476,8 +569,14 @@ _ACTIVATION_LABELS = {
 }
 
 
-def _activation_label(activation: PluginActivation) -> str:
-    return escape(_ACTIVATION_LABELS.get(activation, str(activation)))
+def _activation_label(plugin: PluginInfo) -> str:
+    activation = plugin.activation
+    label = _ACTIVATION_LABELS.get(activation, str(activation))
+    if activation is PluginActivation.DISABLED and plugin.disabled_by_update:
+        label = "disabled by update"
+    if plugin.in_both_lists:
+        label += "\nin both lists"
+    return escape(label)
 
 
 def _declares_label(plugin: PluginInfo) -> str:
@@ -515,12 +614,11 @@ def _provenance_label(plugin: PluginInfo) -> str:
     tokens: list[str] = []
     if plugin.catalog_name or plugin.catalog_sha:
         tier = plugin.catalog_tier or "community"
-        tokens.append(
-            f"catalog:{tier}@{plugin.catalog_sha[:8]}" if plugin.catalog_sha else f"catalog:{tier}"
-        )
+        sha = truncate_terminal_text(plugin.catalog_sha, 8)
+        tokens.append(f"catalog:{tier}@{sha}" if sha else f"catalog:{tier}")
     if plugin.installed_revision and (plugin.provenance_drift or not tokens):
         verb = "git pinned@" if plugin.pinned else "git@"
-        tokens.append(f"{verb}{plugin.installed_revision[:8]}")
+        tokens.append(f"{verb}{truncate_terminal_text(plugin.installed_revision, 8)}")
     if plugin.provenance_drift:
         tokens.append("⚠ drift")
     return escape(" ".join(tokens)) if tokens else "—"
@@ -606,6 +704,8 @@ def _append_catalog_note(sm: SkillsMemory, note: Text, theme: Theme) -> None:
     )
     note.append(f"  {cache_line}: ", style=theme.banner_dim)
     parts = []
+    if sm.plugin_catalog_cache_stale:
+        parts.append("stale >24h (update checks paused, kill list active)")
     if sm.plugin_catalog_update_count:
         parts.append(f"{sm.plugin_catalog_update_count} update(s) available")
     if sm.plugin_catalog_removed_count:
@@ -677,6 +777,36 @@ def _integrations_section(state: DashboardState, theme: Theme) -> list[Renderabl
     table.add_row("Monitoring", f"health export {health} · {otlp}")
     table.add_row("Langfuse", "enabled" if config.langfuse_plugin_enabled else "not enabled")
     table.add_row("Shared metrics", _shared_metrics_label(state))
+    if integrations.shell_hook_allowlist_present:
+        drift = (
+            f" · ⚠ {integrations.shell_hook_mtime_drift_count} script drift"
+            if integrations.shell_hook_mtime_drift_count
+            else ""
+        )
+        table.add_row("Shell hooks", f"{integrations.shell_hook_allowlist_count} allowed{drift}")
+    if integrations.vault_present:
+        storage = escape(integrations.vault_key_storage or "unknown")
+        mode_note = (
+            " · ⚠ key permissions too open" if integrations.vault_key_mode_safe is False else ""
+        )
+        table.add_row("Vault", f"{storage}{mode_note}")
+    if integrations.mcp_event_subscription_count:
+        subscription_status = [f"{integrations.mcp_event_subscription_count} sub(s)"]
+        if integrations.mcp_event_subscription_expired_count:
+            subscription_status.append(
+                f"{integrations.mcp_event_subscription_expired_count} expired"
+            )
+        if integrations.mcp_event_subscription_renewal_due_count:
+            subscription_status.append(
+                f"{integrations.mcp_event_subscription_renewal_due_count} renewal due"
+            )
+        table.add_row("MCP events", " · ".join(subscription_status))
+    if integrations.telegram_flood_active_count:
+        rem = fmt_age_seconds(integrations.telegram_flood_max_remaining_seconds)
+        table.add_row(
+            "Telegram flood",
+            f"⚠ {integrations.telegram_flood_active_count} active 429 cooldown(s) (max {rem})",
+        )
     sections: list[RenderableType] = [table]
     if config.profile_routes:
         routes = Text()
@@ -762,6 +892,13 @@ def _shared_metrics_label(state: DashboardState) -> str:
         parts.append(f"outbox {outbox}")
     if integrations.shared_metrics_outbox_error_count:
         parts.append(f"{integrations.shared_metrics_outbox_error_count} with errors")
+    if integrations.shared_metrics_consent_windows:
+        open_windows = integrations.shared_metrics_open_consent_windows
+        retained = integrations.shared_metrics_consent_windows
+        if open_windows is None:
+            parts.append(f"{retained} retained consent windows")
+        else:
+            parts.append(f"{open_windows} open / {retained} retained consent windows")
     label = " · ".join(parts)
     if integrations.shared_metrics_consent_marks:
         marks = ", ".join(

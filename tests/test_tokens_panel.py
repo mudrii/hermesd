@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+import json
+import sqlite3
+import time
+from contextlib import closing
+from pathlib import Path
+
+from hermesd.app import DashboardApp
 from hermesd.models import (
     DailyUsage,
     DashboardState,
@@ -29,6 +36,99 @@ def test_tokens_detail_no_footer_when_under_cap() -> None:
     sessions = [SessionInfo(session_id=f"sess_{i:04d}") for i in range(3)]
     rendered = render_to_str(render_tokens(DashboardState(sessions=sessions), Theme(), detail=True))
     assert "… and" not in rendered
+
+
+def test_collected_cost_estimates_are_labelled_consistently(tmp_path: Path, monkeypatch) -> None:
+    """Given a reported status with no price, both panels identify the fallback estimate."""
+    with closing(sqlite3.connect(tmp_path / "state.db")) as writer:
+        writer.executescript("""
+            CREATE TABLE sessions (
+                id TEXT, source TEXT, model TEXT, started_at REAL,
+                estimated_cost_usd REAL, actual_cost_usd REAL, cost_status TEXT, input_tokens INTEGER
+            );
+            CREATE TABLE messages (session_id TEXT, content TEXT, tool_name TEXT);
+            INSERT INTO sessions VALUES ('estimated', 'cli', 'demo', 1, NULL, NULL, 'reported', 1000000);
+            INSERT INTO sessions VALUES ('included', 'cli', 'demo', 2, 1.25, 0, 'included', 100);
+        """)
+    monkeypatch.setenv("COLUMNS", "160")
+    with closing(DashboardApp(tmp_path, refresh_rate=5, no_color=True)) as app:
+        for panel in (2, 3):
+            lines = app.render_snapshot_text(panel).splitlines()
+            assert any("stimated" in line and "~$2.50" in line for line in lines)
+            assert any(
+                "included" in line and "$0.00" in line and "~$" not in line for line in lines
+            )
+
+
+def test_usage_window_totals_include_models_outside_the_display_limit(tmp_path: Path, monkeypatch):
+    """Given 51 models and a repeated model, token windows count input+output tokens and serialize."""
+    now = time.time()
+    with closing(sqlite3.connect(tmp_path / "state.db")) as writer:
+        writer.executescript("""
+            CREATE TABLE sessions (id TEXT, started_at REAL);
+            CREATE TABLE messages (session_id TEXT, content TEXT, tool_name TEXT);
+            CREATE TABLE session_model_usage (
+                model TEXT, billing_provider TEXT, task TEXT, last_seen REAL,
+                input_tokens INTEGER, output_tokens INTEGER
+            );
+        """)
+        writer.executemany(
+            "INSERT INTO session_model_usage VALUES (?, 'p1', '', ?, 1000, 500)",
+            [(f"model-{i}", now) for i in range(51)],
+        )
+        writer.execute(
+            "INSERT INTO session_model_usage VALUES ('model-0', 'p2', 'title', ?, 2000, 500)",
+            (now - 2 * 86_400,),
+        )
+        writer.commit()
+    monkeypatch.setenv("COLUMNS", "160")
+    with closing(DashboardApp(tmp_path, refresh_rate=5, no_color=True)) as app:
+        result = app.render_snapshot_text(3)
+        payload = json.loads(app.render_snapshot_json(3))
+    # 51 * (1000 + 500) = 76,500; 7d adds 2,500 = 79,000 across the same 51 distinct models
+    assert "24h 51 models  76.5K tok" in result
+    assert "7d 51 models  79.0K tok" in result
+    analytics = payload["state"]["token_analytics"]
+    assert analytics["model_usage_24h_totals"] == {"model_count": 51, "token_count": 76500}
+    assert analytics["model_usage_7d_totals"] == {"model_count": 51, "token_count": 79000}
+
+
+def test_model_usage_without_timestamps_reports_only_lifetime_usage(
+    tmp_path: Path, monkeypatch
+) -> None:
+    with closing(sqlite3.connect(tmp_path / "state.db")) as writer:
+        writer.executescript("""
+            CREATE TABLE sessions (id TEXT, started_at REAL);
+            CREATE TABLE messages (session_id TEXT, content TEXT, tool_name TEXT);
+            CREATE TABLE session_model_usage (model TEXT, input_tokens INTEGER);
+            INSERT INTO session_model_usage VALUES ('fixture-model', 250);
+        """)
+    monkeypatch.setenv("COLUMNS", "160")
+    with closing(DashboardApp(tmp_path, no_color=True)) as app:
+        rendered = app.render_snapshot_text(3)
+        analytics = json.loads(app.render_snapshot_json(3))["state"]["token_analytics"]
+
+    assert "fixture-model" in rendered
+    assert "24h unavailable" in rendered
+    assert "7d unavailable" in rendered
+    assert analytics["model_usage_all"][0]["input_tokens"] == 250
+    for window in ("24h", "7d"):
+        assert analytics[f"model_usage_{window}"] == []
+        assert analytics[f"model_usage_{window}_totals"] is None
+
+
+def test_session_info_has_authoritative_cost_truth_table() -> None:
+    """Explicit cost_is_estimated overrides status/actual heuristics; None preserves fallback."""
+    assert SessionInfo(session_id="a", cost_is_estimated=False).has_authoritative_cost is True
+    assert (
+        SessionInfo(
+            session_id="b", actual_cost_usd=1.5, cost_status="reported", cost_is_estimated=True
+        ).has_authoritative_cost
+        is False
+    )
+    assert SessionInfo(session_id="c", actual_cost_usd=0.25).has_authoritative_cost is True
+    assert SessionInfo(session_id="d", cost_status="included").has_authoritative_cost is True
+    assert SessionInfo(session_id="e", cost_status="estimated").has_authoritative_cost is False
 
 
 def _usage_state() -> DashboardState:

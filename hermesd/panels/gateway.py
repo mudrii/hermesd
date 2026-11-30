@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import math
+from dataclasses import dataclass
+
 import rich.box
-from rich.console import Group, RenderableType
+from rich.cells import cell_len
+from rich.console import Console, ConsoleOptions, Group, RenderableType, RenderResult
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -25,6 +29,7 @@ from hermesd.panels.formatting import (
     fmt_iso_timestamp,
     sanitize_terminal_text,
     section_heading,
+    truncate_terminal_text,
 )
 from hermesd.theme import Theme
 
@@ -37,7 +42,7 @@ def render_gateway(state: DashboardState, theme: Theme, detail: bool = False) ->
 
 def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     gw = state.gateway
-    lines = Text()
+    lines = Text(no_wrap=True, overflow="ellipsis")
 
     if gw.running:
         dot, label = _serving_badge(gw, theme)
@@ -46,20 +51,26 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
         lines.append("  PID:", style=theme.ui_label)
         lines.append(f"{gw.pid}", style=theme.ui_accent)
     else:
+        label = "Stopped"
         lines.append("  ● ", style=f"bold {theme.ui_error}")
-        lines.append("Stopped", style=theme.banner_text)
-        if gw.watchdog_exit_reason:
-            lines.append("  ⚠ watchdog exit", style=theme.ui_error)
+        lines.append(label, style=theme.banner_text)
     lines.append("  loop:", style=theme.ui_label)
     lines.append(gw.loop_health.value, style=_loop_style(gw.loop_health, theme))
     if gw.dashboard_client_attached:
         lines.append("  ⌁ web client", style=theme.ui_accent)
 
-    if gw.hermes_version:
-        lines.append(f"  v{sanitize_terminal_text(gw.hermes_version)}", style=theme.banner_dim)
-        behind = gw.updates_behind or state.version_behind
-        if behind > 0:
-            lines.append(f" ({behind} behind)", style=theme.ui_warn)
+    version = gw.running_code_version or gw.hermes_version
+    if version:
+        version_label = sanitize_terminal_text(version)
+        prefix = "" if version_label.startswith("git.") else "v"
+        lines.append(f"  {prefix}{version_label}", style=theme.banner_dim)
+    behind = gw.updates_behind or state.version_behind
+    if behind > 0:
+        lines.append(f" ({behind} behind)", style=theme.ui_warn)
+    elif gw.update_available or state.update_available:
+        lines.append(" (update available)", style=theme.ui_warn)
+    elif gw.update_check_status in {"stale", "unavailable"}:
+        lines.append(f" (update check {gw.update_check_status})", style=theme.ui_warn)
 
     if gw.platforms:
         lines.append("    ")
@@ -72,21 +83,65 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
             if p.needs_attention:
                 lines.append("! ", style=f"bold {theme.ui_warn}")
             lines.append(" ")
-    # The wide overview gives this row two content lines, so warnings go
-    # straight under the status line and the directory count comes last.
-    _append_compact_warnings(lines, state, theme)
+    extra = Text(no_wrap=True, overflow="ellipsis")
+    if gw.pending_delivery_count or gw.failed_delivery_count:
+        extra.append("\n  Deliveries: ", style=theme.ui_label)
+        extra.append(f"{gw.pending_delivery_count} pending", style=theme.banner_text)
+        extra.append(f"  {gw.failed_delivery_count} failed", style=theme.ui_error)
     if state.channels.platform_count:
-        lines.append("\n  Directory: ", style=theme.ui_label)
-        lines.append(f"{state.channels.platform_count} platforms", style=theme.banner_text)
+        extra.append("\n  Directory: ", style=theme.ui_label)
+        extra.append(f"{state.channels.platform_count} platforms", style=theme.banner_text)
 
+    body: RenderableType = lines
+    if warnings := _compact_warnings(state):
+        body = _CompactGatewayBody(lines, label, warnings, extra, theme.ui_warn)
+    else:
+        lines.append_text(extra)
     return Panel(
-        lines,
+        body,
         title=f"[{theme.panel_title_style}]\\[1] Gateway & Platforms[/]",
         title_align="left",
         border_style=theme.panel_border_style,
         box=rich.box.HORIZONTALS,
         padding=(0, 1),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _CompactGatewayBody:
+    status: Text
+    label: str
+    warnings: list[str]
+    extra: Text
+    warning_style: str
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        if options.height == 1:
+            yield Text(
+                self._warning_line(f"{self.label} · ", " · ", 2, options.max_width),
+                style=self.warning_style,
+                no_wrap=True,
+                overflow="ellipsis",
+            )
+            return
+
+        body = self.status.copy()
+        body.append("\n" + self._warning_line("  ", "  ", 3, options.max_width), self.warning_style)
+        body.append_text(self.extra)
+        yield body
+
+    def _warning_line(self, prefix: str, separator: str, limit: int, width: int) -> str:
+        count = len(self.warnings)
+        for visible in range(min(limit, count), 0, -1):
+            line = prefix + separator.join(self.warnings[:visible])
+            if hidden := count - visible:
+                line += f"{separator}+{hidden}"
+                expanded = f"{line} warning{'s' if hidden != 1 else ''}"
+                if cell_len(expanded) <= width:
+                    return expanded
+            if cell_len(line) <= width:
+                return line
+        return f"{prefix}⚠{count}"
 
 
 def _render_detail(state: DashboardState, theme: Theme) -> Panel:
@@ -139,6 +194,8 @@ _SINGLE_PROFILE_REASON = "only one profile exists (nothing to multiplex)"
 
 def _serving_badge(gw: GatewayState, theme: Theme) -> tuple[str, str]:
     """Dot colour and label for a live gateway: ``degraded`` is serving, but a warning."""
+    if gw.state in {"draining", "starting"}:
+        return theme.ui_warn, gw.state.title()
     if gw.degraded:
         return theme.ui_warn, "Degraded"
     return theme.ui_ok, "Running"
@@ -173,7 +230,7 @@ def _platforms_table(gw: GatewayState, theme: Theme) -> Table:
         if p.needs_attention:
             status.append("  ! needs attention", style=f"bold {theme.ui_warn}")
         error_parts = [p.error_code, p.error_message]
-        error = " / ".join(escape(part) for part in error_parts if part) or "—"
+        error = escape(" / ".join(part for part in error_parts if part)) or "—"
         table.add_row(
             escape(p.name),
             _or_dash(p.profile),
@@ -200,10 +257,22 @@ def _ingress_section(gw: GatewayState, theme: Theme) -> list[RenderableType]:
         for platform in gw.platforms
         for profile, url in platform.mirror_urls.items()
     ]
+    status_only_mirrors = [
+        (platform, profile)
+        for platform in gw.platforms
+        for profile in platform.mirrored_profiles
+        if profile not in platform.mirror_urls
+    ]
     entries = [platform for platform in gw.platforms if platform.ingress_url]
-    if not entries and not mirror_rows:
+    if not entries and not mirror_rows and not status_only_mirrors:
         return []
     sections: list[RenderableType] = []
+    if status_only_mirrors:
+        mirror_status = Text("\nShared platform status\n", style=theme.ui_label)
+        for platform, profile in status_only_mirrors:
+            label = sanitize_terminal_text(f"{platform.name} / {profile}: {platform.state}")
+            mirror_status.append(f"  {label}\n", style=theme.banner_text)
+        sections.append(mirror_status)
     if mirror_rows:
         mirrors = Text()
         mirrors.append(
@@ -296,21 +365,66 @@ def _status_header(state: DashboardState, theme: Theme) -> Text:
                 f"  ⚠ watchdog exit: {sanitize_terminal_text(gw.watchdog_exit_reason)}",
                 style=theme.ui_error,
             )
-            header.append(
-                f"\n    {_WATCHDOG_EXIT_WORDING.get(gw.watchdog_exit_reason, '')}",
-                style=theme.banner_dim,
-            )
-    if gw.hermes_version:
+            wording = _WATCHDOG_EXIT_WORDING.get(gw.watchdog_exit_reason, "")
+            if wording:
+                header.append(f"\n    {wording}", style=theme.banner_dim)
+    installed_version = sanitize_terminal_text(gw.hermes_version)
+    running_version = sanitize_terminal_text(gw.running_code_version)
+    if running_version:
+        prefix = "" if running_version.startswith("git.") else "v"
+        header.append(f"\n  Running Hermes {prefix}{running_version}", style=theme.ui_accent)
+    if installed_version:
+        prefix = "" if installed_version.startswith("git.") else "v"
         header.append(
-            f"\n  Hermes v{sanitize_terminal_text(gw.hermes_version)}",
+            f"\n  Installed Hermes {prefix}{installed_version}",
             style=theme.ui_accent,
         )
+    if (
+        installed_version
+        or gw.update_available
+        or state.update_available
+        or state.version_behind
+        or gw.update_check_status != "unknown"
+    ):
+        if not installed_version:
+            header.append("\n  Hermes updates", style=theme.ui_accent)
         behind = gw.updates_behind or state.version_behind
         if behind > 0:
             header.append(f"  ({behind} commits behind — run 'hermes update')", style=theme.ui_warn)
-        else:
+        elif gw.update_available or state.update_available:
+            target = (
+                f" → v{sanitize_terminal_text(gw.update_source_version)}"
+                if gw.update_source_version
+                else ""
+            )
+            header.append(
+                f"  (update available{target} — run 'hermes update')", style=theme.ui_warn
+            )
+        elif gw.update_check_status == "current":
             header.append("  (up to date)", style=theme.ui_ok)
-    if gw.active_agents:
+        else:
+            header.append(f"  (update check {gw.update_check_status})", style=theme.ui_warn)
+        source_meta: list[str] = []
+        if gw.update_channel:
+            source_meta.append(f"channel {sanitize_terminal_text(gw.update_channel)}")
+        if gw.update_held:
+            source_meta.append(f"held: {sanitize_terminal_text(gw.update_held)}")
+        if gw.update_rollback:
+            source_meta.append("rollback")
+        if gw.update_ahead_of_release:
+            source_meta.append("ahead of release")
+        if gw.update_dirty:
+            source_meta.append("dirty tree")
+        if source_meta:
+            header.append(f"  [{', '.join(source_meta)}]", style=theme.banner_dim)
+    if gw.gateway_launch_profile:
+        header.append(
+            f"\n  Launch profile: {sanitize_terminal_text(gw.gateway_launch_profile)}",
+            style=theme.banner_dim,
+        )
+    if gw.writer_identity_verified:
+        header.append("\n  Gateway writer identity verified", style=theme.ui_ok)
+    if gw.active_agents or gw.busy or gw.drainable or gw.restart_requested:
         header.append(f"\n  {gw.active_agents} active agents", style=theme.ui_accent)
     if gw.busy:
         header.append("  busy", style=theme.ui_warn)
@@ -318,8 +432,90 @@ def _status_header(state: DashboardState, theme: Theme) -> Text:
         header.append("  drainable", style=theme.banner_dim)
     if gw.restart_requested:
         header.append("  ⚠ restart requested", style=theme.ui_warn)
+    if gw.active_work_count:
+        kinds = ", ".join(f"{k}:{v}" for k, v in sorted(gw.active_work_kinds.items()))
+        header.append(f"\n  active work: {gw.active_work_count}", style=theme.ui_warn)
+        if kinds:
+            header.append(f" ({sanitize_terminal_text(kinds)})", style=theme.banner_dim)
+    finite_p95 = gw.api_p95_ms is not None and math.isfinite(gw.api_p95_ms)
+    if (
+        gw.api_metrics_day
+        or gw.api_requests_total
+        or gw.api_errors_total
+        or finite_p95
+        or gw.api_messages_today
+        or gw.api_tokens_today
+        or gw.api_active_runs
+        or gw.api_stored_runs
+    ):
+        api_fields = [f"{gw.api_requests_total} req"] if gw.api_requests_total else []
+        api_fields.extend(
+            f"{count} {label}"
+            for count, label in (
+                (gw.api_messages_today, "messages"),
+                (gw.api_tokens_today, "tokens"),
+                (gw.api_active_runs, "active"),
+                (gw.api_stored_runs, "stored"),
+            )
+            if count
+        )
+        if gw.api_errors_recorded or gw.api_errors_total:
+            api_fields.append(f"{gw.api_errors_total} err")
+        if finite_p95 and gw.api_p95_ms is not None:
+            api_fields.append(f"p95 {gw.api_p95_ms:.1f}ms")
+        period = f" ({sanitize_terminal_text(gw.api_metrics_day)})" if gw.api_metrics_day else ""
+        header.append(
+            f"\n  API Server{period}: {' · '.join(api_fields) or 'no recorded requests'}",
+            style=theme.banner_text,
+        )
+    if gw.previous_exit_class:
+        header.append(
+            f"\n  Previous Exit Class: {sanitize_terminal_text(gw.previous_exit_class)}",
+            style=theme.ui_warn,
+        )
+    if gw.parked_profiles:
+        parked_str = ", ".join(
+            f"{sanitize_terminal_text(k)} ({sanitize_terminal_text(v)})"
+            if v
+            else sanitize_terminal_text(k)
+            for k, v in sorted(gw.parked_profiles.items())[:8]
+        )
+        if len(gw.parked_profiles) > 8:
+            parked_str += f" (+{len(gw.parked_profiles) - 8} more)"
+        header.append(f"\n  Parked Profiles: {parked_str}", style=theme.ui_warn)
+    if gw.update_in_progress:
+        live_tag = "live" if gw.update_in_progress_live else "stale"
+        owner = f"pid {gw.update_in_progress_pid} " if gw.update_in_progress_pid else ""
+        age = gw.update_in_progress_age_seconds
+        age_label = f" · {fmt_age_seconds(age)} old" if age is not None else ""
+        header.append(
+            f"\n  Update in progress: {owner}({live_tag}{age_label})",
+            style=theme.ui_warn,
+        )
+    if gw.paused_gateways_record_count:
+        header.append(
+            f"\n  Paused gateways records: {gw.paused_gateways_record_count} "
+            f"({gw.paused_gateways_orphaned_count} orphaned)",
+            style=theme.ui_warn if gw.paused_gateways_orphaned_count else theme.banner_dim,
+        )
+    if gw.bootstrap_pending_count or gw.bootstrap_failed_count:
+        header.append(
+            f"\n  Install bootstrap: {gw.bootstrap_pending_count} pending · "
+            f"{gw.bootstrap_failed_count} failed",
+            style=theme.ui_warn if gw.bootstrap_failed_count else theme.banner_dim,
+        )
+    if gw.exit_diag_state_db_integrity:
+        header.append(
+            f"\n  State DB integrity (post-unclean): {sanitize_terminal_text(gw.exit_diag_state_db_integrity)}",
+            style=theme.ui_ok if gw.exit_diag_state_db_integrity == "ok" else theme.ui_error,
+        )
     if gw.drain_active:
         _append_drain(header, gw, theme)
+    elif gw.drain_stale:
+        header.append(
+            "\n  Drain marker: stale (expired >1h or prior boot — ignored by gateway)",
+            style=theme.banner_dim,
+        )
     _append_served_profiles(header, gw, theme)
     if gw.multiplex_standalone_reason:
         header.append("\n  Standalone: ", style=theme.ui_warn)
@@ -531,15 +727,25 @@ def _text_or_dash(value: str) -> str:
     return sanitize_terminal_text(value) if value else "—"
 
 
-def _append_compact_warnings(lines: Text, state: DashboardState, theme: Theme) -> None:
+def _compact_warnings(state: DashboardState) -> list[str]:
     gw = state.gateway
     warnings = []
+    if not gw.running and gw.watchdog_exit_reason:
+        warnings.append("⚠ watchdog exit")
     if gw.config_stale:
         warnings.append("⚠ config changed, restart needed")
+    if gw.prior_oom_kill_seen:
+        warnings.append("⚠ previous OOM kill")
     if gw.update_receipt_unfinished:
         warnings.append("⚠ update unfinished")
     if gw.runtime_code_skew:
         warnings.append("⚠ code skew")
+    if gw.update_in_progress and not gw.update_in_progress_live:
+        warnings.append("⚠ stale update marker")
+    if gw.bootstrap_failed_count:
+        warnings.append(f"⚠ {gw.bootstrap_failed_count} bootstrap failure(s)")
+    if gw.paused_gateways_orphaned_count:
+        warnings.append(f"⚠ {gw.paused_gateways_orphaned_count} orphaned paused gateway(s)")
     # A manifest on disk marks an unfinished migration: warn whenever one exists and
     # the live artifacts do not verify the topology it aimed at.
     if state.migration.manifest_present and not state.migration.migration_verified:
@@ -553,8 +759,14 @@ def _append_compact_warnings(lines: Text, state: DashboardState, theme: Theme) -
         warnings.append("⚠ previous exit unclean")
     if gw.exit_diag_oversized:
         warnings.append("⚠ exit-diag log oversized")
-    if gw.prior_suspected_oom:
+    if gw.prior_suspected_oom and not gw.prior_oom_kill_seen:
         warnings.append("⚠ suspected OOM")
+    if gw.previous_exit_class:
+        warnings.append(f"⚠ previous exit {sanitize_terminal_text(gw.previous_exit_class)}")
+    if gw.exit_diag_state_db_integrity and gw.exit_diag_state_db_integrity != "ok":
+        warnings.append("⚠ State DB integrity warning")
+    if gw.parked_profiles:
+        warnings.append(f"⚠ {len(gw.parked_profiles)} parked profile(s)")
     if gw.in_respawn_backoff:
         warnings.append("⚠ respawn backoff")
     if gw.restart_loop_tripped:
@@ -569,12 +781,7 @@ def _append_compact_warnings(lines: Text, state: DashboardState, theme: Theme) -
         warnings.append(f"⚠ memory pressure {gw.memory_pressure}")
     if gw.update_pending_manual_serve_count:
         warnings.append(f"⚠ {gw.update_pending_manual_serve_count} manual serve restart(s) owed")
-    if warnings:
-        lines.append("\n  " + "  ".join(warnings), style=theme.ui_warn)
-    if gw.pending_delivery_count or gw.failed_delivery_count:
-        lines.append("\n  Deliveries: ", style=theme.ui_label)
-        lines.append(f"{gw.pending_delivery_count} pending", style=theme.banner_text)
-        lines.append(f"  {gw.failed_delivery_count} failed", style=theme.ui_error)
+    return warnings
 
 
 def _liveness_text(gw: GatewayState, theme: Theme) -> Text:
@@ -600,7 +807,7 @@ def _liveness_text(gw: GatewayState, theme: Theme) -> Text:
     text.append("\n  Code: ", style=theme.ui_label)
     text.append(_text_or_dash(gw.code_version), style=theme.banner_text)
     text.append(
-        f"  sha {_text_or_dash(gw.code_sha[:12])}"
+        f"  sha {_text_or_dash(truncate_terminal_text(gw.code_sha, 12))}"
         f"  config {_text_or_dash(gw.config_generation_short)}"
         f"  session store {_text_or_dash(gw.session_store_status)}",
         style=theme.banner_dim,
@@ -645,6 +852,30 @@ def _append_lifecycle(text: Text, gw: GatewayState, theme: Theme) -> None:
         text.append("\n  ⚠ previous exit unclean", style=theme.ui_warn)
     if gw.prior_suspected_oom:
         text.append("\n  ⚠ suspected OOM", style=theme.ui_warn)
+    if gw.prior_oom_kill_seen:
+        scope = (
+            f" ({sanitize_terminal_text(gw.prior_oom_kill_scope)})"
+            if gw.prior_oom_kill_scope
+            else ""
+        )
+        text.append(f"\n  ⚠ kernel OOM kill observed{scope}", style=theme.ui_error)
+    if gw.prior_exit_reason:
+        pressure = (
+            f"  pressure {sanitize_terminal_text(gw.prior_host_memory_pressure)}"
+            if gw.prior_host_memory_pressure
+            else ""
+        )
+        text.append(
+            f"\n  Prior watchdog exit: {sanitize_terminal_text(gw.prior_exit_reason)}{pressure}",
+            style=theme.ui_warn,
+        )
+    if gw.heartbeat_host_oom_kills is not None or gw.heartbeat_cgroup_oom_kills is not None:
+        oom_parts: list[str] = []
+        if gw.heartbeat_cgroup_oom_kills is not None:
+            oom_parts.append(f"cgroup {gw.heartbeat_cgroup_oom_kills}")
+        if gw.heartbeat_host_oom_kills is not None:
+            oom_parts.append(f"host {gw.heartbeat_host_oom_kills}")
+        text.append(f"\n  OOM counters: {' · '.join(oom_parts)}", style=theme.banner_dim)
 
 
 def _exit_diag_text(gw: GatewayState, theme: Theme) -> Text:
@@ -700,33 +931,56 @@ def _forensic_files_text(gw: GatewayState, theme: Theme) -> Text:
 
 
 def _updates_section(gw: GatewayState, theme: Theme) -> list[RenderableType]:
+    has_outcome = bool(gw.last_update_outcome or gw.update_receipt_unfinished)
+    has_versions = bool(gw.last_update_from_version or gw.last_update_to_version)
     if not (
-        gw.last_update_outcome
+        has_outcome
+        or has_versions
+        or gw.last_update_failed_step
+        or gw.update_pending_manual_serve_count
         or gw.runtime_code_skew
         or gw.runtime_code_skew_source
         or gw.update_history_failed
+        or gw.pm_receipt_kind
     ):
         return []
     text = Text()
-    text.append("\nUpdates\n", style=f"bold {theme.ui_label}")
-    text.append("  Outcome: ", style=theme.ui_label)
-    text.append(
-        _text_or_dash(gw.last_update_outcome),
-        style=theme.ui_warn if gw.update_receipt_unfinished else theme.ui_ok,
-    )
-    text.append(
-        f"  finished {fmt_age_seconds(gw.last_update_finished_age_seconds)} ago",
-        style=theme.banner_dim,
-    )
-    if gw.update_post_swap_pid is not None:
-        text.append(
-            f"  finished by post-swap pid {gw.update_post_swap_pid}", style=theme.banner_dim
+    text.append("\nUpdates", style=f"bold {theme.ui_label}")
+    if gw.pm_receipt_kind:
+        pm_age = (
+            f"  {fmt_age_seconds(gw.pm_receipt_age_seconds)} ago"
+            if gw.pm_receipt_age_seconds is not None
+            else ""
         )
-    text.append("\n  Version: ", style=theme.ui_label)
-    text.append(
-        f"{_text_or_dash(gw.last_update_from_version)} → {_text_or_dash(gw.last_update_to_version)}",
-        style=theme.banner_text,
-    )
+        text.append("\n  PM receipt: ", style=theme.ui_label)
+        text.append(
+            f"{sanitize_terminal_text(gw.pm_receipt_kind)}"
+            f" ({_text_or_dash(gw.pm_receipt_outcome)}){pm_age}",
+            style=theme.banner_dim,
+        )
+    if has_outcome:
+        text.append("\n  Outcome: ", style=theme.ui_label)
+        text.append(
+            _text_or_dash(gw.last_update_outcome),
+            style=theme.ui_warn if gw.update_receipt_unfinished else theme.ui_ok,
+        )
+        if gw.last_update_finished_age_seconds is not None:
+            text.append(
+                f"  finished {fmt_age_seconds(gw.last_update_finished_age_seconds)} ago",
+                style=theme.banner_dim,
+            )
+        elif gw.update_receipt_unfinished:
+            text.append("  unfinished", style=theme.ui_warn)
+        if gw.update_post_swap_pid is not None:
+            text.append(
+                f"  finished by post-swap pid {gw.update_post_swap_pid}", style=theme.banner_dim
+            )
+    if has_versions:
+        text.append("\n  Version: ", style=theme.ui_label)
+        text.append(
+            f"{_text_or_dash(gw.last_update_from_version)} → {_text_or_dash(gw.last_update_to_version)}",
+            style=theme.banner_text,
+        )
     if gw.last_update_failed_step:
         text.append(
             f"\n  Failed step: {sanitize_terminal_text(gw.last_update_failed_step)}",
@@ -784,9 +1038,10 @@ def _restart_backlog_section(gw: GatewayState, theme: Theme) -> list[RenderableT
         )
         for obligation in gw.serve_restart_pending:
             unverified = "" if obligation.verified else " (identity unverified)"
+            mode = " [unit restart]" if obligation.managed_restart else ""
             text.append(
                 f"    {_text_or_dash(obligation.kind)} {_text_or_dash(obligation.profile)}"
-                f" pid {obligation.pid}{unverified}\n",
+                f" pid {obligation.pid}{mode}{unverified}\n",
                 style=theme.banner_dim,
             )
         text.append(
@@ -870,17 +1125,42 @@ def _migration_section(mig: MigrationState, theme: Theme) -> list[RenderableType
     "multiplexed (verified)" when the live artifacts cover the recorded set. The
     words "migrated" and "migration complete" are deliberately absent.
     """
-    if not (mig.manifest_present or mig.multiplex_flag_on or mig.multiplex_flag_retired_off):
-        return []
+    backend = _backend_migration_section(mig, theme)
+    if not (
+        mig.manifest_present
+        or mig.multiplex_flag_on
+        or mig.multiplex_flag_retired_off
+        or mig.standalone_shim
+        or mig.auto_multiplex_migration_disabled
+    ):
+        return backend
     text = Text()
     text.append("\nMultiplex Migration\n", style=f"bold {theme.ui_label}")
     _append_migration_verdict(text, mig, theme)
     _append_migration_intent(text, mig, theme)
     _append_migration_progress(text, mig, theme)
     if not mig.manifest_parsed:
-        return [text]
+        return [text, *backend]
     _append_migration_roster(text, mig, theme)
-    return [text, _migration_table(mig, theme)]
+    return [text, _migration_table(mig, theme), *backend]
+
+
+def _backend_migration_section(mig: MigrationState, theme: Theme) -> list[RenderableType]:
+    if not mig.backend_migration_state:
+        return []
+    text = Text("\nBackend Migration\n", style=f"bold {theme.ui_label}")
+    text.append(f"  {sanitize_terminal_text(mig.backend_migration_state)}", style=theme.banner_text)
+    if mig.backend_migration_old_address or mig.backend_migration_new_address:
+        text.append(
+            f" · {_text_or_dash(mig.backend_migration_old_address)}"
+            f" → {_text_or_dash(mig.backend_migration_new_address)}",
+            style=theme.banner_dim,
+        )
+    if mig.backend_migration_message:
+        text.append(
+            f"\n  {sanitize_terminal_text(mig.backend_migration_message)}", style=theme.banner_dim
+        )
+    return [text]
 
 
 def _append_migration_verdict(text: Text, mig: MigrationState, theme: Theme) -> None:
@@ -960,6 +1240,16 @@ def _append_migration_intent(text: Text, mig: MigrationState, theme: Theme) -> N
         f"{recorded} — as recorded in config, an env override is invisible here",
         style=theme.banner_dim,
     )
+    if mig.standalone_shim:
+        text.append(
+            "\n  ⚠ gateway.standalone shim active (temporary compatibility mode)",
+            style=theme.ui_warn,
+        )
+    if mig.auto_multiplex_migration_disabled:
+        text.append(
+            "\n  Auto-migration: opted out via gateway.auto_multiplex_migration: false",
+            style=theme.banner_dim,
+        )
 
 
 def _multiplex_flag_label(mig: MigrationState) -> str:

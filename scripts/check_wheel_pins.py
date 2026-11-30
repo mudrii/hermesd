@@ -12,13 +12,20 @@ run this right after ``uv build``.
 
 from __future__ import annotations
 
+import email.parser
 import re
 import sys
 import tomllib
 import zipfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from packaging.requirements import InvalidRequirement, Requirement
+
+if TYPE_CHECKING or not __package__:
+    from _requirement_markers import requires_named_extra
+else:
+    from ._requirement_markers import requires_named_extra
 
 # Runtime dependency names from [project.dependencies] (PEP 503-normalized).
 RUNTIME_DEPS = ("pydantic", "pyyaml", "rich")
@@ -30,11 +37,20 @@ def normalize(name: str) -> str:
 
 def locked_versions(lock_path: Path) -> dict[str, str]:
     data = tomllib.loads(lock_path.read_text(encoding="utf-8"))
-    versions = {
-        package["name"]: package["version"]
-        for package in data.get("package", [])
-        if package.get("name") in RUNTIME_DEPS
-    }
+    versions: dict[str, str] = {}
+    for package in data.get("package", []):
+        raw_name = package.get("name")
+        if not isinstance(raw_name, str):
+            continue
+        name = normalize(raw_name)
+        if name not in RUNTIME_DEPS:
+            continue
+        version = package["version"]
+        if name in versions and versions[name] != version:
+            raise SystemExit(
+                f"uv.lock contains conflicting versions for {name}: {versions[name]!r} vs {version!r}"
+            )
+        versions[name] = version
     missing = sorted(set(RUNTIME_DEPS) - set(versions))
     if missing:
         raise SystemExit(f"uv.lock is missing locked versions for: {', '.join(missing)}")
@@ -49,25 +65,29 @@ def wheel_requires_dist(wheel_path: Path) -> list[str]:
                 f"expected one dist-info/METADATA in {wheel_path.name}, found {metadata_names}"
             )
         metadata = wheel.read(metadata_names[0]).decode("utf-8")
-    return [
-        line.removeprefix("Requires-Dist:").strip()
-        for line in metadata.splitlines()
-        if line.startswith("Requires-Dist:")
-    ]
+    # Parse only the RFC 822 header block so lines in the embedded README body
+    # (after the first blank line) can never be mistaken for Requires-Dist.
+    headers = email.parser.Parser().parsestr(metadata, headersonly=True)
+    return [value.strip() for value in headers.get_all("Requires-Dist", [])]
+
+
+def _parse_requirement(requirement: str) -> Requirement:
+    try:
+        return Requirement(requirement)
+    except InvalidRequirement as exc:
+        raise SystemExit(f"unparseable Requires-Dist entry: {requirement!r}") from exc
 
 
 def split_requirement(requirement: str) -> tuple[str, str] | None:
     """Return (normalized name, version specifier) for one requirement line.
 
-    Entries scoped to an optional extra (``; extra == 'dev'``) describe that
-    extra, not the runtime dependency set, so they return ``None``.
+    Entries scoped to an optional extra (``; extra == 'dev'``, including
+    compound markers combining an extra with an environment condition) describe
+    that extra, not the runtime dependency set, so they return ``None``.
     """
-    try:
-        parsed = Requirement(requirement)
-    except InvalidRequirement as exc:
-        raise SystemExit(f"unparseable Requires-Dist entry: {requirement!r}") from exc
+    parsed = _parse_requirement(requirement)
     marker = str(parsed.marker) if parsed.marker is not None else ""
-    if re.fullmatch(r'extra == "[^"]+"', marker):
+    if marker and requires_named_extra(marker):
         return None
     return normalize(parsed.name), str(parsed.specifier)
 
@@ -85,12 +105,21 @@ def main() -> int:
 
     locked = locked_versions(Path("uv.lock"))
     requirements = wheel_requires_dist(wheels[0])
-    parsed = [parsed for requirement in requirements if (parsed := split_requirement(requirement))]
     actual: dict[str, list[str]] = {}
-    for name, spec in parsed:
-        actual.setdefault(name, []).append(spec)
-
     problems: list[str] = []
+    for requirement in requirements:
+        entry = split_requirement(requirement)
+        if entry is None:
+            continue
+        parsed = _parse_requirement(requirement)
+        name, spec = entry
+        if parsed.marker is not None:
+            problems.append(
+                f"runtime dependency {name} must not have an environment marker: {requirement!r}"
+            )
+        if parsed.extras:
+            problems.append(f"runtime dependency {name} must not carry extras: {requirement!r}")
+        actual.setdefault(name, []).append(spec)
     unexpected = sorted(set(actual) - set(RUNTIME_DEPS))
     if unexpected:
         problems.append(f"undeclared runtime dependencies in wheel: {', '.join(unexpected)}")

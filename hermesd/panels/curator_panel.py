@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import rich.box
 from rich.console import Group, RenderableType
 from rich.panel import Panel
@@ -12,6 +14,7 @@ from hermesd.panels.formatting import (
     fmt_age_seconds,
     sanitize_terminal_text,
     section_heading,
+    truncate_terminal_text,
 )
 from hermesd.theme import Theme
 
@@ -56,9 +59,10 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
         if cur.llm_error:
             lines.append("  ⚠ error", style=theme.ui_warn)
     if cur.run_claim_live:
-        lines.append("\n  Running: ", style=theme.ui_label)
+        lines.append("\n  Claim held: ", style=theme.ui_label)
+        pid = cur.run_claim_pid if cur.run_claim_pid is not None else "?"
         lines.append(
-            f"pid {cur.run_claim_pid} ({fmt_age_seconds(cur.run_claim_age_seconds)})",
+            f"pid {pid} ({fmt_age_seconds(cur.run_claim_age_seconds)})",
             style=theme.ui_accent,
         )
     _append_hygiene_compact(cur, lines, theme)
@@ -86,7 +90,7 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
         if cur.managed_skill_count:
             sections.append(section_heading("Skill Hygiene", theme))
             sections.append(_hygiene_table(cur, theme))
-            sections.extend(_hygiene_notes(cur, theme))
+            sections.extend(_hygiene_notes(theme))
         return Panel(
             Group(*sections),
             title=f"[{theme.panel_title_style}]{_TITLE}[/]",
@@ -99,10 +103,13 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
     summary = Table(box=None, show_header=False, padding=(0, 2))
     summary.add_column("Key", style=theme.ui_label)
     summary.add_column("Value", style=theme.banner_text)
-    summary.add_row("Run", escape(cur.stamp))
+    summary.add_row("Run", escape(cur.stamp) if cur.stamp else "—")
     if cur.started_at:
         summary.add_row("Started", escape(cur.started_at))
-    summary.add_row("Duration", f"{cur.duration_seconds:.1f}s")
+    summary.add_row(
+        "Duration",
+        f"{cur.duration_seconds:.1f}s" if math.isfinite(cur.duration_seconds) else "—",
+    )
     summary.add_row("Model", escape(cur.model) if cur.model else "—")
     summary.add_row("Provider", escape(cur.provider) if cur.provider else "—")
     summary.add_row("Skills", _delta_label(cur))
@@ -123,7 +130,7 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
     if cur.managed_skill_count:
         sections.append(section_heading("Skill Hygiene", theme))
         sections.append(_hygiene_table(cur, theme))
-        sections.extend(_hygiene_notes(cur, theme))
+        sections.extend(_hygiene_notes(theme))
 
     if cur.tool_call_counts:
         sections.append(section_heading("Tool Calls", theme))
@@ -146,10 +153,8 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
         sections.append(Text(f"  {sanitize_terminal_text(cur.llm_error)}", style=theme.ui_error))
     elif cur.llm_summary:
         sections.append(section_heading("Summary", theme))
-        summary_text = cur.llm_summary[:_SUMMARY_MAX_CHARS]
-        if len(cur.llm_summary) > _SUMMARY_MAX_CHARS:
-            summary_text += "…"
-        sections.append(Text(sanitize_terminal_text(summary_text), style=theme.banner_dim))
+        summary_text = truncate_terminal_text(cur.llm_summary, _SUMMARY_MAX_CHARS, ellipsis="…")
+        sections.append(Text(summary_text, style=theme.banner_dim))
 
     return Panel(
         Group(*sections),
@@ -186,6 +191,8 @@ def _append_hygiene_compact(cur: CuratorRun, lines: Text, theme: Theme) -> None:
     lines.append(_state_counts_label(cur), style=theme.banner_text)
     if cur.pinned_count:
         lines.append(f" · {cur.pinned_count} pinned", style=theme.banner_text)
+    if cur.locked_count:
+        lines.append(f" · {cur.locked_count} locked", style=theme.banner_text)
 
 
 def _hygiene_table(cur: CuratorRun, theme: Theme) -> Table:
@@ -195,6 +202,7 @@ def _hygiene_table(cur: CuratorRun, theme: Theme) -> Table:
     table.add_row("Managed", str(cur.managed_skill_count))
     table.add_row("Patch reuse", _patch_reuse_label(cur))
     table.add_row("Pinned", str(cur.pinned_count))
+    table.add_row("Locked", str(cur.locked_count))
     table.add_row("Thresholds", _threshold_label(cur))
     if cur.skill_windows:
         table.add_row("Windows", _state_counts_label(cur))
@@ -242,11 +250,15 @@ def _window_table(cur: CuratorRun, theme: Theme) -> Table:
     table.add_column("Until stale", style=theme.banner_text, min_width=9)
     table.add_column("Until archive", style=theme.banner_text, min_width=9)
     for window in cur.skill_windows:
-        name = escape(window.name)
+        raw_name = window.name
         if window.pinned:
-            name += " 📌"
+            raw_name += " 📌"
+        if window.locked:
+            raw_name += " 🔒"
+        if window.patch_pending_reuse:
+            raw_name += " (unreused)"
         table.add_row(
-            name,
+            escape(raw_name),
             escape(window.state),
             _activity_label(window.last_activity_age_seconds),
             _days_label(window.days_until_stale),
@@ -265,14 +277,16 @@ def _activity_label(age_seconds: float | None) -> str:
 
 
 def _days_label(days: float | None) -> str:
-    if days is None:
+    if days is None or not math.isfinite(days):
         return "—"
     if days <= 0:
         return "due"
+    if days < 1.0:
+        return "<1d"
     return f"{days:.0f}d"
 
 
-def _hygiene_notes(cur: CuratorRun, theme: Theme) -> list[RenderableType]:
+def _hygiene_notes(theme: Theme) -> list[RenderableType]:
     note = Text(
         "\n  Windows run from each skill's last use, view or patch — created_at is"
         " excluded upstream, so a never-used skill shows no window.\n",
@@ -299,6 +313,7 @@ def _scheduler_table(cur: CuratorRun, theme: Theme) -> Table:
         "Last Duration",
         f"{cur.last_run_duration_seconds:.1f}s"
         if cur.last_run_duration_seconds is not None
+        and math.isfinite(cur.last_run_duration_seconds)
         else "—",
     )
     return table
@@ -332,9 +347,9 @@ def _activity_sections(cur: CuratorRun, theme: Theme) -> list[RenderableType]:
 
 
 def _run_claim_label(cur: CuratorRun) -> str:
-    """skills/.locks/curator-run: live only while its pid runs and it is < 1h old."""
+    """Show whether the recorded claim currently blocks takeover."""
     if not cur.run_claim_present:
         return "none"
     pid = str(cur.run_claim_pid) if cur.run_claim_pid is not None else "?"
-    verdict = "live" if cur.run_claim_live else "stale"
+    verdict = "held" if cur.run_claim_live else "stale"
     return f"{verdict} — pid {pid}, {fmt_age_seconds(cur.run_claim_age_seconds)} old"

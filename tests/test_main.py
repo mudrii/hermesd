@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
@@ -226,6 +227,96 @@ def test_main_snapshot_file_writes_output(populated_hermes_home: Path, tmp_path:
     assert "Memory" in text
 
 
+def test_main_snapshot_file_binds_writes_to_an_allowed_parent_alias(
+    populated_hermes_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    output_dir = tmp_path / "exports"
+    output_dir.mkdir()
+    alias = tmp_path / "export-alias"
+    alias.symlink_to(output_dir, target_is_directory=True)
+    opened_parents = []
+    replaced_parents = []
+    original_open = os.open
+    original_replace = os.replace
+
+    def record_open(path, flags, mode=0o777, *, dir_fd=None):
+        if flags & os.O_CREAT:
+            metadata = os.fstat(dir_fd) if dir_fd is not None else None
+            opened_parents.append((Path(path), dir_fd, metadata))
+        return original_open(path, flags, mode, dir_fd=dir_fd)
+
+    def record_replace(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+        if Path(dst).name == "snapshot.txt":
+            replaced_parents.append((Path(src), src_dir_fd, dst_dir_fd))
+        return original_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr(os, "open", record_open)
+    monkeypatch.setattr(os, "replace", record_replace)
+
+    main(
+        [
+            "--hermes-home",
+            str(populated_hermes_home),
+            "--snapshot-file",
+            str(alias / "snapshot.txt"),
+            "--no-color",
+        ]
+    )
+
+    assert "Gateway & Platforms" in (output_dir / "snapshot.txt").read_text()
+    assert len(replaced_parents) == 1
+    temp_path, source_parent, destination_parent = replaced_parents[0]
+    [written] = [entry for entry in opened_parents if entry[0] == temp_path]
+    _, opened_parent_fd, parent = written
+    assert parent is not None and os.path.samestat(parent, output_dir.stat())
+    assert opened_parent_fd == source_parent == destination_parent
+
+
+def test_main_snapshot_file_accepts_a_max_length_filename(
+    populated_hermes_home: Path, tmp_path: Path
+):
+    output_dir = tmp_path / "exports"
+    output_dir.mkdir()
+    output_path = output_dir / ("s" * os.pathconf(output_dir, "PC_NAME_MAX"))
+
+    main(
+        [
+            "--hermes-home",
+            str(populated_hermes_home),
+            "--snapshot-file",
+            str(output_path),
+            "--no-color",
+        ]
+    )
+
+    assert "Gateway & Platforms" in output_path.read_text()
+    assert list(output_dir.iterdir()) == [output_path]
+
+
+def test_main_snapshot_file_accepts_a_search_only_ancestor(
+    populated_hermes_home: Path, tmp_path: Path
+):
+    ancestor = tmp_path / "search-only"
+    output_path = ancestor / "exports" / "snapshot.txt"
+    output_path.parent.mkdir(parents=True)
+    ancestor.chmod(0o100)
+    try:
+        if os.access(ancestor, os.R_OK):
+            pytest.skip("test requires enforced directory read permissions")
+        main(
+            [
+                "--hermes-home",
+                str(populated_hermes_home),
+                "--snapshot-file",
+                str(output_path),
+                "--no-color",
+            ]
+        )
+        assert "Gateway & Platforms" in output_path.read_text()
+    finally:
+        ancestor.chmod(0o700)
+
+
 def test_main_rejects_snapshot_file_under_hermes_home(populated_hermes_home: Path):
     output_path = populated_hermes_home / "snapshot.txt"
 
@@ -343,28 +434,40 @@ def test_main_snapshot_file_replaces_existing_file(populated_hermes_home: Path, 
 
 
 @pytest.mark.parametrize("error_type", [OSError, KeyboardInterrupt])
-def test_snapshot_partial_write_removes_temporary_file(tmp_path: Path, monkeypatch, error_type):
+@pytest.mark.parametrize("phase", ["wrapper", "write"])
+def test_snapshot_partial_write_removes_temporary_file(
+    tmp_path: Path, monkeypatch, error_type, phase
+):
     from hermesd import __main__ as main_module
 
     destination = tmp_path / "snapshot.txt"
     destination.write_text("previous")
-    original = main_module.tempfile.NamedTemporaryFile
+    original = os.fdopen
+    opened = []
 
-    def interrupted_file(*args, **kwargs):
-        handle = original(*args, **kwargs)
+    def interrupted_file(fd, *args, **kwargs):
+        opened.append(fd)
+        if phase == "wrapper":
+            raise error_type("synthetic text wrapper failure")
+        handle = original(fd, *args, **kwargs)
+        original_write = handle.write
 
         def fail_write(text):
-            handle.file.write(text[:5])
+            original_write(text[:5])
             raise error_type("synthetic interrupted write")
 
         handle.write = fail_write
         return handle
 
-    monkeypatch.setattr(main_module.tempfile, "NamedTemporaryFile", interrupted_file)
+    monkeypatch.setattr(os, "fdopen", interrupted_file)
     with pytest.raises(error_type):
         main_module._write_snapshot_file(destination, "synthetic snapshot")
     assert destination.read_text() == "previous"
     assert list(tmp_path.iterdir()) == [destination]
+    assert len(opened) == 1
+    with pytest.raises(OSError) as exc:
+        os.fstat(opened[0])
+    assert exc.value.errno == errno.EBADF
 
 
 def test_main_snapshot_file_write_failure_leaves_no_partial_output(
@@ -374,8 +477,9 @@ def test_main_snapshot_file_write_failure_leaves_no_partial_output(
 ):
     output_path = tmp_path / "snapshot.txt"
     output_path.write_text("previous contents")
+    before = set(tmp_path.iterdir())
 
-    def fail_replace(src, dst):
+    def fail_replace(src, dst, **kwargs):
         raise OSError("disk full")
 
     monkeypatch.setattr(os, "replace", fail_replace)
@@ -392,8 +496,7 @@ def test_main_snapshot_file_write_failure_leaves_no_partial_output(
         )
 
     assert output_path.read_text() == "previous contents"
-    leftovers = [p for p in tmp_path.iterdir() if p.name.startswith(f".{output_path.name}.")]
-    assert leftovers == []
+    assert set(tmp_path.iterdir()) == before
 
 
 def test_main_closes_snapshot_app_when_file_write_fails(
@@ -407,7 +510,7 @@ def test_main_closes_snapshot_app_when_file_write_fails(
 
     class FakeApp:
         def __init__(self, **kwargs):
-            pass
+            self.root_home = kwargs["hermes_home"].resolve()
 
         def render_snapshot_text(self, panel_num=None):
             return "snapshot"
@@ -416,11 +519,11 @@ def test_main_closes_snapshot_app_when_file_write_fails(
             nonlocal closed
             closed = True
 
-    def fail_named_temporary_file(*args, **kwargs):
+    def fail_snapshot_write(*args, **kwargs):
         raise OSError("disk full")
 
     monkeypatch.setattr("hermesd.app.DashboardApp", FakeApp)
-    monkeypatch.setattr("hermesd.__main__.tempfile.NamedTemporaryFile", fail_named_temporary_file)
+    monkeypatch.setattr(main_module, "_write_snapshot_file", fail_snapshot_write)
 
     with pytest.raises(OSError, match="disk full"):
         main_module.main(
@@ -825,7 +928,7 @@ def test_main_snapshot_json_includes_visibility_state(populated_hermes_home: Pat
                 "pid": 12345,
                 "gateway_state": "running",
                 "active_agents": 0,
-                "platforms": {"raft": {"state": "connected"}},
+                "platforms": {"relay": {"state": "connected"}},
             }
         )
     )
@@ -857,6 +960,7 @@ def test_main_snapshot_json_includes_visibility_state(populated_hermes_home: Pat
     )
     kanban_db = populated_hermes_home / "kanban" / "boards" / "alpha" / "kanban.db"
     kanban_db.parent.mkdir(parents=True)
+    kanban_db.with_name("board.json").write_text("{}")
     conn = sqlite3.connect(str(kanban_db))
     create_kanban_db_tables(conn)
     conn.execute("ALTER TABLE tasks ADD COLUMN block_kind TEXT")
@@ -1130,7 +1234,7 @@ def test_main_rechecks_snapshot_path_after_render(
 
     class FakeApp:
         def __init__(self, **kwargs):
-            pass
+            self.root_home = kwargs["hermes_home"].resolve()
 
         def render_snapshot_text(self, panel_num=None):
             tunnel.rmdir()
@@ -1248,3 +1352,134 @@ def test_snapshot_file_guard_matches_home_by_identity(tmp_path: Path):
 
 def test_snapshot_file_guard_missing_home_is_not_a_match(tmp_path: Path):
     assert _snapshot_file_inside_hermes_home(tmp_path / "out.txt", tmp_path / "gone") is False
+
+
+def test_main_rejects_symlinked_snapshot_file_outside_hermes_home(
+    populated_hermes_home: Path,
+    tmp_path: Path,
+    capsys,
+):
+    """A symlinked --snapshot-file outside ~/.hermes must be refused without overwriting target."""
+    victim = tmp_path / "victim.txt"
+    victim.write_text("original-content", encoding="utf-8")
+    link = tmp_path / "snapshot.link"
+    link.symlink_to(victim)
+
+    with pytest.raises(SystemExit) as exc_info:
+        main(
+            [
+                "--hermes-home",
+                str(populated_hermes_home),
+                "--snapshot-file",
+                str(link),
+                "--no-color",
+            ]
+        )
+
+    assert exc_info.value.code == 1
+    assert "must not be a symlink" in capsys.readouterr().err
+    assert victim.read_text(encoding="utf-8") == "original-content"
+
+
+def test_write_snapshot_file_always_uses_utf8(tmp_path: Path):
+    from hermesd.__main__ import _write_snapshot_file
+
+    target = tmp_path / "utf8.txt"
+    _write_snapshot_file(target, "caduceus \u2695 status")
+    assert target.read_text(encoding="utf-8") == "caduceus \u2695 status"
+
+
+def _open_fd_count() -> int:
+    return len(os.listdir("/dev/fd"))
+
+
+def test_open_snapshot_parent_rejects_parent_resolving_under_protected_home(
+    populated_hermes_home: Path, tmp_path: Path
+):
+    """A parent that reaches hermes home through a symlink is refused after resolution."""
+    from hermesd.__main__ import _open_snapshot_parent
+
+    tunnel = tmp_path / "tunnel"
+    tunnel.symlink_to(populated_hermes_home, target_is_directory=True)
+
+    with pytest.raises(PermissionError, match="must not write under hermes home"):
+        _open_snapshot_parent(tunnel / "nested", (populated_hermes_home,))
+
+    assert not (populated_hermes_home / "nested").exists()
+
+
+def test_open_snapshot_parent_rejects_walk_landing_on_protected_inode(
+    populated_hermes_home: Path, tmp_path: Path, monkeypatch
+):
+    """The fd walk's inode check catches a spelling the path-prefix check cannot see."""
+    from hermesd.__main__ import _open_snapshot_parent
+
+    root = tmp_path.resolve()
+    home = populated_hermes_home.resolve()
+    (root / "sibling").mkdir()
+    # Leave the path unresolved so `sibling/..` survives to the fd walk.
+    monkeypatch.setattr("hermesd.collect.common._resolve_path_or_oserror", lambda path: path)
+    sneaky = root / "sibling" / ".." / home.name
+    assert not sneaky.is_relative_to(home)
+    before = _open_fd_count()
+
+    with pytest.raises(PermissionError, match="must not write under hermes home"):
+        _open_snapshot_parent(sneaky, (home,))
+
+    assert _open_fd_count() == before
+
+
+def test_write_snapshot_file_refuses_symlinked_output(tmp_path: Path):
+    from hermesd.__main__ import _write_snapshot_file
+
+    target = tmp_path / "target.txt"
+    target.write_text("original")
+    output_path = tmp_path / "snapshot.txt"
+    output_path.symlink_to(target)
+
+    with pytest.raises(OSError, match="must not be a symlink"):
+        _write_snapshot_file(output_path, "snapshot")
+
+    assert target.read_text() == "original"
+    assert output_path.is_symlink()
+    assert not list(tmp_path.glob(".hermesd-snapshot-*"))
+
+
+def test_main_refuses_snapshot_file_that_becomes_a_symlink_during_render(
+    populated_hermes_home: Path, tmp_path: Path, monkeypatch, capsys
+):
+    """The output path is re-checked after the (slow) render, before writing."""
+    target = tmp_path / "target.txt"
+    target.write_text("original")
+    output_path = tmp_path / "snapshot.txt"
+    closed = False
+
+    class FakeApp:
+        def __init__(self, **kwargs):
+            self.root_home = kwargs["hermes_home"].resolve()
+
+        def render_snapshot_text(self, panel_num=None):
+            output_path.symlink_to(target)
+            return "snapshot"
+
+        def close(self):
+            nonlocal closed
+            closed = True
+
+    monkeypatch.setattr("hermesd.app.DashboardApp", FakeApp)
+
+    with pytest.raises(SystemExit) as exc:
+        main(
+            [
+                "--hermes-home",
+                str(populated_hermes_home),
+                "--snapshot-file",
+                str(output_path),
+                "--no-color",
+            ]
+        )
+
+    assert exc.value.code == 1
+    assert "--snapshot-file must not be a symlink" in capsys.readouterr().err
+    assert target.read_text() == "original"
+    assert closed is True

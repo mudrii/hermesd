@@ -48,7 +48,10 @@ def _wait_for_output(output: bytearray, needle: bytes, proc: subprocess.Popen, t
     return False
 
 
-def test_tui_pty_session_quits_cleanly_and_never_writes_to_hermes_home(tmp_path: Path):
+@pytest.mark.parametrize("color_args", [(), ("--no-color",)], ids=["default", "no-color"])
+def test_tui_pty_session_quits_cleanly_and_never_writes_to_hermes_home(
+    tmp_path: Path, color_args: tuple[str, ...]
+):
     home = _build_minimal_home(tmp_path)
     before = _manifest(home)
 
@@ -74,6 +77,7 @@ def test_tui_pty_session_quits_cleanly_and_never_writes_to_hermes_home(tmp_path:
             str(home),
             "--refresh-rate",
             "1",
+            *color_args,
         ],
         stdin=slave,
         stdout=slave,

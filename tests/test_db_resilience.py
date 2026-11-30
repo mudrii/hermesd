@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import sqlite3
 import stat
+from contextlib import closing
 
 import pytest
 
+from hermesd.collect.sqlite_util import _connect_readonly_sqlite
 from hermesd.collector import Collector
 from hermesd.db import _RECONNECT_ERROR_THRESHOLD, HermesDB
 from tests.conftest import (
@@ -100,6 +102,48 @@ def test_exclusive_writer_lock_never_blanks_cached_sessions(tmp_path):
     assert db.read_sessions() == sessions
     assert db.last_read_sessions_stale is False
     db.close()
+
+
+@pytest.mark.parametrize(("journal_mode", "synchronous"), [("DELETE", "FULL"), ("PERSIST", "OFF")])
+def test_rollback_database_never_shows_uncommitted_pages(tmp_path, journal_mode, synchronous):
+    """Given a writer spilling rollback-journal changes, readers only see committed data."""
+    db_path = tmp_path / "state.db"
+    with closing(sqlite3.connect(db_path)) as writer:
+        writer.execute(f"PRAGMA journal_mode={journal_mode}")
+        writer.execute(f"PRAGMA synchronous={synchronous}")
+        writer.executescript("""
+            PRAGMA cache_size=2;
+            PRAGMA cache_spill=ON;
+            CREATE TABLE sessions (id TEXT, started_at INTEGER, title TEXT);
+        """)
+        writer.executemany(
+            "INSERT INTO sessions VALUES (?, 1, 'committed')",
+            [("x" * 950 + str(index),) for index in range(200)],
+        )
+        writer.commit()
+
+        with closing(HermesDB(db_path)) as reader:
+            assert {row["title"] for row in reader.read_sessions()} == {"committed"}
+            writer.execute("UPDATE sessions SET title = 'new-title'")
+            assert (tmp_path / "state.db-journal").exists()
+
+            assert {row["title"] for row in reader.read_sessions()} == {"committed"}
+            assert reader.last_read_sessions_stale
+            with (
+                pytest.raises(OSError, match="rollback journal is active"),
+                _connect_readonly_sqlite(db_path) as conn,
+            ):
+                conn.execute("SELECT DISTINCT title FROM sessions").fetchall()
+
+            writer.commit()
+            for _ in range(4):
+                sessions = reader.read_sessions()
+            assert {row["title"] for row in sessions} == {"new-title"}
+            assert not reader.last_read_sessions_stale
+            expected_files = ["state.db"]
+            if journal_mode == "PERSIST":
+                expected_files.append("state.db-journal")
+            assert sorted(path.name for path in tmp_path.iterdir()) == expected_files
 
 
 @pytest.mark.parametrize(

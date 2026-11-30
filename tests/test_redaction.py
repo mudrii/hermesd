@@ -1,13 +1,19 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
+
 import pytest
 
 from hermesd.collect.redaction import (
     _redact_bare_credentials,
+    _redact_command_string,
     _redact_malformed_url,
+    _redact_secret_args,
     _redact_secret_structure,
     _redact_secret_text,
     _redact_secret_url,
+    _safe_exception_text,
 )
 
 
@@ -114,3 +120,129 @@ def test_malformed_url_keeps_non_secret_query_pair() -> None:
 )
 def test_bearer_value_under_secret_key_leaves_no_stray_bracket(text: str, expected: str) -> None:
     assert _redact_secret_text(text) == expected
+
+
+def test_secret_text_value_regex_is_linear_on_long_whitespace_runs() -> None:
+    import time
+
+    payload_text = "token=a" + (" " * 8000) + "x"
+    payload_url = "token=a" + (" " * 8000) + "https://example.invalid/ok"
+
+    start = time.perf_counter()
+    out_text = _redact_secret_text(payload_text)
+    out_url = _redact_secret_text(payload_url)
+    elapsed = time.perf_counter() - start
+
+    assert out_text == "token=[REDACTED]"
+    assert out_url == "token=[REDACTED]" + (" " * 8000) + "https://example.invalid/ok"
+    assert elapsed < 0.25
+
+
+def test_redacted_prefix_does_not_short_circuit_compound_secret_value() -> None:
+    redacted = _redact_secret_text("auth=sk-abcdef123456:my_real_secret_key")
+    assert redacted == "auth=[REDACTED]"
+    assert "my_real_secret_key" not in redacted
+
+
+@pytest.mark.parametrize(
+    ("text", "secret"),
+    [
+        ("https://app.example/cb?foo=1#access_token=mysecretvalue", "mysecretvalue"),
+        ("fetching https://proxy.local/?target=https://admin:hunter2@internal/api", "hunter2"),
+        (
+            "fetching https://proxy.local/?target=https%3A%2F%2Fadmin%3Ahunter2%40internal%2Fapi",
+            "hunter2",
+        ),
+        ("https://[::1/bot123456:SECRET_TOKEN/getMe", "SECRET_TOKEN"),
+        ("https://[::1/cb#access_token=FRAGSECRET", "FRAGSECRET"),
+        ("err https://user:pass,with,comma@host/api", "pass,with,comma"),
+    ],
+)
+def test_redact_secret_text_closes_url_fragment_nested_and_comma_bypasses(
+    text: str, secret: str
+) -> None:
+    redacted = _redact_secret_text(text)
+    assert secret not in redacted
+    assert "[REDACTED]" in redacted
+
+
+@pytest.mark.parametrize(
+    ("argv", "secret"),
+    [
+        (["bash", "-c", "FOO=1; OPENAI_API_KEY=sk-1234567890abcdef python app.py"], "1234567890"),
+        (
+            [
+                "bash",
+                "-c",
+                "echo hi; curl -H 'Authorization: Bearer mysecret12345' https://user:pass@api.example.com",
+            ],
+            "mysecret12345",
+        ),
+        (["curl", "-HAuthorization: Bearer mysecret12345", "https://example.com"], "mysecret12345"),
+        (["mysql", "-pSuperSecret123", "mydb"], "SuperSecret123"),
+        (["curl", "-u", "admin:hunter2", "https://example.com"], "hunter2"),
+        (["curl", "-uadmin:hunter2", "https://example.com"], "hunter2"),
+        (["npx", "-y", "srv", "ghp_1234567890abcdef123456"], "1234567890abcdef"),
+    ],
+)
+def test_redact_secret_args_closes_shell_and_attached_flag_bypasses(
+    argv: list[str], secret: str
+) -> None:
+    redacted = " ".join(_redact_secret_args(argv))
+    assert secret not in redacted
+    assert "[REDACTED]" in redacted
+
+
+def test_redact_secret_args_preserves_numeric_attached_port_flag() -> None:
+    assert _redact_secret_args(["ssh", "-p2222", "host"]) == ["ssh", "-p2222", "host"]
+
+
+def test_redact_command_string_scrubs_inline_shell_secrets() -> None:
+    cmd = "bash -c 'curl -H \"Authorization: Bearer tok999\" https://u:pw@api.example/v1'"
+    redacted = _redact_command_string(cmd)
+    assert "tok999" not in redacted
+    assert "pw" not in redacted
+
+
+@pytest.mark.parametrize(
+    ("token", "leak"),
+    [
+        ("xapp-1-A0123456789-abcdefghijkl", "abcdefghijkl"),
+        ("AIzaSyD1234567890abcdefghijklmnopqrstuv", "1234567890abcdef"),
+        ("AKIAIOSFODNN7EXAMPLE", "IOSFODNN7EXAMPLE"),
+        ("ASIAIOSFODNN7EXAMPLE", "IOSFODNN7EXAMPLE"),
+        ("gsk_1234567890abcdefghijklmno", "1234567890abcdef"),
+        ("hf_1234567890abcdefghijklmno", "1234567890abcdef"),
+        ("glpat-1234567890abcdef", "1234567890abcdef"),
+        ("123456789:AAHfakeTOKENabcdefghijklm", "AAHfakeTOKEN"),
+    ],
+)
+def test_redact_bare_credentials_covers_common_provider_prefixes(token: str, leak: str) -> None:
+    redacted = _redact_secret_text(f"leaked {token} here")
+    assert leak not in redacted
+    assert "[REDACTED]" in redacted
+
+
+def test_redacts_repeated_secret_text_without_fingerprinting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected_fingerprint(*args: object, **kwargs: object) -> bytes:
+        pytest.fail("secret text was passed to a fingerprinting function")
+
+    monkeypatch.setattr(hashlib, "blake2b", unexpected_fingerprint)
+    monkeypatch.setattr(hmac, "digest", unexpected_fingerprint)
+
+    for value in ("fixture-first", "fixture-second", "fixture-first"):
+        assert _redact_secret_text(f"password={value}") == "password=[REDACTED]"
+
+
+def test_redacts_credentials_at_the_end_of_long_text() -> None:
+    text = "x" * 4097 + " token=fixture-end"
+    assert _redact_secret_text(text).endswith(" token=[REDACTED]")
+
+
+def test_safe_exception_text_bounds_and_redacts_huge_exception() -> None:
+    exc = RuntimeError("token=a" + (" " * 10000) + "x")
+    rendered = _safe_exception_text(exc)
+    assert rendered.startswith("RuntimeError: token=[REDACTED]")
+    assert len(rendered) <= 220

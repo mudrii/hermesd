@@ -274,19 +274,24 @@ def test_gateway_panel_detail_updates_behind_warns():
     assert "hermes update" in text
 
 
-def test_gateway_panel_detail_stopped_up_to_date():
+@pytest.mark.parametrize(
+    ("check_status", "label"),
+    [("current", "(up to date)"), ("unknown", "(update check unknown)")],
+)
+def test_gateway_panel_detail_stopped_update_evidence(check_status, label):
     state = DashboardState(
         gateway=GatewayState(
             running=False,
             state="stopped",
             hermes_version="1.2.3",
             updates_behind=0,
+            update_check_status=check_status,
         ),
     )
     panel = render_panel(1, state, Theme(), detail=True)
     text = render_to_str(panel, width=80)
     assert "Stopped" in text
-    assert "(up to date)" in text
+    assert label in text
 
 
 def test_render_panel_invalid_number():
@@ -837,7 +842,7 @@ def test_operations_panel_detail_shows_response_store():
     assert "Response Store" in text
     assert "2 conversations" in text
     assert "3 responses" in text
-    assert "20.5K" in text
+    assert "20.0 KB" in text
     assert "No operations artifacts found" not in text
 
 
@@ -1002,9 +1007,9 @@ def test_operations_panel_detail_size_and_age_labels():
     )
     panel = render_panel(12, state, Theme(), detail=True)
     text = render_to_str(panel, width=80, no_color=True)
-    assert "2.5M" in text
-    assert "500" in text
-    assert "1.2K" in text
+    assert "2.4 MB" in text
+    assert "500 B" in text
+    assert "1.2 KB" in text
     assert re.search(r"\b\d+s\b", text)
     assert "5m" in text
     assert "2h" in text

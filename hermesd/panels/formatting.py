@@ -3,28 +3,48 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Generic, TypeVar
 
+from rich.console import Console, ConsoleOptions, RenderResult
 from rich.markup import escape
 from rich.text import Text
 
 from hermesd.theme import Theme
 
 # Strips terminal escape sequences AND their payloads, plus raw control codes:
-# OSC/DCS/SOS/PM/APC (payload terminated by BEL or ST, or unterminated at end
-# of the single-line inputs we sanitize), CSI (ESC [ and C1), any remaining
+# OSC/DCS/SOS/PM/APC (payload terminated by BEL, 7-bit ST, or C1 ST, stopping at
+# newline so a broken escape on line 1 never deletes subsequent lines), C1
+# introducers, CSI (ESC [ and C1), 3+ byte nF/charset sequences, any remaining
 # ESC + one byte, and leftover C0 (except \t \n) / C1 control characters.
 _ANSI_STRIP_PATTERN = re.compile(
-    r"\x1b[\]P_X^][^\x07\x1b]*(?:\x07|\x1b\\)"  # OSC/DCS/SOS/PM/APC, terminated
-    r"|\x1b[\]P_X^][^\x07\x1b]*$"  # same, unterminated at end of line
+    r"\x1b[\]P_X^][^\x07\x1b\x9c\n]*(?:\x07|\x1b\\|\x9c)?"  # OSC/DCS/SOS/PM/APC
+    r"|[\x9d\x90\x98\x9e\x9f][^\x07\x1b\x9c\n]*(?:\x07|\x1b\\|\x9c)?"  # C1 string sequences
     r"|\x1b\[[0-?]*[ -/]*[@-~]"  # CSI sequences
     r"|\x9b[0-?]*[ -/]*[@-~]"  # C1 CSI
-    r"|\x1b."  # any remaining ESC + one byte (charset selects, stray ST, ...)
+    r"|\x1b[ -/]+[@-~]"  # nF / charset-select sequences (e.g. ESC ( B)
+    r"|\x1b."  # any remaining ESC + one byte
     r"|[\x00-\x08\x0b-\x1f\x7f\x80-\x9f]"  # leftover C0 (keep \t \n) and C1 controls
 )
 
 T = TypeVar("T")
+
+
+@dataclass(frozen=True, slots=True)
+class CompactPanelBody:
+    full: Text
+    short: Text
+    summary: Text
+    full_height: int
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        if not self.short or options.height is None or options.height >= self.full_height:
+            yield self.full
+        elif self.short.cell_len <= options.max_width:
+            yield self.short
+        else:
+            yield self.summary
 
 
 class IdentityMemo(Generic[T]):
@@ -50,7 +70,7 @@ class IdentityMemo(Generic[T]):
 
 def _same_key(cached: tuple[object, ...], key: tuple[object, ...]) -> bool:
     return len(cached) == len(key) and all(
-        old is new or (isinstance(old, str) and old == new)
+        old is new or (type(old) is type(new) and isinstance(old, (str, int)) and old == new)
         for old, new in zip(cached, key, strict=True)
     )
 
@@ -94,6 +114,37 @@ def sanitize_terminal_text(value: str) -> str:
     return _ANSI_STRIP_PATTERN.sub("", value)
 
 
+def sanitize_single_line_text(value: str) -> str:
+    """Sanitize terminal controls and collapse line breaks/tabs to spaces."""
+    if not value:
+        return value
+    return " ".join(sanitize_terminal_text(value).split())
+
+
+def truncate_terminal_text(value: str, limit: int, *, ellipsis: str = "") -> str:
+    """Sanitize terminal controls BEFORE slicing to ``limit`` chars.
+
+    Slicing untrusted text before sanitization can split an ANSI/OSC escape
+    sequence across the cut boundary, leaving raw payload bytes behind.
+    """
+    cleaned = sanitize_terminal_text(value)
+    if limit <= 0:
+        return ""
+    if len(cleaned) <= limit:
+        return cleaned
+    if ellipsis and limit > len(ellipsis):
+        return f"{cleaned[: limit - len(ellipsis)]}{ellipsis}"
+    return cleaned[:limit]
+
+
+def tail_terminal_text(value: str, limit: int) -> str:
+    """Sanitize terminal controls BEFORE taking the trailing ``limit`` chars."""
+    cleaned = sanitize_terminal_text(value)
+    if limit <= 0:
+        return ""
+    return cleaned[-limit:]
+
+
 def escape_terminal_text(value: str) -> str:
     """Strip terminal controls, then escape Rich markup in a string cell."""
     return escape(sanitize_terminal_text(value))
@@ -125,9 +176,12 @@ def fmt_bytes(size_bytes: int) -> str:
     value = float(size_bytes)
     for unit in ("KB", "MB", "GB"):
         value /= 1024
-        if value < 1024:
+        if value < 1023.95:
             return f"{value:.1f} {unit}"
-    return f"{value / 1024:.1f} TB"
+    value /= 1024
+    if value >= 1023.95:
+        return ">=1024 TB"
+    return f"{value:.1f} TB"
 
 
 def section_heading(label: str, theme: Theme, *, leading_blank: bool = True) -> Text:
@@ -137,6 +191,10 @@ def section_heading(label: str, theme: Theme, *, leading_blank: bool = True) -> 
 
 
 def fmt_usd(value: float) -> str:
+    if not math.isfinite(value):
+        return "—"
+    if abs(value) < 0.005:
+        return "$0.00"
     if value < 0:
         return f"-${abs(value):.2f}"
     return f"${value:.2f}"
@@ -146,7 +204,7 @@ def fmt_iso_timestamp(value: str | None) -> str:
     if not value:
         return "—"
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value)
     except ValueError:
         return value
     return parsed.strftime("%Y-%m-%d %H:%M:%S")

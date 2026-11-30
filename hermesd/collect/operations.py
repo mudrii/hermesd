@@ -8,31 +8,41 @@ import functools
 import json
 import math
 import os
+import re
 import shlex
 import sqlite3
-from collections.abc import Callable, Mapping
-from itertools import islice
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from itertools import chain, islice
 from pathlib import Path
 from typing import Any, NamedTuple
 
 from hermesd.collect.common import (
+    _JSON_COLUMN_MAX_BYTES,
     _MAX_TEXT_READ_BYTES,
     _age_seconds,
     _as_dict,
     _as_list,
+    _bounded_directory_paths,
     _coerce_bool,
     _coerce_float,
     _coerce_int,
+    _coerce_pid,
     _excerpt,
     _exists_strict,
+    _file_signature,
     _file_size,
+    _FileSignature,
     _iso_to_epoch,
     _json_object_capped,
     _mtime,
+    _open_regular_file,
+    _optional_epoch,
     _optional_int,
     _path_resolves_under,
     _read_tail_text,
     _read_text_capped,
+    _read_text_capped_strict,
     _safe_capped_file,
     _safe_child_path,
     _safe_mtime,
@@ -42,10 +52,13 @@ from hermesd.collect.redaction import _redact_command_string, _redact_secret_tex
 from hermesd.collect.sqlite_util import (
     _count_rows,
     _query_rows,
+    _select_columns,
+    _table_columns,
     _table_count,
     _table_count_or_zero,
     _table_exists,
 )
+from hermesd.collect.system import _fingerprint_start_epoch, _worker_identity
 from hermesd.models import (
     CHECKPOINT_PRUNE_INTERVAL_SECONDS,
     CacheDirUsage,
@@ -65,6 +78,7 @@ from hermesd.models import (
     StateSnapshotSummary,
     VerificationEventSummary,
     VerificationRootSummary,
+    WorkerIdentity,
 )
 from hermesd.paths import HermesPaths
 
@@ -98,13 +112,15 @@ def _read_verification_events(conn: sqlite3.Connection) -> list[VerificationEven
             created_at=str(row.get("created_at") or ""),
             session_id=str(row.get("session_id") or ""),
             root=str(row.get("root") or ""),
-            command=str(row.get("command") or ""),
-            canonical_command=str(row.get("canonical_command") or ""),
+            command=_redact_command_string(str(row.get("command") or "")[:4096])[:400],
+            canonical_command=_redact_command_string(
+                str(row.get("canonical_command") or "")[:4096]
+            )[:400],
             kind=str(row.get("kind") or ""),
             scope=str(row.get("scope") or ""),
             status=str(row.get("status") or ""),
             exit_code=_coerce_int(row.get("exit_code")),
-            output_summary=str(row.get("output_summary") or ""),
+            output_summary=_redact_secret_text(str(row.get("output_summary") or "")[:4096])[:1000],
         )
         for row in rows
     ]
@@ -133,7 +149,9 @@ def _read_verification_roots(conn: sqlite3.Connection) -> list[VerificationRootS
 
 
 def _verification_failed_count(conn: sqlite3.Connection) -> int:
-    cur = conn.execute("SELECT COUNT(*) FROM verification_events WHERE status != 'passed'")
+    cur = conn.execute(
+        "SELECT COUNT(*) FROM verification_events WHERE COALESCE(status, '') != 'passed'"
+    )
     row = cur.fetchone()
     return int(row[0] or 0) if row is not None else 0
 
@@ -169,6 +187,10 @@ _STATE_META_MAINTENANCE_KEYS = (
     "last_auto_archive",
     "db_file_generation",
     "fts_storage_version",
+    "fts_stale",
+    "fts_rebuild_progress",
+    "fts_rebuild_high_water",
+    "fts_rebuild_deferral",
 )
 
 
@@ -185,6 +207,15 @@ class StateDbRead(NamedTuple):
     delegation_counts: dict[str, int]
     meta: dict[str, str]
     schema_version: int
+    fts_trash_count: int = 0
+
+
+def _read_fts_trash_count(conn: sqlite3.Connection) -> int:
+    """Count leftover ``fts_v22_trash_*`` tables in ``state.db``."""
+    row = conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name LIKE 'fts_v22_trash_%'"
+    ).fetchone()
+    return int(row[0] or 0) if row is not None else 0
 
 
 def _read_state_db(conn: sqlite3.Connection) -> StateDbRead:
@@ -194,7 +225,20 @@ def _read_state_db(conn: sqlite3.Connection) -> StateDbRead:
         delegation_counts=_delegation_counts(conn),
         meta=_state_meta_entries(conn),
         schema_version=_read_schema_version(conn),
+        fts_trash_count=_read_fts_trash_count(conn),
     )
+
+
+def _parse_optional_nonneg_int(raw: str | None) -> int | None:
+    """Parse an integer metadata value, returning None on absent/empty/non-integer text."""
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if not stripped or not stripped.isascii() or not stripped.isdigit():
+        return None
+    if len(stripped) > 18:
+        return None
+    return int(stripped)
 
 
 def _state_db_update(
@@ -202,16 +246,42 @@ def _state_db_update(
     *,
     now: float,
     pid_exists: Callable[[int], bool],
+    process_start_times: Callable[[Sequence[int]], Mapping[int, float]],
 ) -> dict[str, Any]:
     """Turn a cached state.db read into a fresh OperationsState update."""
+    owner_pids = {_coerce_pid(row.get("owner_pid")) for row in read.delegation_rows}
+    live_owner_pids = {pid for pid in owner_pids if pid and pid_exists(pid)}
+    fingerprinted_pids = sorted(
+        {
+            pid
+            for row in read.delegation_rows
+            if isinstance(started := row.get("owner_started_at"), int)
+            and started > 0
+            and (pid := _coerce_pid(row.get("owner_pid"))) in live_owner_pids
+        }
+    )
+    observed = process_start_times(fingerprinted_pids) if fingerprinted_pids else {}
     update: dict[str, Any] = dict(read.goal_update)
     update.update(read.delegation_counts)
     update["delegations"] = [
-        _delegation_from_row(row, now, pid_exists) for row in read.delegation_rows
+        _delegation_from_row(row, now, live_owner_pids.__contains__, observed)
+        for row in read.delegation_rows
     ]
     update["state_db_schema_version"] = read.schema_version
     update["state_db_file_generation"] = read.meta.get("db_file_generation", "")
     update["state_db_fts_storage_version"] = read.meta.get("fts_storage_version", "")
+    raw_stale = read.meta.get("fts_stale", "").strip().lower()
+    update["state_db_fts_stale"] = raw_stale in {"1", "true", "yes"}
+    update["state_db_fts_rebuild_progress"] = _parse_optional_nonneg_int(
+        read.meta.get("fts_rebuild_progress")
+    )
+    update["state_db_fts_rebuild_high_water"] = _parse_optional_nonneg_int(
+        read.meta.get("fts_rebuild_high_water")
+    )
+    update["state_db_fts_rebuild_deferral"] = _excerpt(
+        _redact_secret_text(read.meta.get("fts_rebuild_deferral", "")[:256]), 120
+    )
+    update["state_db_fts_trash_count"] = read.fts_trash_count
     update["last_auto_prune_age_seconds"] = _epoch_age_seconds(
         read.meta.get("last_auto_prune", ""), now
     )
@@ -219,6 +289,22 @@ def _state_db_update(
         read.meta.get("last_auto_archive", ""), now
     )
     return update
+
+
+_DELEGATION_SELECT_COLUMNS = (
+    "delegation_id",
+    "origin_session",
+    "origin_session_id",
+    "state",
+    "delivery_state",
+    "delivery_attempts",
+    "dispatched_at",
+    "completed_at",
+    "task_json",
+    "result_json",
+    "owner_pid",
+    "owner_started_at",
+)
 
 
 def _delegation_rows(conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -229,9 +315,11 @@ def _delegation_rows(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """
     if not _table_exists(conn, "async_delegations"):
         return []
+    cols = _select_columns(_table_columns(conn, "async_delegations"), _DELEGATION_SELECT_COLUMNS)
+    selected = ", ".join(cols) if cols else "delegation_id"
     return _query_rows(
         conn,
-        "SELECT * FROM async_delegations ORDER BY dispatched_at DESC LIMIT 10",
+        f"SELECT {selected} FROM async_delegations ORDER BY dispatched_at DESC LIMIT 10",
     )
 
 
@@ -263,14 +351,23 @@ def _delegation_from_row(
     row: dict[str, Any],
     now: float,
     pid_exists: Callable[[int], bool],
+    observed: Mapping[int, float],
 ) -> DelegationInfo:
     dispatched_at = _coerce_float(row.get("dispatched_at"))
-    completed_at = _coerce_float(row.get("completed_at")) or None
+    completed_at = _optional_epoch(row.get("completed_at"))
     task = _json_object_capped(row.get("task_json")) or {}
     result_object = _json_object_capped(row.get("result_json")) or {}
     result = _first_delegation_result(result_object)
     handed_off, orphaned, unread = _delegation_process_counts(result_object)
-    owner_pid = _coerce_int(row.get("owner_pid"))
+    owner_pid = _coerce_pid(row.get("owner_pid"))
+    owner_started = row.get("owner_started_at")
+    owner_identity = _worker_identity(
+        owner_pid,
+        _fingerprint_start_epoch(str(owner_started)) if isinstance(owner_started, int) else None,
+        observed,
+        pid_exists,
+        legacy=owner_started is None,
+    )
     return DelegationInfo(
         delegation_id=str(row.get("delegation_id") or ""),
         origin_session=str(row.get("origin_session") or row.get("origin_session_id") or ""),
@@ -286,7 +383,8 @@ def _delegation_from_row(
             str(result.get("error") or "") or str(result.get("summary") or ""),
             _DELEGATION_TEXT_MAX_CHARS,
         ),
-        owner_alive=bool(owner_pid) and pid_exists(owner_pid),
+        owner_alive=owner_identity in {WorkerIdentity.LIVE, WorkerIdentity.LEGACY},
+        owner_identity=owner_identity,
         handed_off_count=handed_off,
         orphaned_count=orphaned,
         unread_completion_count=unread,
@@ -326,10 +424,13 @@ def _delegation_duration(
 
 
 def _first_delegation_result(result_object: dict[str, Any]) -> dict[str, Any]:
-    results = _as_list(result_object.get("results"))
-    if results and isinstance(results[0], dict):
-        return results[0]
-    return {}
+    """Return the first failed child result if any child failed, else the first dict result."""
+    dicts = [entry for entry in _as_list(result_object.get("results")) if isinstance(entry, dict)]
+    for entry in dicts:
+        status = str(entry.get("status") or "").lower()
+        if status in _DELEGATION_FAILED_STATES or entry.get("error"):
+            return entry
+    return dicts[0] if dicts else {}
 
 
 def _state_meta_entries(conn: sqlite3.Connection) -> dict[str, str]:
@@ -343,9 +444,12 @@ def _state_meta_entries(conn: sqlite3.Connection) -> dict[str, str]:
     keys = ", ".join(f"'{key}'" for key in _STATE_META_MAINTENANCE_KEYS)
     rows = _query_rows(
         conn,
-        f"SELECT key, value FROM state_meta WHERE key IN ({keys}) LIMIT 8",
+        f"SELECT key, value FROM state_meta WHERE key IN ({keys}) LIMIT 16",
     )
     return {str(row.get("key") or ""): str(row.get("value") or "") for row in rows}
+
+
+_SAFE_SQL_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def _read_schema_version(conn: sqlite3.Connection) -> int:
@@ -357,11 +461,11 @@ def _read_schema_version(conn: sqlite3.Connection) -> int:
     best = 0
     columns = [str(row[1] or "") for row in conn.execute("PRAGMA table_info(schema_version)")]
     for column in columns:
-        if "version" not in column.lower():
+        if "version" not in column.lower() or not _SAFE_SQL_IDENTIFIER_RE.match(column):
             continue
-        # Identifier comes from PRAGMA output, not from user input.
+        escaped = column.replace('"', '""')
         row = conn.execute(
-            f'SELECT MAX(CAST("{column}" AS INTEGER)) FROM schema_version'
+            f'SELECT MAX(CAST("{escaped}" AS INTEGER)) FROM schema_version'
         ).fetchone()
         best = max(best, int(row[0] or 0) if row is not None else 0)
     return best
@@ -382,20 +486,30 @@ def _count_delegation_live_logs(live_root: Path, home: Path) -> int:
         return 0
     count = 0
     scanned = 0
-    with contextlib.suppress(OSError):
-        for run_dir in islice(live_root.iterdir(), _BOUNDED_SCAN_LIMIT):
-            scanned += 1
-            if run_dir.is_symlink() or not run_dir.is_dir():
-                continue
-            if not _path_resolves_under(run_dir, home):
-                continue
-            for log in islice(run_dir.glob("task-*.log"), _BOUNDED_SCAN_LIMIT - scanned):
-                if log.is_symlink() or not log.is_file():
-                    continue
-                count += 1
+    try:
+        with os.scandir(live_root) as runs:
+            for run in islice(runs, _BOUNDED_SCAN_LIMIT):
                 scanned += 1
-            if scanned >= _BOUNDED_SCAN_LIMIT:
-                break
+                run_dir = Path(run.path)
+                with contextlib.suppress(OSError):
+                    if (
+                        scanned < _BOUNDED_SCAN_LIMIT
+                        and run.is_dir(follow_symlinks=False)
+                        and _path_resolves_under(run_dir, home)
+                    ):
+                        for entry in _bounded_directory_paths(
+                            run_dir, _BOUNDED_SCAN_LIMIT - scanned
+                        ):
+                            scanned += 1
+                            if not (entry.name.startswith("task-") and entry.name.endswith(".log")):
+                                continue
+                            if entry.is_symlink() or not entry.is_file():
+                                continue
+                            count += 1
+                if scanned >= _BOUNDED_SCAN_LIMIT:
+                    break
+    except OSError:
+        return 0
     return count
 
 
@@ -480,18 +594,18 @@ def _read_delegation_live_manifests(
         return empty
     candidates: list[tuple[float, Path]] = []
     count = 0
-    with contextlib.suppress(OSError):
-        for run_dir in islice(live_root.iterdir(), _BOUNDED_SCAN_LIMIT):
+    try:
+        run_dirs = _bounded_directory_paths(live_root, _BOUNDED_SCAN_LIMIT)
+    except OSError:
+        return empty
+    for run_dir in run_dirs:
+        with contextlib.suppress(OSError):
             if run_dir.is_symlink() or not run_dir.is_dir():
                 continue
             if not _path_resolves_under(run_dir, home):
                 continue
             manifest_file = run_dir / "manifest.json"
-            if (
-                manifest_file.is_symlink()
-                or not _safe_capped_file(manifest_file, home)
-                or not _exists_strict(manifest_file)
-            ):
+            if not _safe_capped_file(manifest_file, home):
                 continue
             count += 1
             candidates.append((_safe_mtime(run_dir), run_dir))
@@ -586,13 +700,23 @@ def _live_task_from_entry(
         index=index,
         goal=_excerpt(entry.get("goal") or "", _DELEGATION_TEXT_MAX_CHARS),
         status=str(entry.get("status") or ""),
-        exit_reason=str(entry.get("exit_reason") or ""),
+        exit_reason=_excerpt(entry.get("exit_reason") or "", _DELEGATION_TEXT_MAX_CHARS),
         log_name=log_name if tail else "",
         log_tail=tail,
     )
 
 
-def _read_process_receipts(receipts_dir: Path, home: Path, *, now: float) -> ProcessReceiptsState:
+ProcessReceiptCache = dict[str, tuple[_FileSignature, float | None, ProcessReceipt | None]]
+_MAX_PROCESS_RECEIPT_CACHE = 128
+
+
+def _read_process_receipts(
+    receipts_dir: Path,
+    home: Path,
+    *,
+    now: float,
+    cache: ProcessReceiptCache | None = None,
+) -> ProcessReceiptsState:
     """Bounded read of PROFILE ``logs/process-results/proc_*.json`` receipts.
 
     Upstream writes one 0600 JSON receipt per finished terminal process
@@ -612,9 +736,15 @@ def _read_process_receipts(receipts_dir: Path, home: Path, *, now: float) -> Pro
     candidates: list[tuple[float, Path]] = []
     count = 0
     newest: float | None = None
-    with contextlib.suppress(OSError):
-        for path in islice(receipts_dir.glob("proc_*.json"), _BOUNDED_SCAN_LIMIT):
-            if path.is_symlink() or not _path_resolves_under(path, home):
+    try:
+        entries = _bounded_directory_paths(receipts_dir, _BOUNDED_SCAN_LIMIT)
+    except OSError:
+        entries = []
+    for path in entries:
+        with contextlib.suppress(OSError):
+            if not (path.name.startswith("proc_") and path.name.endswith(".json")):
+                continue
+            if path.is_symlink() or not _path_resolves_under(path, home) or not path.is_file():
                 continue
             mtime = _safe_mtime(path)
             count += 1
@@ -626,7 +756,7 @@ def _read_process_receipts(receipts_dir: Path, home: Path, *, now: float) -> Pro
     for mtime, path in candidates:
         if len(receipts) >= _MAX_PROCESS_RECEIPTS:
             break
-        receipt = _process_receipt_from_file(path, home, mtime=mtime, now=now)
+        receipt = _cached_process_receipt(path, home, mtime=mtime, now=now, cache=cache)
         if receipt is not None:
             receipts.append(receipt)
     return ProcessReceiptsState(
@@ -638,6 +768,42 @@ def _read_process_receipts(receipts_dir: Path, home: Path, *, now: float) -> Pro
     )
 
 
+def _cached_process_receipt(
+    path: Path,
+    home: Path,
+    *,
+    mtime: float,
+    now: float,
+    cache: ProcessReceiptCache | None,
+) -> ProcessReceipt | None:
+    if cache is None:
+        return _process_receipt_from_file(path, home, mtime=mtime, now=now)
+    sig = _file_signature(path)
+    key = str(path)
+    cached = cache.get(key)
+    if cached is not None and sig is not None and cached[0] == sig:
+        started_at, base = cached[1], cached[2]
+        if base is None:
+            return None
+        return base.model_copy(
+            update={
+                "started_age_seconds": _age_seconds(started_at, now),
+                "finished_age_seconds": _age_seconds(mtime, now),
+            }
+        )
+    try:
+        parsed = _process_receipt_with_started(path, home, mtime=mtime, now=now)
+    except OSError:
+        # Never cache transient I/O errors (e.g. PermissionError) under sig.
+        return None
+    started_at, receipt = (None, None) if parsed is None else parsed
+    if sig is not None:
+        if len(cache) >= _MAX_PROCESS_RECEIPT_CACHE:
+            cache.clear()
+        cache[key] = (sig, started_at, receipt)
+    return receipt
+
+
 def _process_receipt_from_file(
     path: Path, home: Path, *, mtime: float, now: float
 ) -> ProcessReceipt | None:
@@ -647,18 +813,29 @@ def _process_receipt_from_file(
     can legitimately approach 200 KiB of output, so refusing at the shared cap
     keeps a worst-case file from being read whole while counting it above.
     """
-    data = _json_object_capped(_read_text_capped(path, home), max_bytes=_MAX_TEXT_READ_BYTES)
+    try:
+        parsed = _process_receipt_with_started(path, home, mtime=mtime, now=now)
+    except OSError:
+        return None
+    return None if parsed is None else parsed[1]
+
+
+def _process_receipt_with_started(
+    path: Path, home: Path, *, mtime: float, now: float
+) -> tuple[float | None, ProcessReceipt] | None:
+    data = _json_object_capped(_read_text_capped_strict(path, home), max_bytes=_MAX_TEXT_READ_BYTES)
     if data is None:
         return None
     output = str(data.get("output") or "")
-    started_at = _coerce_float(data.get("started_at"))
-    return ProcessReceipt(
+    raw_started = _coerce_float(data.get("started_at"))
+    started_at = raw_started if raw_started > 0 else None
+    return started_at, ProcessReceipt(
         process_id=str(data.get("id") or path.stem),
         command=_redact_command_string(str(data.get("command") or "")),
         exit_code=_optional_int(data.get("exit_code")),
         completion_reason=str(data.get("completion_reason") or ""),
         termination_source=str(data.get("termination_source") or ""),
-        started_age_seconds=_age_seconds(started_at if started_at > 0 else None, now),
+        started_age_seconds=_age_seconds(started_at, now),
         finished_age_seconds=_age_seconds(mtime, now),
         # Redact first, then bound: slicing ahead of the redactor can cut the
         # "Bearer "/"key=" marker off a credential and keep the token itself.
@@ -766,13 +943,30 @@ _SNAPSHOT_TEXT_MAX_CHARS = 80
 TreeSizeCache = dict[str, tuple[tuple[int, int], float, int, bool]]
 
 
-def _bounded_tree_bytes(directory: Path, max_entries: int | None = None) -> tuple[int, bool]:
+@dataclass(slots=True)
+class InventoryBudget:
+    remaining: int
+
+    def visit(self) -> bool:
+        if self.remaining <= 0:
+            return False
+        self.remaining -= 1
+        return True
+
+
+def _bounded_tree_bytes(
+    directory: Path,
+    max_entries: int | None = None,
+    *,
+    budget: InventoryBudget | None = None,
+    strict: bool = False,
+) -> tuple[int, bool]:
     """Total regular-file bytes under ``directory``, never following symlinks.
 
     Visits at most ``max_entries`` entries (default ``_TREE_WALK_MAX_ENTRIES``)
     and returns ``(bytes, truncated)``; a truncated total is a lower bound. An
-    entry that vanishes mid-walk contributes nothing, and an unreadable
-    subdirectory is skipped rather than failing the whole walk.
+    entry that vanishes mid-walk contributes nothing. Strict readers fail the
+    source on other filesystem errors to retain their last-good totals.
     """
     limit = _TREE_WALK_MAX_ENTRIES if max_entries is None else max_entries
     total = 0
@@ -781,11 +975,13 @@ def _bounded_tree_bytes(directory: Path, max_entries: int | None = None) -> tupl
     while stack:
         try:
             scan = os.scandir(stack.pop())
-        except OSError:
+        except OSError as error:
+            if strict and not isinstance(error, FileNotFoundError):
+                raise
             continue
         with scan as entries:
             for entry in entries:
-                if visited >= limit:
+                if visited >= limit or (budget is not None and not budget.visit()):
                     return total, True
                 visited += 1
                 try:
@@ -795,7 +991,9 @@ def _bounded_tree_bytes(directory: Path, max_entries: int | None = None) -> tupl
                         stack.append(entry.path)
                     elif entry.is_file(follow_symlinks=False):
                         total += entry.stat(follow_symlinks=False).st_size
-                except OSError:
+                except OSError as error:
+                    if strict and not isinstance(error, FileNotFoundError):
+                        raise
                     continue
     return total, False
 
@@ -807,6 +1005,8 @@ def _cached_tree_bytes(
     cache: TreeSizeCache | None,
     min_interval: float = 0.0,
     may_walk: bool = True,
+    budget: InventoryBudget | None = None,
+    strict: bool = False,
 ) -> tuple[int, bool, bool] | None:
     """``_bounded_tree_bytes`` memoized per directory: ``(bytes, truncated, walked)``.
 
@@ -816,11 +1016,16 @@ def _cached_tree_bytes(
     ``may_walk`` false a stale total is still returned (and None when there is
     none), so a caller can spread expensive walks across refreshes.
     """
+    may_walk = may_walk and (budget is None or budget.remaining > 0)
     if cache is None:
-        return (*_bounded_tree_bytes(directory), True)
+        if not may_walk:
+            return None
+        return (*_bounded_tree_bytes(directory, budget=budget, strict=strict), True)
     try:
         stat = directory.stat()
-    except OSError:
+    except OSError as error:
+        if strict and not isinstance(error, FileNotFoundError):
+            raise
         return 0, False, False
     signature = (stat.st_mtime_ns, stat.st_ino)
     key = str(directory)
@@ -834,7 +1039,14 @@ def _cached_tree_bytes(
             return cached[2], cached[3], False
     if not may_walk:
         return None
-    size, truncated = _bounded_tree_bytes(directory)
+    available = budget.remaining if budget is not None else _TREE_WALK_MAX_ENTRIES
+    size, truncated = _bounded_tree_bytes(directory, budget=budget, strict=strict)
+    # A scan cut short by the remaining refresh budget can finish on a later
+    # pass once preceding directories have warmed their cache entries.
+    if truncated and available < _TREE_WALK_MAX_ENTRIES:
+        return size, truncated, True
+    if len(cache) >= 256:
+        cache.clear()
     cache[key] = (signature, now, size, truncated)
     return size, truncated, True
 
@@ -854,15 +1066,28 @@ def _snapshot_text_list(value: object) -> list[str]:
     ]
 
 
-def _snapshot_manifest_update(snapshot: Path, home: Path) -> dict[str, Any]:
+def _snapshot_manifest_update(
+    snapshot: Path,
+    home: Path,
+    *,
+    strict: bool = False,
+) -> dict[str, Any]:
     """Fields from one quick snapshot's ``manifest.json``; {} when absent or torn.
 
     Upstream writes it last into the staging dir before the rename
     (``hermes_cli/backup.py:1271-1276``). ``files`` is never read: the counts
     are enough, and the list names every copied file.
     """
+    manifest_path = snapshot / "manifest.json"
+    if strict:
+        try:
+            raw_text = _read_text_capped_strict(manifest_path, home)
+        except FileNotFoundError:
+            return {}
+    else:
+        raw_text = _read_text_capped(manifest_path, home)
     data = _json_object_capped(
-        _read_text_capped(snapshot / "manifest.json", home),
+        raw_text,
         max_bytes=_SNAPSHOT_MANIFEST_MAX_BYTES,
     )
     if data is None:
@@ -883,6 +1108,7 @@ def _read_state_snapshots(
     *,
     now: float,
     size_cache: TreeSizeCache | None = None,
+    manifest_reader: Callable[[Path, Path], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Snapshots under ROOT ``state-snapshots/``, capped at 200 top entries.
 
@@ -892,18 +1118,27 @@ def _read_state_snapshots(
     ``failed_dbs``. Loose files are parked databases, grouped with their SQLite
     sidecars so ``x.db``/``x.db-wal``/``x.db-shm`` count as one snapshot.
     """
+    read_manifest = manifest_reader or _snapshot_manifest_update
     snapshots: list[StateSnapshotSummary] = []
     loose: dict[str, tuple[int, float | None]] = {}
+    walk_budget = 16
     if _safe_child_path(root, home) and root.is_dir():
-        for entry in islice(root.iterdir(), _BOUNDED_SCAN_LIMIT):
+        for entry in _bounded_directory_paths(root, _BOUNDED_SCAN_LIMIT):
             if entry.is_symlink() or not _path_resolves_under(entry, home):
                 continue
             if entry.is_dir():
-                size, truncated, _ = _cached_tree_bytes(entry, now=now, cache=size_cache) or (
-                    0,
-                    False,
-                    False,
+                walk_result = _cached_tree_bytes(
+                    entry,
+                    now=now,
+                    cache=size_cache,
+                    may_walk=walk_budget > 0,
                 )
+                if walk_result is None:
+                    size, truncated = 0, True
+                else:
+                    size, truncated, walked = walk_result
+                    if walked:
+                        walk_budget -= 1
                 snapshots.append(
                     StateSnapshotSummary(
                         name=entry.name,
@@ -911,7 +1146,7 @@ def _read_state_snapshots(
                         size_bytes=size,
                         size_truncated=truncated,
                         age_seconds=_age_seconds(_mtime(entry), now),
-                        **_snapshot_manifest_update(entry, home),
+                        **read_manifest(entry, home),
                     )
                 )
             elif entry.is_file():
@@ -960,14 +1195,14 @@ def _goal_summary_from_row(key: str, data: dict[str, Any]) -> GoalSummary:
     contract = _as_dict(data.get("contract"))
     return GoalSummary(
         session_id=key.removeprefix("goal:"),
-        goal=str(data.get("goal") or ""),
+        goal=_excerpt(data.get("goal") or "", 200),
         status=str(data.get("status") or ""),
         turns_used=_coerce_int(data.get("turns_used")),
         max_turns=_coerce_int(data.get("max_turns")),
         has_contract=any(value not in (None, "", [], {}) for value in contract.values()),
         waiting_on_pid=_coerce_int(data.get("waiting_on_pid")),
         waiting_on_session=str(data.get("waiting_on_session") or ""),
-        waiting_reason=str(data.get("waiting_reason") or ""),
+        waiting_reason=_excerpt(data.get("waiting_reason") or "", 200),
         subgoal_count=len(_as_list(data.get("subgoals"))),
     )
 
@@ -983,7 +1218,8 @@ def _read_projects_state(
             "project_count": _table_count(conn, "projects"),
             "project_archived_count": _count_rows(
                 conn,
-                "SELECT COUNT(*) FROM projects WHERE archived != 0",
+                "SELECT COUNT(*) FROM projects "
+                "WHERE typeof(archived) IN ('integer', 'real') AND archived != 0",
             ),
             "project_folder_count": _table_count_or_zero(conn, "project_folders"),
             "discovered_repo_count": _table_count_or_zero(conn, "discovered_repos"),
@@ -1069,17 +1305,20 @@ def _project_verification_root_count(
 
 
 def _same_path_or_descendant(candidate: str, parent: str) -> bool:
-    candidate_path = candidate.rstrip(os.sep)
-    parent_path = parent.rstrip(os.sep)
-    if not candidate_path or not parent_path:
+    if not candidate or not parent:
         return False
+    candidate_path = os.path.normpath(candidate)
+    parent_path = os.path.normpath(parent)
+    if parent_path == os.sep:
+        return candidate_path.startswith(os.sep)
     return candidate_path == parent_path or candidate_path.startswith(parent_path + os.sep)
 
 
 def _json_list_count(value: object) -> int:
-    """Length of a JSON array column; 0 for absent, malformed or absurdly nested
-    text, which the decoder refuses with RecursionError rather than a parse error."""
+    """Length of a JSON array column; 0 for absent, oversized, malformed, or deeply nested text."""
     if not isinstance(value, str) or not value:
+        return 0
+    if len(value.encode("utf-8", errors="replace")) > _JSON_COLUMN_MAX_BYTES:
         return 0
     with contextlib.suppress(json.JSONDecodeError, RecursionError):
         decoded = json.loads(value)
@@ -1094,47 +1333,91 @@ def _moa_latest_record_summary(path: Path, max_bytes: int) -> tuple[str, list[st
     A line nested deeply enough to exhaust the decoder raises RecursionError,
     which counts as junk here for the same reason a torn line does.
     """
-    with contextlib.suppress(OSError):
-        for line in reversed(_read_tail_text(path, max_bytes).splitlines()):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            with contextlib.suppress(json.JSONDecodeError, RecursionError):
-                data = json.loads(stripped)
-                if isinstance(data, dict):
-                    keys = sorted(str(key) for key in data)[:8]
-                    labels = [
-                        str(data.get(field) or "")
-                        for field in ("event", "type", "status", "phase", "preset")
-                        if data.get(field)
-                    ]
-                    return (" ".join(labels[:3]) or "json record", keys)
+    for line in reversed(_read_tail_text(path, max_bytes).splitlines()):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        with contextlib.suppress(json.JSONDecodeError, RecursionError):
+            data = json.loads(stripped)
+            if isinstance(data, dict):
+                keys = [_excerpt(key, 48) for key in sorted(str(key) for key in data)[:8]]
+                labels = [
+                    _excerpt(data.get(field) or "", 64)
+                    for field in ("event", "type", "status", "phase", "preset")
+                    if data.get(field)
+                ]
+                return (" ".join(labels[:3])[:120] or "json record", keys)
     return "", []
 
 
-def _model_cache_counts(data: dict[str, Any]) -> tuple[int, int]:
-    if not data:
-        return 0, 0
+def _model_cache_counts(data: dict[str, Any], *, cache_name: str) -> tuple[int, int]:
+    if cache_name == "image_token_costs.json":
+        # The keys are model@host measurements. There are no provider records.
+        return 0, sum(isinstance(cost, int) and 64 <= cost <= 32_768 for cost in data.values())
+    if cache_name == "ollama_cloud_models_cache.json":
+        model_count = sum(
+            isinstance(model, str) and bool(model.strip()) for model in _as_list(data.get("models"))
+        )
+        return int(model_count > 0), model_count
+    if cache_name == "model_catalog.json" and "providers" in data:
+        data = _as_dict(data.get("providers"))
+
+    provider_count = 0
     model_count = 0
-    for provider_data in data.values():
-        provider = _as_dict(provider_data)
+    for raw_provider in data.values():
+        provider = _as_dict(raw_provider)
+        if cache_name == "nous_recommended_cache.json" and "data" in provider:
+            payload = _as_dict(provider.get("data"))
+            free = payload.get("freeRecommendedModels")
+            paid = payload.get("paidRecommendedModels")
+            if isinstance(free, list) or isinstance(paid, list):
+                provider_count += 1
+                model_count += len(
+                    {
+                        name.strip()
+                        for entry in chain(_as_list(free), _as_list(paid))
+                        if isinstance(name := _as_dict(entry).get("modelName"), str)
+                        and name.strip()
+                    }
+                )
+            continue
         models = provider.get("models")
         if isinstance(models, dict | list):
+            provider_count += 1
             model_count += len(models)
-    return len(data), model_count
+    if cache_name in {
+        "models_dev_cache.json",
+        "provider_models_cache.json",
+    }:
+        provider_count = len(data)
+    return provider_count, model_count
 
 
-# Pure in the command line, and the same process table is re-checked on every
-# refresh; shlex tokenizing dominated the operations source before this memo.
-@functools.lru_cache(maxsize=1024)
-def _is_dashboard_process(command: str) -> bool:
-    if "hermes dashboard" in command:
-        return True
+def _is_dashboard_process_uncached(command: str) -> bool:
     try:
         parts = shlex.split(command)
     except ValueError:
         parts = command.split()
-    return any(Path(part).name == "hermesd" for part in parts)
+    for index, part in enumerate(parts):
+        name = Path(part).name
+        if name == "hermesd":
+            return True
+        if (
+            name == "hermes"
+            and index + 1 < len(parts)
+            and parts[index + 1] in ("dashboard", "serve")
+        ):
+            return True
+    return False
+
+
+_is_dashboard_process_memo = functools.lru_cache(maxsize=512)(_is_dashboard_process_uncached)
+
+
+def _is_dashboard_process(command: str) -> bool:
+    if len(command) > 512:
+        return _is_dashboard_process_uncached(command)
+    return _is_dashboard_process_memo(command)
 
 
 # Subsystem directories and records per subsystem visited under pending/.
@@ -1142,12 +1425,12 @@ _MAX_PENDING_SUBSYSTEMS = 16
 
 
 def _pending_record_created_at(path: Path, home: Path) -> float | None:
-    """``created_at`` of one staged record, None when unreadable or absent.
+    """``created_at`` of one staged record, propagating I/O errors so callers don't cache them.
 
     The record carries the full staged ``payload`` (``tools/write_approval.py:
     71-86``); it is parsed only to reach ``created_at`` and never retained.
     """
-    data = _json_object_capped(_read_text_capped(path, home), max_bytes=_MAX_TEXT_READ_BYTES)
+    data = _json_object_capped(_read_text_capped_strict(path, home), max_bytes=_MAX_TEXT_READ_BYTES)
     if data is None:
         return None
     created_at = _coerce_float(data.get("created_at"))
@@ -1172,17 +1455,22 @@ def _read_pending_actions(
     subsystems: list[PendingActionSubsystem] = []
     if not _safe_child_path(pending_root, home) or not pending_root.is_dir():
         return {"pending_actions": [], "pending_action_total": 0}
-    for directory in sorted(islice(pending_root.iterdir(), _MAX_PENDING_SUBSYSTEMS)):
+    for directory in sorted(_bounded_directory_paths(pending_root, _MAX_PENDING_SUBSYSTEMS)):
         # The root is confined above, so a non-symlinked child dir stays under it.
         if directory.is_symlink() or not directory.is_dir():
             continue
         count = unreadable = 0
         oldest: float | None = None
-        for record in islice(directory.glob("*.json"), _BOUNDED_SCAN_LIMIT):
+        for record in _bounded_directory_paths(directory, _BOUNDED_SCAN_LIMIT):
+            if record.suffix != ".json":
+                continue
             if record.is_symlink() or not record.is_file():
                 continue
             count += 1
-            stamp = created_at(record, home)
+            try:
+                stamp = created_at(record, home)
+            except OSError:
+                stamp = None
             if stamp is None:
                 unreadable += 1
             if stamp is None or not math.isfinite(stamp):
@@ -1207,9 +1495,23 @@ def _read_pending_actions(
 # ── Disk & retention (source ``disk_usage``) ────────────────────────────────
 
 _MIB = 1024 * 1024
-# Files upstream attaches a RotatingFileHandler to (``hermes_logging.py:241-244``);
-# their numbered backups (``agent.log.1``) are part of the same rotation.
-_UPSTREAM_ROTATED_LOGS = frozenset({"agent.log", "errors.log", "gateway.log", "gui.log"})
+# Core handlers (``hermes_logging.py:379-391``) and component-specific writers
+# with built-in rotation. Numbered backups share the base file's policy.
+# The v0.23 launchd stderr timestamp wrapper appends without rotation, and
+# the tagged launchd stdout redirect targets gateway.log, not gateway.stdout.log.
+_UPSTREAM_ROTATED_LOGS = frozenset(
+    {
+        "agent.log",
+        "errors.log",
+        "gateway.log",
+        "gui.log",
+        "dashboard-auth.log",
+        "tool_calls.log",
+        "desktop.log",
+        "container-boot.log",
+        "managed-worker.log",
+    }
+)
 _UNROTATED_LOG_WARN_BYTES = 10 * _MIB
 _MAX_LOG_DIR_ENTRIES = 200
 _MAX_LOG_FILE_ROWS = 12
@@ -1218,7 +1520,7 @@ _LOG_GROWTH_SAMPLE_SECONDS = 60.0
 _LOG_GROWTH_WINDOW_SECONDS = 3600.0
 # doctor_state.py:168-170 — cache/ entries this big outside the pruned dirs warn.
 _CACHE_HOG_MIN_BYTES = 1 << 30
-_PRUNED_CACHE_DIRS = frozenset({"scratch", "terminal"})
+_PRUNED_CACHE_DIRS = frozenset({"scratch", "terminal", "pruned", "spillover"})
 _MAX_CACHE_DIRS = 64
 # doctor_state.py:354-390 — WAL info above 10 MB, warning above 50 MB.
 _WAL_NOTE_BYTES = 10 * _MIB
@@ -1229,38 +1531,46 @@ _WAL_WARN_BYTES = 50 * _MIB
 _DISK_WALK_MIN_INTERVAL_SECONDS = 300.0
 _DISK_WALKS_PER_PASS = 3
 _SQLITE_HEADER_MAGIC = b"SQLite format 3\x00"
-# The per-home databases doctor lists (``_QUICK_STATE_FILES`` ending in .db,
-# ``hermes_cli/backup.py:1121-1132``, via ``doctor_platform.py:39-45``).
-_KNOWN_DATABASES = (
-    "state.db",
+_CRON_DATABASES = (
     "cron/executions.db",
+    "cron/deliveries.db",
+    "cron/notepad.db",
+)
+# Hermes shares Kanban and standalone rooms across the install. Hermesd
+# observes default Cron separately from any selected profile's own Cron DBs.
+_ROOT_DATABASES = ("shared-state.db", "kanban.db", *_CRON_DATABASES)
+_PROFILE_DATABASES = (
+    "state.db",
     "gateway/discord_message_recovery.db",
     "projects.db",
     "response_store.db",
+    "runs_idempotency.db",
+    "telemetry/shared_metrics/metrics.sqlite3",
     "memory_store.db",
     "verification_evidence.db",
-    "kanban.db",
 )
 
 # name -> [(observed-at, size)], oldest first.
 LogGrowthSamples = dict[str, list[tuple[float, int]]]
 
 
-def _read_journal_mode(path: Path) -> tuple[str, str]:
+def _read_journal_mode(path: Path, *, raise_io_error: bool = False) -> tuple[str, str]:
     """``(mode, error)`` from SQLite header byte 18: 2 = WAL, 1 = rollback.
 
     Mirrors ``hermes_cli/doctor_platform.py:64-81``: the file is opened for
-    reading only and just its first 20 bytes are read — never through SQLite,
-    which would create ``-wal``/``-shm`` sidecars beside the monitored file.
-    hermesd holds no POSIX lock on these files (its own SQLite reads use
-    ``immutable=1`` or a private snapshot), so closing this descriptor cannot
-    drop one.
+    reading only and just its first 20 bytes are read. This gives the source
+    mode directly even when a database connection would see a private snapshot.
+    When ``raise_io_error`` is True, transient open/read ``OSError``
+    propagates so signature-cached callers do not poison their cache on a
+    temporary ``PermissionError``.
     """
     try:
-        with path.open("rb") as handle:
+        with _open_regular_file(path) as handle:
             header = handle.read(20)
     except OSError as exc:
-        return "", exc.strerror or type(exc).__name__
+        if raise_io_error:
+            raise
+        return "", exc.strerror or str(exc) or type(exc).__name__
     if not header:
         return "", "file is empty"
     if len(header) < 20 or not header.startswith(_SQLITE_HEADER_MAGIC):
@@ -1350,22 +1660,77 @@ def _wal_verdict(size: int) -> str:
 
 
 def _read_databases(
-    home: Path, journal_mode: Callable[[Path], tuple[str, str]]
+    root_home: Path,
+    journal_mode: Callable[[Path], tuple[str, str]],
+    *,
+    profile_home: Path | None = None,
 ) -> list[DatabaseJournal]:
-    candidates = [(name, home / name) for name in _KNOWN_DATABASES]
-    boards = home / "kanban" / "boards"
-    if _safe_child_path(boards, home) and boards.is_dir():
-        for board in sorted(islice(boards.iterdir(), _BOUNDED_SCAN_LIMIT)):
-            candidates.append((f"kanban/boards/{board.name}/kanban.db", board / "kanban.db"))
+    selected_home = profile_home or root_home
+    candidates = [(name, selected_home / name, selected_home) for name in _PROFILE_DATABASES]
+    candidates.extend((name, root_home / name, root_home) for name in _ROOT_DATABASES)
+    if selected_home != root_home:
+        profile_label = selected_home.relative_to(root_home).as_posix()
+        candidates.extend(
+            (f"{profile_label}/{name}", selected_home / name, selected_home)
+            for name in _CRON_DATABASES
+        )
+    boards = root_home / "kanban" / "boards"
+    if _safe_child_path(boards, root_home) and boards.is_dir():
+        for board in sorted(_bounded_directory_paths(boards, _BOUNDED_SCAN_LIMIT)):
+            if board.is_symlink() or not board.is_dir():
+                continue
+            candidates.append(
+                (f"kanban/boards/{board.name}/kanban.db", board / "kanban.db", root_home)
+            )
     databases: list[DatabaseJournal] = []
-    for name, path in candidates:
-        if path.is_symlink() or not _path_resolves_under(path, home) or not path.is_file():
+    for name, path, home in candidates:
+        # A linked parent under the same Hermes root can alias another
+        # profile's database even when the leaf itself is a regular file.
+        parents = path.relative_to(home).parents
+        if (
+            not _safe_child_path(path, home)
+            or any((home / parent).is_symlink() for parent in parents if parent.parts)
+            or not path.is_file()
+        ):
             continue
         mode, error = journal_mode(path)
         databases.append(
             DatabaseJournal(name=name, size_bytes=_file_size(path), journal_mode=mode, error=error)
         )
     return databases
+
+
+def _count_cache_subdir(directory: Path, profile_home: Path) -> tuple[int, int, bool]:
+    """Stat-only file count and total bytes under ``cache/{pruned,spillover}``.
+
+    Never opens or reads file contents — those directories hold raw tool output
+    and pruned context fragments.
+    """
+    if (
+        directory.is_symlink()
+        or not _path_resolves_under(directory, profile_home)
+        or not directory.is_dir()
+    ):
+        return 0, 0, False
+    count = 0
+    total_bytes = 0
+    truncated = False
+    try:
+        with os.scandir(directory) as entries:
+            for idx, entry in enumerate(entries):
+                if idx >= _BOUNDED_SCAN_LIMIT:
+                    truncated = True
+                    break
+                try:
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                        continue
+                    total_bytes += entry.stat(follow_symlinks=False).st_size
+                    count += 1
+                except OSError:
+                    continue
+    except OSError:
+        return 0, 0, False
+    return count, total_bytes, truncated
 
 
 def _read_disk_usage(
@@ -1377,13 +1742,16 @@ def _read_disk_usage(
     now: float,
     tree_cache: TreeSizeCache,
     log_samples: LogGrowthSamples,
+    inventory_budget: InventoryBudget,
+    gguf_models_bytes: int,
+    gguf_models_truncated: bool,
     journal_mode: Callable[[Path], tuple[str, str]] = _read_journal_mode,
 ) -> DiskUsageState:
     """Disk footprint and retention checks, mirroring ``hermes doctor``.
 
     ROOT ``logs/`` (every unrotated stream hermesd tails lives there); PROFILE
-    ``sessions/``, ``checkpoints/``, ``cache/``, ``state.db-wal`` and the known
-    databases (upstream resolves all of them through ``get_hermes_home()``).
+    ``sessions/``, ``checkpoints/``, ``cache/`` and ``state.db-wal``. Database
+    entries include the shared stores, default Cron and the selected profile.
     Directory walks are bounded, cached, re-walked at most every five minutes,
     and at most ``_DISK_WALKS_PER_PASS`` of them run in one refresh.
     """
@@ -1400,6 +1768,7 @@ def _read_disk_usage(
             cache=tree_cache,
             min_interval=_DISK_WALK_MIN_INTERVAL_SECONDS,
             may_walk=budget > 0,
+            budget=inventory_budget,
         )
         if result is None:
             pending += 1
@@ -1410,19 +1779,50 @@ def _read_disk_usage(
         return size, truncated
 
     sessions_bytes, sessions_truncated = walk(profile_home / "sessions")
-    checkpoints_bytes, checkpoints_truncated = walk(profile_home / "checkpoints")
+    plugin_data_bytes, plugin_data_truncated = walk(profile_home / "plugin-data")
+    checkpoints_dir = profile_home / "checkpoints"
+    checkpoints_bytes, checkpoints_truncated = walk(checkpoints_dir)
+    checkpoint_gc_pending = False
+    checkpoint_legacy_count = 0
+    checkpoint_legacy_bytes = 0
+    if _safe_child_path(checkpoints_dir, profile_home) and checkpoints_dir.is_dir():
+        gc_marker = checkpoints_dir / "store" / ".gc-pending"
+        checkpoint_gc_pending = (
+            _safe_child_path(gc_marker, checkpoints_dir)
+            and _exists_strict(gc_marker)
+            and gc_marker.is_file()
+        )
+        with contextlib.suppress(OSError):
+            for entry in sorted(_bounded_directory_paths(checkpoints_dir, _BOUNDED_SCAN_LIMIT)):
+                if (
+                    entry.name.startswith("legacy-")
+                    and not entry.is_symlink()
+                    and entry.is_dir()
+                    and _path_resolves_under(entry, checkpoints_dir)
+                ):
+                    checkpoint_legacy_count += 1
+                    legacy_bytes, _ = walk(entry)
+                    checkpoint_legacy_bytes += legacy_bytes
     cache_dir = profile_home / "cache"
     scratch_bytes = 0
     scratch_truncated = False
+    pruned_files, pruned_bytes, pruned_truncated = _count_cache_subdir(
+        cache_dir / "pruned", profile_home
+    )
+    spill_files, spill_bytes, spill_truncated = _count_cache_subdir(
+        cache_dir / "spillover", profile_home
+    )
     hogs: list[CacheDirUsage] = []
     if _safe_child_path(cache_dir, profile_home) and cache_dir.is_dir():
-        for entry in sorted(islice(cache_dir.iterdir(), _MAX_CACHE_DIRS)):
+        for entry in sorted(_bounded_directory_paths(cache_dir, _MAX_CACHE_DIRS)):
             if entry.is_symlink() or not entry.is_dir():
+                continue
+            if entry.name != "scratch" and entry.name in _PRUNED_CACHE_DIRS:
                 continue
             size, truncated = walk(entry)
             if entry.name == "scratch":
                 scratch_bytes, scratch_truncated = size, truncated
-            elif entry.name not in _PRUNED_CACHE_DIRS and size >= _CACHE_HOG_MIN_BYTES:
+            elif size >= _CACHE_HOG_MIN_BYTES:
                 hogs.append(
                     CacheDirUsage(name=entry.name, size_bytes=size, size_truncated=truncated)
                 )
@@ -1443,11 +1843,24 @@ def _read_disk_usage(
         checkpoints_enabled=enabled,
         checkpoints_cap_mb=cap_mb,
         checkpoints_over_cap=enabled and cap_mb > 0 and checkpoints_bytes >= cap_mb * _MIB,
+        checkpoint_gc_pending=checkpoint_gc_pending,
+        checkpoint_legacy_count=checkpoint_legacy_count,
+        checkpoint_legacy_bytes=checkpoint_legacy_bytes,
         scratch_bytes=scratch_bytes,
         scratch_truncated=scratch_truncated,
+        pruned_cache_bytes=pruned_bytes,
+        pruned_cache_files=pruned_files,
+        pruned_cache_truncated=pruned_truncated,
+        spillover_cache_bytes=spill_bytes,
+        spillover_cache_files=spill_files,
+        spillover_cache_truncated=spill_truncated,
+        plugin_data_bytes=plugin_data_bytes,
+        plugin_data_truncated=plugin_data_truncated,
+        gguf_models_bytes=gguf_models_bytes,
+        gguf_models_truncated=gguf_models_truncated,
         cache_hogs=hogs,
         state_db_wal_bytes=wal_bytes,
         state_db_wal_verdict=_wal_verdict(wal_bytes),
-        databases=_read_databases(profile_home, journal_mode),
+        databases=_read_databases(root_home, journal_mode, profile_home=profile_home),
         pending_walks=pending,
     )

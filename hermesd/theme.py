@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from hermesd.collect.common import _exists_strict
+from hermesd.collect.common import _exists_strict, _load_bounded_yaml
 from hermesd.file_cache import _empty_yaml_as_mapping, _read_capped
 
 _BUILTIN_SKINS: dict[str, dict[str, str]] = {
@@ -180,7 +180,7 @@ def load_theme(hermes_home: Path) -> Theme:
     try:
         if not _exists_strict(config_path):
             return Theme()
-        cfg = _empty_yaml_as_mapping(yaml.safe_load(_read_capped(config_path)))
+        cfg = _empty_yaml_as_mapping(_load_bounded_yaml(_read_capped(config_path)))
         if not isinstance(cfg, dict):
             # A non-mapping document is malformed config, like a parse error.
             raise yaml.YAMLError(f"{config_path} is not a mapping")

@@ -37,7 +37,8 @@ def _collect(home: Path) -> DashboardState:
 
 def test_profile_summary_reports_config_and_env_presence(hermes_home: Path):
     _profile(hermes_home, "dev", env="FOO=1\n")
-    _profile(hermes_home, "bare", config=False)
+    profile = _profile(hermes_home, "bare", config=False)
+    (profile / "profile.yaml").write_text("display_name: Bare\n")
     state = _collect(hermes_home)
     by_name = {p.name: p for p in state.profiles.profiles}
     assert (by_name["dev"].config_present, by_name["dev"].env_present) == (True, True)

@@ -53,6 +53,105 @@ def test_delivery_target_label_branches():
     assert _delivery_target_label(directory, "telegram:Missing") == "telegram:Missing"
 
 
+@pytest.mark.parametrize(
+    ("env", "script_timeout", "dotenv", "expected_count"),
+    [
+        ({}, 3600, None, 1),
+        ({"HERMES_CRON_TIMEOUT": "0"}, 3600, None, 0),
+        ({"HERMES_CRON_TIMEOUT": "nan"}, 3600, None, 0),
+        ({"HERMES_CRON_TIMEOUT": "3600"}, 3600, None, 0),
+        ({"HERMES_CRON_TIMEOUT": "4500"}, 3600, None, 0),
+        ({"HERMES_CRON_TIMEOUT": "bad input"}, 3600, None, 1),
+        ({}, 12600, None, 0),
+        ({"HERMES_CRON_SCRIPT_TIMEOUT": "7200"}, 12600, None, 1),
+        ({"HERMES_CRON_SCRIPT_TIMEOUT": "inf"}, 12600, None, 0),
+        ({}, 3600, "HERMES_CRON_TIMEOUT=0", 0),
+        ({"HERMES_CRON_TIMEOUT": "600"}, 3600, "HERMES_CRON_TIMEOUT=0", 0),
+        ({}, 3600, 'export HERMES_CRON_TIMEOUT="0" # disabled', 0),
+        ({}, 3600, "HERMES_CRON_TIMEOUT='0'", 0),
+        # Rejected or unreadable files also read as 0, so these rows prove each
+        # syntax parses: a root value has to re-enable the disabled diagnosis.
+        ({"HERMES_CRON_TIMEOUT": "0"}, 3600, "HERMES_CRON_TIMEOUT=600", 1),
+        ({"HERMES_CRON_TIMEOUT": "0"}, 3600, 'export HERMES_CRON_TIMEOUT="600" # x', 1),
+        ({"HERMES_CRON_TIMEOUT": "0"}, 3600, "HERMES_CRON_TIMEOUT='600'", 1),
+        ({}, 12600, 'HERMES_CRON_SCRIPT_TIMEOUT="7200"', 1),
+        ({}, 3600, "HERMES_CRON_TIMEOUT=0\nHERMES_CRON_TIMEOUT=600", 1),
+        ({}, 3600, 'HERMES_CRON_SCRIPT_TIMEOUT="12600"', 0),
+        ({}, 3600, 'IGNORED="benign-prefix\nHERMES_CRON_TIMEOUT=0\nbenign-suffix"', 1),
+        ({}, 3600, "OTHER_VALUE=12345\nHERMES_CRON_TIMEOUT=${OTHER_VALUE}", 0),
+        ({}, 3600, 'HERMES_CRON_TIMEOUT="0', 0),
+        ({}, 3600, 'IGNORED= "unterminated\nHERMES_CRON_TIMEOUT=600', 0),
+        ({"HERMES_CRON_TIMEOUT": "0"}, 3600, 'HERMES_CRON_TIMEOUT=""', 1),
+        ({}, 3600, "oversize fixture", 0),
+        ({}, 3600, "unreadable fixture", 0),
+    ],
+)
+def test_cron_wedge_requires_current_owner_and_effective_progress_timeout(
+    hermes_home: Path,
+    env: dict[str, str],
+    script_timeout: int,
+    dotenv: str | None,
+    expected_count: int,
+) -> None:
+    now = 1_800_000_000.0
+    old_stamp = iso_ago(10800, now=now)
+    birth = now - 20000
+    fingerprint = round(birth * 100)
+    config = {"cron": {"script_timeout_seconds": script_timeout}}
+    (hermes_home / "config.yaml").write_text(yaml.safe_dump(config))
+    env_path = hermes_home / ".env"
+    if dotenv is not None:
+        content = (
+            "OTHER_KEY=" + "x" * cron_module._MAX_TEXT_READ_BYTES
+            if dotenv == "oversize fixture"
+            else dotenv
+        )
+        env_path.write_text(content + "\nOTHER_KEY=benign-unrelated-test-value\n", encoding="utf-8")
+    path = hermes_home / "cron" / "executions.db"
+    with contextlib.closing(sqlite3.connect(path)) as db, db:
+        create_cron_executions_tables(db)
+        db.execute("ALTER TABLE executions ADD COLUMN progress_at TEXT")
+        for execution, pid, progress, handoff in (
+            ("live", 101, old_stamp, None),
+            ("dead", 102, old_stamp, None),
+            ("reused", 103, old_stamp, None),
+            ("fresh-progress", 104, iso_ago(60, now=now), None),
+            ("handoff-in-progress", 105, old_stamp, now - 5),
+            ("unobservable", 106, old_stamp, None),
+        ):
+            insert_cron_execution(db, execution, "job", "running", claimed_at=old_stamp)
+            db.execute(
+                "UPDATE executions SET pid=?, process_started_at=?, progress_at=?, "
+                "handoff_pending=?, handoff_started_at=? WHERE id=?",
+                (pid, fingerprint, progress, handoff is not None, handoff, execution),
+            )
+
+    if dotenv == "unreadable fixture":
+        _skip_if_root()
+        env_path.chmod(0)
+        if not _unreadable(env_path):
+            pytest.skip("fixture is still readable")
+    with contextlib.closing(
+        Collector(
+            hermes_home,
+            env=env,
+            clock=lambda: now,
+            pid_exists=lambda pid: pid != 102,
+            process_start_times=lambda pids: {
+                pid: birth + (100 if pid == 103 else 0) for pid in pids if pid != 106
+            },
+        )
+    ) as collector:
+        snapshot = collector.collect()
+
+    assert "benign-unrelated-test-value" not in snapshot.model_dump_json()
+    assert "cron_executions" not in snapshot.health.failed_sources
+    assert snapshot.cron_executions.wedged_claim_count == expected_count
+    assert snapshot.cron_executions.silent_claim_count == 5 - expected_count
+    detail = render_to_str(render_panel(6, snapshot, Theme(), detail=True), width=160)
+    assert ("wedged live-owner" in detail) is bool(expected_count)
+
+
 def test_collect_cron_logs_respect_log_tail_bytes(hermes_home: Path):
     cron_output_dir = hermes_home / "cron" / "output" / "job-1"
     cron_output_dir.mkdir(parents=True)
@@ -3441,3 +3540,88 @@ def test_collect_cron_recent_failures_survive_a_run_of_newer_successes(hermes_ho
     assert failures[0].error_excerpt.startswith("boom 0")
     assert "sk-abcdef" not in failures[0].error_excerpt
     assert "second line" not in failures[0].error_excerpt
+
+
+def test_notepad_retains_last_good_while_cron_jobs_refresh(hermes_home: Path) -> None:
+    db_path = hermes_home / "cron" / "notepad.db"
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        conn.executescript(
+            "CREATE TABLE cron_notepad (job_id TEXT, key TEXT, value TEXT, updated_at REAL);"
+        )
+        conn.execute("INSERT INTO cron_notepad VALUES ('job-1', 'k', 'fixture', 0)")
+        conn.commit()
+    _write_jobs_json(hermes_home, [{"id": "job-1", "name": "First"}])
+
+    with contextlib.closing(Collector(hermes_home)) as collector:
+        first = collector.collect()
+        assert first.cron.notepad_key_count == 1
+        good_db = db_path.read_bytes()
+        db_path.write_bytes(b"bad fixture database")
+        _write_jobs_json(hermes_home, [{"id": "job-1", "name": "Changed"}])
+
+        stale = collector.collect()
+        assert stale.cron.notepad_key_count == 1
+        assert stale.cron.jobs[0].name == "Changed"
+        assert "cron_notepad" in stale.health.failed_sources
+        assert "cron" not in stale.health.failed_sources
+
+        db_path.write_bytes(good_db)
+        restored = collector.collect()
+        assert restored.cron.notepad_key_count == 1
+        assert "cron_notepad" not in restored.health.failed_sources
+
+        db_path.unlink()
+        assert collector.collect().cron.notepad_present
+        assert not collector.collect().cron.notepad_present
+
+
+def test_notepad_reports_exact_byte_cap_separately_from_overage(hermes_home: Path) -> None:
+    with contextlib.closing(sqlite3.connect(hermes_home / "cron" / "notepad.db")) as conn:
+        conn.execute("CREATE TABLE cron_notepad (job_id TEXT, key TEXT, value TEXT)")
+        conn.executemany(
+            "INSERT INTO cron_notepad VALUES (?, ?, ?)",
+            [("at-cap", f"k{idx}", "é" * 8191) for idx in range(4)]
+            + [("over-cap", "k", "x" * 65536)],
+        )
+        conn.commit()
+
+    with contextlib.closing(Collector(hermes_home)) as collector:
+        state = collector.collect()
+
+    assert state.cron.notepad_bytes == (2 * 65536) + 1
+    assert state.cron.notepad_at_cap_count == 1
+    assert state.cron.notepad_over_cap_count == 1
+
+
+def test_recent_ticker_heartbeat_from_dead_pid_is_stale(hermes_home: Path) -> None:
+    now = 1_800_000_000.0
+    cron = hermes_home / "cron"
+    (cron / "ticker_heartbeat").write_text(f"{now - 3} 123", encoding="utf-8")
+    (cron / "ticker_last_success").write_text(str(now - 3), encoding="utf-8")
+
+    with contextlib.closing(
+        Collector(hermes_home, pid_exists=lambda pid: False, clock=lambda: now)
+    ) as collector:
+        state = collector.collect().cron
+
+    assert state.ticker_heartbeat_pid_alive is False
+    assert state.ticker_health == CronTickerHealth.STALE
+
+
+def test_cron_reads_canonical_retry_and_counts_only_recent_cancel_markers(
+    hermes_home: Path,
+) -> None:
+    now = 1_800_000_000.0
+    markers = hermes_home / "cron" / "cancels"
+    markers.mkdir()
+    for filename, age in (("new.cancel", 60), ("staged.cancel.123.tmp", 60), ("old.cancel", 86401)):
+        path = markers / filename
+        path.touch()
+        os.utime(path, (now - age, now - age))
+    _write_jobs_json(hermes_home, [{"id": "retry", "unreachable_retry": {"attempt": 2}}])
+
+    with contextlib.closing(Collector(hermes_home, clock=lambda: now)) as collector:
+        state = collector.collect().cron
+
+    assert state.jobs[0].unreachable_retry_count == 2
+    assert state.cancel_pending_count == 1

@@ -30,6 +30,17 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     gateway_count = sum(1 for route in c.tool_gateway_routes if route.mode == "gateway")
     backups = _backup_index(c)
     lines = Text()
+    flags = [
+        label
+        for active, label in (
+            (c.webapp_public_bind, "public Webapp bind"),
+            (c.config_backend_remote, "remote config"),
+            (c.managed_config_present, "managed config"),
+        )
+        if active
+    ]
+    if flags:
+        lines.append(f"  ⚠ {' · '.join(flags)}\n", style=theme.ui_warn)
     lines.append("  Model: ", style=theme.ui_label)
     lines.append(f"{sanitize_terminal_text(c.model) or '—'}\n", style=theme.ui_accent)
     lines.append("  Provider: ", style=theme.ui_label)
@@ -52,15 +63,25 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     if not c.config_backups_present:
         lines.append("—", style=theme.banner_dim)
     else:
-        lines.append(backups.newest_good_stamp or "no good copy", style=theme.banner_text)
+        lines.append(
+            sanitize_terminal_text(backups.newest_good_stamp) or "no good copy",
+            style=theme.banner_text,
+        )
         if backups.corrupt_count:
             lines.append(f" · corrupt {backups.corrupt_count}", style=theme.ui_error)
         if c.config_backup_groups_truncated:
             lines.append(" · truncated", style=theme.banner_dim)
-    findings = int(bool(c.stale_root_keys)) + int(bool(c.legacy_custom_provider_labels))
+    findings = (
+        int(bool(c.stale_root_keys))
+        + int(bool(c.legacy_custom_provider_labels))
+        + int(bool(c.shadowed_builtin_providers))
+        + int(bool(c.retired_session_reset_warning))
+        + int(bool(c.stale_update_installs_count))
+    )
     if findings:
+        noun = "finding" if findings == 1 else "findings"
         lines.append("\n  Doctor: ", style=theme.ui_label)
-        lines.append(f"{findings} findings", style=theme.ui_warn)
+        lines.append(f"{findings} {noun}", style=theme.ui_warn)
 
     return Panel(
         lines,
@@ -79,6 +100,9 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
     sections.extend(_kv_section("Agent limits", _agent_limit_rows(c), theme))
     sections.extend(_kv_section("Integrations", _integration_rows(c), theme))
     sections.extend(_backup_section(c, theme))
+    security_rows = _security_posture_rows(c)
+    if security_rows:
+        sections.extend(_kv_section("Security & Access Posture", security_rows, theme))
     sections.extend(_kv_section("Doctor (file checks)", _doctor_rows(c), theme))
 
     if c.tool_gateway_routes:
@@ -134,8 +158,61 @@ def _settings_table(c: ConfigSummary, theme: Theme) -> Table:
     table.add_row("Kanban Dispatch", _kanban_config_label(c))
     table.add_row("Gateway Media", _gateway_media_label(c))
     table.add_row("MoA", escape(_moa_label(c)))
-    table.add_row("Auxiliary Slots", str(len(c.auxiliary_slots)))
+    aux_label = str(len(c.auxiliary_slots))
+    if c.auxiliary_slots:
+        shown_slots = sorted(c.auxiliary_slots)[:6]
+        extra_slots = len(c.auxiliary_slots) - len(shown_slots)
+        suffix = f", +{extra_slots} more" if extra_slots > 0 else ""
+        aux_label = f"{aux_label} ({', '.join(shown_slots)}{suffix})"
+    table.add_row("Auxiliary Slots", escape(aux_label))
     return table
+
+
+def _security_posture_rows(c: ConfigSummary) -> list[tuple[str, str]]:
+    """Security posture, IT-managed scope, webapp bind, paid MCP, and LSP status."""
+    rows: list[tuple[str, str]] = []
+    if c.managed_config_present:
+        rows.append(("Managed Scope", f"active ({c.managed_locked_key_count} locked keys)"))
+    if c.config_backend_remote:
+        rows.append(("Config Backend", "⚠ remote (local config.yaml inactive)"))
+    if c.approvals_smart_policy or c.approvals_deny_count:
+        bits = [
+            f"policy={c.approvals_smart_policy}" if c.approvals_smart_policy else "",
+            f"{c.approvals_deny_count} deny rules" if c.approvals_deny_count else "",
+        ]
+        rows.append(("Approvals Detail", " · ".join(b for b in bits if b)))
+    if c.outbound_webhook_urls:
+        shown = c.outbound_webhook_urls[:4]
+        targets = " · ".join(sanitize_terminal_text(url) for url in shown)
+        hidden = len(c.outbound_webhook_urls) - len(shown)
+        rows.append(("Outbound Targets", targets + (f" (+{hidden} more)" if hidden else "")))
+    if c.security_acked_advisory_count or c.security_advisory_banner_seen:
+        banner = "banner seen" if c.security_advisory_banner_seen else "banner unseen"
+        rows.append(("Advisories", f"{c.security_acked_advisory_count} acked · {banner}"))
+    if c.outbound_webhook_count:
+        webhook_status = [f"{c.outbound_webhook_count} configured"]
+        if c.outbound_webhook_signed_count:
+            webhook_status.append(f"{c.outbound_webhook_signed_count} with inline signing")
+        if c.outbound_webhook_signing_ref_count:
+            webhook_status.append(f"{c.outbound_webhook_signing_ref_count} with a secret reference")
+        rows.append(("Outbound Webhooks", " · ".join(webhook_status)))
+    if c.webapp_enabled or c.webapp_public_url_configured or c.webapp_sign_in_registered:
+        bind = c.webapp_host or "127.0.0.1"
+        warn = " ⚠ public bind" if c.webapp_public_bind else ""
+        public_url = " · public URL configured" if c.webapp_public_url_configured else ""
+        reg = " · sign-in registered" if c.webapp_sign_in_registered else ""
+        state = "on" if c.webapp_enabled else "off"
+        rows.append(("Webapp", f"{state} ({bind}{warn}){public_url}{reg}"))
+    if c.mcp_paid_server_count or c.mcp_spend_limit_configured:
+        limit = "spend limit set" if c.mcp_spend_limit_configured else "no spend limit"
+        rows.append(("Paid MCP", f"{c.mcp_paid_server_count} server(s) · {limit}"))
+    if c.lsp_enabled or c.lsp_installed_servers:
+        status = "enabled" if c.lsp_enabled else "disabled"
+        srv = ", ".join(c.lsp_installed_servers[:8])
+        if len(c.lsp_installed_servers) > 8:
+            srv += f" (+{len(c.lsp_installed_servers) - 8} more)"
+        rows.append(("LSP", f"{status} ({srv})" if srv else status))
+    return rows
 
 
 def _doctor_rows(c: ConfigSummary) -> list[tuple[str, str]]:
@@ -146,6 +223,19 @@ def _doctor_rows(c: ConfigSummary) -> list[tuple[str, str]]:
     if c.legacy_custom_provider_labels:
         labels = ", ".join(c.legacy_custom_provider_labels)
         rows.append(("Legacy custom_providers", f"{labels} (no providers: twin)"))
+    if c.shadowed_builtin_providers:
+        rows.append(
+            (
+                "Shadowed built-ins",
+                f"{', '.join(c.shadowed_builtin_providers)} (providers.<name>.base_url overrides built-in)",
+            )
+        )
+    if c.retired_session_reset_warning:
+        rows.append(("Retired session_reset", c.retired_session_reset_warning))
+    if c.stale_update_installs_count:
+        rows.append(
+            ("Stale update.installs", f"{c.stale_update_installs_count} missing install path(s)")
+        )
     return rows
 
 

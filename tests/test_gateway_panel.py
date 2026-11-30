@@ -34,6 +34,40 @@ def test_gateway_drain_requested_at_is_formatted() -> None:
     assert "2026-06-14T10:11:12Z" not in rendered
 
 
+def test_gateway_runtime_flags_stay_with_agent_activity() -> None:
+    state = DashboardState(
+        gateway=GatewayState(
+            running=True,
+            active_agents=1,
+            active_work_count=2,
+            busy=True,
+            drainable=True,
+            restart_requested=True,
+            exit_diag_state_db_integrity="ok",
+        )
+    )
+    rendered = render_to_str(render_gateway(state, Theme(), detail=True), width=150, no_color=True)
+    assert "1 active agents  busy  drainable  ⚠ restart requested" in rendered
+    assert "ok  busy" not in rendered
+    assert any(line.strip("│ ").startswith("active work: 2") for line in rendered.splitlines())
+
+
+def test_gateway_pm_receipt_has_no_unrecorded_release_outcome() -> None:
+    state = DashboardState(gateway=GatewayState(pm_receipt_kind="pipx", pm_receipt_outcome="ok"))
+    rendered = render_to_str(render_gateway(state, Theme(), detail=True), width=150, no_color=True)
+    assert "PM receipt: pipx (ok)" in rendered
+    assert "Outcome:" not in rendered
+    assert "Version:" not in rendered
+
+
+def test_gateway_detail_renders_backend_migration_on_its_own() -> None:
+    state = DashboardState(migration=MigrationState(backend_migration_state="running"))
+    rendered = render_to_str(render_gateway(state, Theme(), detail=True), width=150, no_color=True)
+    assert "Backend Migration" in rendered
+    assert "running" in rendered
+    assert "Multiplex Migration" not in rendered
+
+
 def test_gateway_version_behind_fallback_when_updates_behind_absent() -> None:
     state = DashboardState(
         gateway=GatewayState(running=True, pid=1, hermes_version="1.2.3", updates_behind=0),

@@ -37,7 +37,9 @@ from tests.test_collector_hosted_rooms import _build_populated_db as build_share
 from tests.test_collector_operations import (
     create_projects_db_tables,
     create_verification_evidence_db_tables,
+    insert_verification_event,
 )
+from tests.test_v023_cron_delivery_cache import _create_queue
 
 _UTF8_CONTINUATION_RANGE = range(0x80, 0xC0)
 
@@ -740,11 +742,22 @@ def _setup_response_store(home: Path) -> None:
 
 
 def _setup_verification(home: Path) -> None:
-    _sqlite_file(home / "verification_evidence.db", create_verification_evidence_db_tables)
+    def build(conn: sqlite3.Connection) -> None:
+        create_verification_evidence_db_tables(conn)
+        insert_verification_event(conn)
+
+    _sqlite_file(home / "verification_evidence.db", build)
 
 
 def _setup_projects(home: Path) -> None:
-    _sqlite_file(home / "projects.db", create_projects_db_tables)
+    def build(conn: sqlite3.Connection) -> None:
+        create_projects_db_tables(conn)
+        conn.execute(
+            "INSERT INTO projects (id, slug, name, created_at) "
+            "VALUES ('project-1', 'audit', 'Audit', '2026-11-29T00:00:00Z')"
+        )
+
+    _sqlite_file(home / "projects.db", build)
 
 
 def _setup_hosted_rooms(home: Path) -> None:
@@ -753,6 +766,17 @@ def _setup_hosted_rooms(home: Path) -> None:
 
 def _setup_api_runs(home: Path) -> None:
     build_runs_db(home / "runs_idempotency.db")
+
+
+def _setup_cron_deliveries(home: Path) -> None:
+    def build(conn: sqlite3.Connection) -> None:
+        _create_queue(conn)
+        conn.execute(
+            "INSERT INTO deliveries (execution_id, status, created_at) "
+            "VALUES ('fixture', 'pending', '2026-04-10T00:00:00Z')"
+        )
+
+    _sqlite_file(home / "cron" / "deliveries.db", build)
 
 
 def _setup_moa(home: Path) -> None:
@@ -806,10 +830,10 @@ _GUARDED_FILES = [
         "operations",
         "verification_evidence.db",
         _setup_verification,
-        lambda s: s.operations.verification_db_present,
+        lambda s: s.operations.verification_event_count,
     ),
     _GuardedFile(
-        "operations", "projects.db", _setup_projects, lambda s: s.operations.projects_db_present
+        "operations", "projects.db", _setup_projects, lambda s: s.operations.project_count
     ),
     _GuardedFile(
         "hosted_rooms",
@@ -823,7 +847,7 @@ _GUARDED_FILES = [
         _setup_api_runs,
         lambda s: s.operations.api_runs.db_present,
     ),
-    _GuardedFile("operations", "moa-traces", _setup_moa, lambda s: s.operations.moa_trace_count),
+    _GuardedFile("moa_traces", "moa-traces", _setup_moa, lambda s: s.operations.moa_trace_count),
     _GuardedFile(
         "gateway_routes", "state.db", _no_setup, lambda s: s.session_coordination.route_total
     ),
@@ -887,6 +911,99 @@ def test_a_reappearing_file_resets_the_absence_count(hermes_home: Path) -> None:
 
     assert "operations" in again.health.failed_sources
     assert again.operations.response_store_present is True
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        *(
+            case
+            for case in _GUARDED_FILES
+            if case.relpath
+            in {
+                "kanban.db",
+                "projects.db",
+                "response_store.db",
+                "runs_idempotency.db",
+                "state.db",
+                "verification_evidence.db",
+            }
+        ),
+        _GuardedFile(
+            "cron_executions",
+            "cron/executions.db",
+            _no_setup,
+            lambda s: tuple(row.execution_id for row in s.cron_executions.recent),
+        ),
+        _GuardedFile(
+            "cron_deliveries",
+            "cron/deliveries.db",
+            _setup_cron_deliveries,
+            lambda s: s.cron_deliveries.pending_count,
+        ),
+    ],
+    ids=lambda case: case.relpath,
+)
+def test_dangling_sqlite_symlink_stays_degraded_until_the_store_returns(
+    forensic_hermes_home: Path, case: _GuardedFile
+) -> None:
+    case.setup(forensic_hermes_home)
+    path = forensic_hermes_home / case.relpath
+    saved = path.with_suffix(".saved")
+    c = Collector(forensic_hermes_home, pid_exists=lambda pid: pid == 12345)
+    try:
+        first = c.collect()
+        assert case.source not in first.health.failed_sources
+        good = case.value(first)
+        assert good
+
+        path.rename(saved)
+        path.symlink_to(path.with_suffix(".missing"))
+        for _ in range(2):
+            degraded = c.collect()
+            assert case.source in degraded.health.failed_sources
+            assert case.value(degraded) == good
+
+        path.unlink()
+        saved.rename(path)
+        recovered = c.collect()
+        assert case.source not in recovered.health.failed_sources
+        assert case.value(recovered) == good
+
+        if case.source == "cron_deliveries":
+            path.unlink()
+            deleted = c.collect()
+            assert case.source not in deleted.health.failed_sources
+            assert not deleted.cron_deliveries.db_present
+    finally:
+        c.close()
+
+
+def test_kanban_store_presence_does_not_probe_the_link_target(
+    forensic_hermes_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = forensic_hermes_home / "kanban.db"
+    path.unlink()
+    path.symlink_to(path.with_suffix(".missing"))
+    stat = Path.stat
+    target_probes: list[Path] = []
+
+    def tracked_stat(candidate: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if candidate == path and follow_symlinks:
+            target_probes.append(candidate)
+        return stat(candidate, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", tracked_stat)
+    c = Collector(forensic_hermes_home)
+    try:
+        states = [c.collect() for _ in range(3)]
+        failed = ["kanban" in state.health.failed_sources for state in states]
+        assert failed == [False, False, False]
+        assert all(not state.kanban.db_present for state in states)
+        assert all(state.kanban.task_count == 0 for state in states)
+        assert target_probes == []
+    finally:
+        c.close()
 
 
 @pytest.mark.parametrize(
@@ -956,7 +1073,7 @@ def test_file_replaced_by_an_escaping_symlink_keeps_failing_with_last_good(
         (
             "moa-traces",
             _setup_moa,
-            "operations",
+            "moa_traces",
             lambda s: s.operations.moa_trace_count,
             0,
         ),

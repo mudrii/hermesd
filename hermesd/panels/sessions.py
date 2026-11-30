@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import TypedDict
 
 import rich.box
@@ -29,6 +30,8 @@ from hermesd.panels.formatting import (
     sanitize_terminal_text,
     section_heading,
     sparkline,
+    tail_terminal_text,
+    truncate_terminal_text,
 )
 from hermesd.panels.formatting import (
     escape_terminal_text as escape,
@@ -55,6 +58,10 @@ _ACTIVE_TRUE_VALUES = {"1", "true", "yes", "active"}
 _ACTIVE_FALSE_VALUES = {"0", "false", "no", "inactive"}
 _DETAIL_MAX_SESSION_ROWS = 50
 _DETAIL_MAX_SURFACE_ROWS = 20
+_DETAIL_MAX_PROMPT_CACHE_ROWS = 8
+# Display only the Agent's clock vocabulary, never the saved route URL.
+_PROMPT_CACHE_ROUTE_LABELS = {"anthropic_spec": "Anthropic spec", "openai_spec": "OpenAI spec"}
+_PROMPT_CACHE_TIERS = frozenset({"5m", "30m", "1h", "12h"})
 # Display bound on an untrusted lease id: upstream mints a 32-hex uuid4, and the
 # panel only needs enough of it to grep the registry with.
 _LEASE_ID_CHARS = 8
@@ -87,6 +94,21 @@ _SURFACE_CAPACITY_NOTE = (
 # Message-search results arrive as a new set object, so identity tracks
 # content there too.
 _detail_sessions_memo: IdentityMemo[list[SessionInfo]] = IdentityMemo()
+# Compact summary rolls up all lifetime sessions; memoize across 2 Hz frames.
+_compact_summary_memo: IdentityMemo[tuple[int, int, int, int]] = IdentityMemo()
+
+
+def _compact_session_totals(sessions: list[SessionInfo], now: float) -> tuple[int, int, int, int]:
+    now_sec = int(now) if math.isfinite(now) else 0
+    return _compact_summary_memo.get(
+        (sessions, now_sec),
+        lambda: (
+            sum(1 for s in sessions if s.is_active),
+            sum(s.message_count for s in sessions),
+            sum(s.tool_call_count for s in sessions),
+            sum(1 for s in sessions if s.compression_recovery_active(now)),
+        ),
+    )
 
 
 def render_sessions(
@@ -103,12 +125,16 @@ def render_sessions(
 
 
 def _render_compact(state: DashboardState, theme: Theme) -> Panel:
-    active = [s for s in state.sessions if s.is_active]
-    total_msgs = sum(s.message_count for s in state.sessions)
-    total_tc = sum(s.tool_call_count for s in state.sessions)
-    lines = Text()
-    lines.append(f"  {len(active)} active", style=f"bold {theme.ui_ok}")
+    active_count, total_msgs, total_tc, recovering = _compact_session_totals(
+        state.sessions, state.collected_at
+    )
+    lines = Text(no_wrap=True, overflow="ellipsis")
+    lines.append(f"  {active_count} active", style=f"bold {theme.ui_ok}")
     lines.append(f" / {len(state.sessions)} total", style=theme.banner_dim)
+    if overloaded := sum(session.compression_overload_streak > 0 for session in state.sessions):
+        lines.append(f"  ⚠ {overloaded} compression overload", style=theme.ui_warn)
+    if yolo := sum(session.yolo_mode for session in state.sessions):
+        lines.append(f"  {yolo} /yolo", style=theme.ui_warn)
     if state.active_surface_count > 0:
         # The registry count is entries, not running turns: only an identity check
         # makes a surface live, and an unverifiable one is reported as such.
@@ -136,7 +162,6 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
             lines.append(f"  cap {cap}", style=f"bold {theme.ui_warn}")
         else:
             lines.append(f"  cap {cap}", style=theme.banner_text)
-    recovering = sum(1 for s in state.sessions if s.compression_recovery_active(state.collected_at))
     if recovering:
         # A live cooldown or an armed anti-thrash deadline: the compressor is
         # backing off on these sessions right now.
@@ -167,13 +192,23 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
         # The never-prune invariant broke. Compact has no Reset Churn head, so
         # the flag rides its own marker rather than staying detail-only.
         lines.append("  ⚠ reset churn: generations table shrank", style=f"bold {theme.ui_error}")
+    auth = coord.authority
+    if auth.present:
+        if auth.admissions_queued:
+            lines.append(f"  {auth.admissions_queued} turns queued", style=theme.ui_accent)
+        if auth.admissions_unknown:
+            lines.append(f"  ⚠ {auth.admissions_unknown} unknown turns", style=theme.ui_warn)
+        if auth.workers_unknown:
+            lines.append(f"  ⚠ {auth.workers_unknown} worker unknown", style=theme.ui_warn)
+        if auth.subagent_pinned_count:
+            lines.append(f"  {auth.subagent_pinned_count} pinned sub", style=theme.banner_dim)
     if state.terminal_sessions.count:
         lines.append(f"  {state.terminal_sessions.count} cli tty", style=theme.banner_dim)
     lines.append(f"   {total_msgs} msgs  {total_tc} tools\n", style=theme.banner_text)
     for s in state.sessions[:4]:
-        sid_short = s.session_id[-6:] if len(s.session_id) > 6 else s.session_id
-        lines.append(f"  #{sanitize_terminal_text(sid_short)}", style=theme.session_label)
-        lines.append(f" {sanitize_terminal_text(s.source):<4}", style=theme.ui_label)
+        sid_short = tail_terminal_text(s.session_id, 6)
+        lines.append(f"  #{sid_short}", style=theme.session_label)
+        lines.append(f" {sanitize_terminal_text(s.effective_source):<4}", style=theme.ui_label)
         if s.is_active:
             lines.append(" ● ", style=f"bold {theme.ui_ok}")
         else:
@@ -237,6 +272,10 @@ def _render_detail(
     if billing_table is not None:
         sections.append(section_heading("Billing & Context", theme))
         sections.append(billing_table)
+    prompt_cache_table = _prompt_cache_table(sessions, theme, now=state.collected_at)
+    if prompt_cache_table is not None:
+        sections.append(section_heading("Prompt Cache", theme))
+        sections.append(prompt_cache_table)
     sections.extend(_usage_pattern_sections(state.usage_analytics, theme))
     sections.append(section_heading("Sessions", theme))
     sections.append(
@@ -305,12 +344,19 @@ def _sessions_table(sessions: list[SessionInfo], theme: Theme) -> Table:
         sid.append_text(active)
         if s.pinned:
             sid.append(f"{_PIN_MARKER} ", style=theme.ui_accent)
-        sid.append(sanitize_terminal_text(s.session_id[-8:]))
+        sid.append(tail_terminal_text(s.session_id, 8))
+        if s.yolo_mode:
+            sid.append(" [yolo]", style=theme.ui_warn)
+        cost_estimated = not _is_cost_authoritative(s)
+        rendered_cost = fmt_usd(_display_cost(s))
+        cost_label = (
+            f"~{rendered_cost}" if cost_estimated and rendered_cost != "—" else rendered_cost
+        )
         table.add_row(
             sid,
-            escape(s.source),
+            escape(s.effective_source),
             escape(s.model) if s.model else "—",
-            escape(s.parent_session_id[-8:]) if s.parent_session_id else "—",
+            escape(tail_terminal_text(s.parent_session_id, 8)) if s.parent_session_id else "—",
             escape(s.billing_provider) if s.billing_provider else "—",
             escape(s.cost_status) if s.cost_status else "—",
             escape(s.pricing_version) if s.pricing_version else "—",
@@ -318,7 +364,7 @@ def _sessions_table(sessions: list[SessionInfo], theme: Theme) -> Table:
             str(s.tool_call_count),
             fmt_tokens(s.input_tokens),
             fmt_tokens(s.output_tokens),
-            fmt_usd(_display_cost(s)),
+            cost_label,
         )
     return table
 
@@ -367,6 +413,7 @@ def _session_matches(
         [
             session.session_id,
             session.source,
+            session.created_source,
             session.model,
             session.parent_session_id,
             session.billing_provider,
@@ -376,6 +423,11 @@ def _session_matches(
             session.handoff_state,
             session.handoff_platform,
             session.handoff_error,
+            session.display_name,
+            session.git_branch,
+            session.profile_name,
+            session.chat_type,
+            session.transport_profile,
             session.title or "",
         ]
     ).lower()
@@ -402,6 +454,9 @@ def _match_session_field(
             return False
         expected_archived = value in _ACTIVE_TRUE_VALUES
         return session.archived is expected_archived
+    if field_name == "source":
+        candidates = {session.source.lower(), session.created_source.lower()} - {""}
+        return value in candidates if candidates else value == ""
     field_map = {
         "id": session.session_id,
         "source": session.source,
@@ -516,6 +571,11 @@ def _session_display_name(session: SessionInfo) -> str:
     return session.display_name or session.title or ""
 
 
+def _is_cost_authoritative(session: SessionInfo) -> bool:
+    """True when the session's displayed cost is provider-billed/authoritative."""
+    return session.has_authoritative_cost
+
+
 def _display_cost(session: SessionInfo) -> float:
     """Provider-billed cost when known, otherwise the resolved estimate."""
     if session.actual_cost_usd > 0:
@@ -528,13 +588,13 @@ def _activity_at(session: SessionInfo) -> float:
 
 
 def _age_label(timestamp: float, now: float) -> str:
-    if timestamp <= 0:
+    if not math.isfinite(timestamp) or timestamp <= 0:
         return "—"
     return fmt_age_seconds(now - timestamp)
 
 
 def _truncate(value: str, limit: int) -> str:
-    return value if len(value) <= limit else f"{value[: limit - 1]}…"
+    return truncate_terminal_text(value, limit, ellipsis="…")
 
 
 def _activity_table(sessions: list[SessionInfo], theme: Theme, *, now: float) -> Table | None:
@@ -572,7 +632,7 @@ def _activity_table(sessions: list[SessionInfo], theme: Theme, *, now: float) ->
         branch = session.git_branch
         via = [escape(session.transport_profile) if session.transport_profile else "—"]
         table.add_row(
-            escape(f"{pin}{session.session_id[-8:]}"),
+            escape(f"{pin}{tail_terminal_text(session.session_id, 8)}"),
             escape(_truncate(name, _MAX_NAME_CHARS)) if name else "—",
             escape(_truncate(branch, _MAX_BRANCH_CHARS)) if branch else "—",
             escape(session.profile_name) if session.profile_name else "—",
@@ -680,10 +740,12 @@ def _surfaces_table(surfaces: list[ActiveSurface], theme: Theme) -> Table | None
     table.add_column("State", style=theme.banner_dim)
     for surface in surfaces[:_DETAIL_MAX_SURFACE_ROWS]:
         table.add_row(
-            escape(surface.session_id[-8:]),
+            escape(tail_terminal_text(surface.session_id, 8)),
             escape(surface.surface) if surface.surface else "—",
             str(surface.pid),
-            escape(surface.lease_id[:_LEASE_ID_CHARS]) if surface.lease_id else "—",
+            escape(truncate_terminal_text(surface.lease_id, _LEASE_ID_CHARS))
+            if surface.lease_id
+            else "—",
             fmt_age_seconds(surface.started_at_age_seconds),
             _surface_state_label(surface, theme),
         )
@@ -734,22 +796,31 @@ def _compression_warnings(sessions: list[SessionInfo], theme: Theme, *, now: flo
     deadline that has already elapsed renders as nothing at all rather than as a
     warning about a timer that is no longer running.
     """
-    recent = sessions[:_COMPRESSION_WARNING_ROWS]
     lines = Text()
-    for session in recent:
+    error_shown = 0
+    for session in sessions:
         if not session.compression_failure_error:
             continue
         error = _truncate(session.compression_failure_error, _MAX_ERROR_CHARS)
-        lines.append(f"  {sanitize_terminal_text(session.session_id[-8:])}  ", style=theme.ui_label)
-        lines.append(f"{sanitize_terminal_text(error)}\n", style=theme.ui_warn)
-    for session in recent:
-        if not session.compression_recovery_active(now):
+        lines.append(f"  {tail_terminal_text(session.session_id, 8)}  ", style=theme.ui_label)
+        lines.append(f"{error}\n", style=theme.ui_warn)
+        error_shown += 1
+        if error_shown >= _COMPRESSION_WARNING_ROWS:
+            break
+    recovery_shown = 0
+    for session in sessions:
+        if not (
+            session.compression_recovery_active(now) or session.compression_overload_streak > 0
+        ):
             continue
-        lines.append(f"  {sanitize_terminal_text(session.session_id[-8:])}  ", style=theme.ui_label)
+        lines.append(f"  {tail_terminal_text(session.session_id, 8)}  ", style=theme.ui_label)
         lines.append("recovery — ", style=theme.ui_accent)
         lines.append(
             f"{sanitize_terminal_text(_recovery_detail(session, now))}\n", style=theme.ui_warn
         )
+        recovery_shown += 1
+        if recovery_shown >= _COMPRESSION_WARNING_ROWS:
+            break
     if not lines.plain:
         return None
     lines.append(f"  {_COMPRESSION_WARNING_NOTE}", style=theme.banner_dim)
@@ -779,11 +850,15 @@ def _recovery_detail(session: SessionInfo, now: float) -> str:
         parts.append(f"fallback streak {session.compression_fallback_streak}")
     if session.compression_ineffective_count:
         parts.append(f"ineffective {session.compression_ineffective_count}")
+    if session.compression_overload_streak:
+        parts.append(f"overload streak {session.compression_overload_streak}")
     return ", ".join(parts)
 
 
 def _duration_label(seconds: float) -> str:
     """A countdown window; sub-second values keep one decimal place."""
+    if not math.isfinite(seconds) or seconds < 0:
+        return "—"
     if seconds < 1.0:
         return f"{seconds:.1f}s"
     return fmt_age_seconds(seconds)
@@ -796,6 +871,7 @@ def _runtime_table(sessions: list[SessionInfo], theme: Theme) -> Table | None:
         if session.api_call_count
         or session.cwd
         or session.archived
+        or session.auto_archived
         or session.rewind_count
         or session.handoff_state
         or session.handoff_platform
@@ -811,7 +887,9 @@ def _runtime_table(sessions: list[SessionInfo], theme: Theme) -> Table | None:
     table.add_column("Handoff", style=theme.banner_text)
     for session in runtime_sessions:
         flags = []
-        if session.archived:
+        if session.auto_archived:
+            flags.append("auto-archived")
+        elif session.archived:
             flags.append("archived")
         if session.rewind_count:
             flags.append(f"rewind:{session.rewind_count}")
@@ -820,12 +898,12 @@ def _runtime_table(sessions: list[SessionInfo], theme: Theme) -> Table | None:
             for part in [
                 session.handoff_state,
                 session.handoff_platform,
-                session.handoff_error[:40],
+                truncate_terminal_text(session.handoff_error, 40),
             ]
             if part
         )
         table.add_row(
-            escape(session.session_id[-8:]),
+            escape(tail_terminal_text(session.session_id, 8)),
             str(session.api_call_count),
             escape(_cwd_label(session.cwd)),
             ", ".join(flags) if flags else "—",
@@ -854,13 +932,69 @@ def _billing_table(sessions: list[SessionInfo], theme: Theme) -> Table | None:
     table.add_column("Lifetime / Limit", justify="right", style=theme.banner_dim)
     for session in billing_sessions:
         table.add_row(
-            escape(session.session_id[-8:]),
+            escape(tail_terminal_text(session.session_id, 8)),
             escape(session.end_reason) if session.end_reason else "—",
             escape(session.billing_base_url) if session.billing_base_url else "—",
             escape(session.billing_mode) if session.billing_mode else "—",
             _lifetime_context_label(session),
         )
     return table
+
+
+def _prompt_cache_table(
+    sessions: list[SessionInfo], theme: Theme, *, now: float
+) -> Table | Text | None:
+    scan_limit_reached = len(sessions) > _DETAIL_MAX_SESSION_ROWS
+    scan_notice = f"first {_DETAIL_MAX_SESSION_ROWS} sessions checked"
+    rows = [
+        (session, status)
+        for session in sessions[:_DETAIL_MAX_SESSION_ROWS]
+        if (status := session.prompt_cache_status(now))
+    ]
+    if not rows:
+        if scan_limit_reached:
+            return Text(f"  No clock readouts in the {scan_notice}", style=theme.banner_dim)
+        return None
+    table = Table(box=None, show_header=True, padding=(0, 1))
+    table.add_column("ID", style=theme.session_label)
+    table.add_column("Status")
+    table.add_column("Route class", style=theme.banner_dim)
+    table.add_column("Tier", style=theme.banner_dim)
+    table.add_column("Deadline", style=theme.banner_text)
+    for session, status in rows[:_DETAIL_MAX_PROMPT_CACHE_ROWS]:
+        tier = session.prompt_cache_tier
+        table.add_row(
+            escape(tail_terminal_text(session.session_id, 8)),
+            Text(
+                status.replace("_", " "),
+                style=theme.ui_ok if status == "warm" else theme.banner_text,
+            ),
+            _PROMPT_CACHE_ROUTE_LABELS.get(session.prompt_cache_route_class, "—"),
+            tier if tier in _PROMPT_CACHE_TIERS else "—",
+            _prompt_cache_deadline_label(session, status, now),
+        )
+    notes = []
+    if len(rows) > _DETAIL_MAX_PROMPT_CACHE_ROWS:
+        notes.append(f"(+{len(rows) - _DETAIL_MAX_PROMPT_CACHE_ROWS} more)")
+    if scan_limit_reached:
+        notes.append(scan_notice)
+    if notes:
+        table.caption = " · ".join(notes)
+    return table
+
+
+def _prompt_cache_deadline_label(session: SessionInfo, status: str, now: float) -> str:
+    if status == "resident":
+        return "no timed expiry"
+    if status == "warm" and (remaining := session.prompt_cache_warm_remaining(now)) is not None:
+        return f"{_duration_label(remaining)} guaranteed"
+    if (
+        status == "maybe_warm"
+        and (estimated := session.prompt_cache_estimated_until) is not None
+        and math.isfinite(estimated)
+    ):
+        return f"{_duration_label(estimated - now)} estimated"
+    return "—"
 
 
 def _lifetime_context_label(session: SessionInfo) -> str:
@@ -921,6 +1055,11 @@ def _coordination_sections(state: DashboardState, theme: Theme) -> list[Renderab
     if coord.generation_chat_total or coord.generation_count_shrank:
         sections.append(section_heading("Reset Churn", theme))
         sections.append(_reset_churn_section(coord, theme))
+    if coord.authority.present:
+        table = _authority_section(coord, theme)
+        if table.row_count:
+            sections.append(section_heading("Unified Authority & Workers", theme))
+            sections.append(table)
     term = state.terminal_sessions
     if term.count:
         sections.append(section_heading("CLI Terminals", theme))
@@ -948,7 +1087,7 @@ _HYGIENE_NOTE = (
 
 def _ttl_label(lease: SessionLease) -> str:
     expires_in = lease.expires_in_seconds
-    if expires_in is None:
+    if expires_in is None or not math.isfinite(expires_in):
         return "—"
     if expires_in >= 0:
         return f"{fmt_age_seconds(expires_in)} left"
@@ -978,7 +1117,7 @@ def _leases_table(leases: list[SessionLease], theme: Theme) -> Table:
     for lease in leases:
         table.add_row(
             "turn lease" if lease.kind is SessionLeaseKind.TURN_LEASE else "compress lock",
-            escape(lease.key[-_COORDINATION_KEY_CHARS:]),
+            escape(tail_terminal_text(lease.key, _COORDINATION_KEY_CHARS)),
             str(lease.pid) if lease.pid else "—",
             fmt_age_seconds(lease.held_seconds),
             _ttl_label(lease),
@@ -1008,7 +1147,7 @@ def _hygiene_table(rows: list[GatewayHygieneState], theme: Theme) -> Table:
     table.add_column("Last error", style=theme.banner_dim)
     for row in rows:
         table.add_row(
-            escape(row.session_key[-_COORDINATION_KEY_CHARS:]),
+            escape(tail_terminal_text(row.session_key, _COORDINATION_KEY_CHARS)),
             str(row.failure_streak),
             escape(_hygiene_effect_label(row.suspended)),
             escape(_truncate(row.compression_failure_error, _MAX_COORDINATION_ERROR_CHARS))
@@ -1050,7 +1189,7 @@ def _routes_table(routes: list[GatewayRouteState], theme: Theme) -> Table:
     table.add_column("Flags", style=theme.ui_warn)
     for route in routes:
         table.add_row(
-            escape(route.session_key[-_COORDINATION_KEY_CHARS:]),
+            escape(tail_terminal_text(route.session_key, _COORDINATION_KEY_CHARS)),
             escape(route.platform) if route.platform else "—",
             escape(route.chat_type) if route.chat_type else "—",
             fmt_age_seconds(route.turn_age_seconds),
@@ -1099,7 +1238,7 @@ def _reset_churn_section(coord: SessionCoordinationState, theme: Theme) -> Rende
     table.add_column("Resets", justify="right", style=theme.ui_accent)
     for generation in coord.generations[:_RESET_CHURN_ROWS]:
         table.add_row(
-            escape(generation.session_key[-_COORDINATION_KEY_CHARS:]),
+            escape(tail_terminal_text(generation.session_key, _COORDINATION_KEY_CHARS)),
             escape(generation.source) if generation.source else "—",
             str(generation.generation),
         )
@@ -1111,6 +1250,74 @@ _TERMINAL_NOTE = (
     "session recently, not that the terminal is still alive, and stale files "
     "linger up to 30 days"
 )
+
+
+def _authority_section(coord: SessionCoordinationState, theme: Theme) -> Table:
+    """Unified gateway epoch, turn admissions, managed workers & durable subagents."""
+    auth = coord.authority
+    table = Table(box=None, show_header=False, padding=(0, 2))
+    table.add_column("Key", style=theme.ui_label)
+    table.add_column("Value", style=theme.banner_text)
+    if auth.runtime_epoch or auth.instance_id:
+        inst = f" ({escape(auth.instance_id)})" if auth.instance_id else ""
+        table.add_row("Authority", f"epoch {auth.runtime_epoch}{inst}")
+    if (
+        auth.admissions_by_status
+        or auth.admissions_by_intent
+        or auth.admissions_by_outcome
+        or auth.admissions_started
+        or auth.admissions_unknown
+    ):
+        parts = [f"{k} {v}" for k, v in sorted(auth.admissions_by_status.items())]
+        if auth.admissions_started and "started" not in auth.admissions_by_status:
+            parts.append(f"{auth.admissions_started} started")
+        if auth.admissions_unknown:
+            parts.append(f"{auth.admissions_unknown} unknown")
+        if auth.admissions_by_intent:
+            intents = ", ".join(f"{k}:{v}" for k, v in sorted(auth.admissions_by_intent.items()))
+            parts.append(f"intents [{intents}]")
+        if auth.admissions_by_outcome:
+            outcomes = ", ".join(f"{k}:{v}" for k, v in sorted(auth.admissions_by_outcome.items()))
+            parts.append(f"outcomes [{outcomes}]")
+        table.add_row("Admissions", escape(" · ".join(parts)))
+    if (
+        auth.workers_by_status
+        or auth.workers_by_kind
+        or auth.worker_receipt_count
+        or auth.worker_outbox_count
+    ):
+        wparts = [f"{auth.workers_active} active"]
+        if auth.workers_unknown:
+            wparts.append(f"{auth.workers_unknown} unknown")
+        if auth.workers_by_kind:
+            kinds = ", ".join(f"{k}:{v}" for k, v in sorted(auth.workers_by_kind.items()))
+            wparts.append(f"kinds [{kinds}]")
+        if auth.worker_receipt_count:
+            wparts.append(f"{auth.worker_receipt_count} receipts")
+        if auth.worker_outbox_count:
+            wparts.append(f"{auth.worker_outbox_count} outbox files")
+        table.add_row("Workers", escape(" · ".join(wparts)))
+    if auth.subagent_total:
+        sparts = [f"{auth.subagent_total} total"]
+        if auth.subagent_pinned_count:
+            sparts.append(f"{auth.subagent_pinned_count} pinned")
+        if auth.subagent_expired_count:
+            sparts.append(f"{auth.subagent_expired_count} expired")
+        if auth.subagent_live_owner_count or auth.subagent_dead_owner_count:
+            sparts.append(
+                f"owners {auth.subagent_live_owner_count} live / {auth.subagent_dead_owner_count} dead"
+            )
+        if auth.subagent_unverified_owner_count:
+            sparts.append(f"{auth.subagent_unverified_owner_count} owners unverified")
+        if auth.subagent_by_stop_cause.get("gateway_shutdown"):
+            sparts.append(f"{auth.subagent_by_stop_cause['gateway_shutdown']} gateway shutdown")
+        table.add_row("Subagents", escape(" · ".join(sparts)))
+        if auth.subagent_by_state:
+            counts = " · ".join(
+                f"{count} {key}" for key, count in sorted(auth.subagent_by_state.items())
+            )
+            table.add_row("Subagent States", escape(counts))
+    return table
 
 
 def _terminal_section(term: TerminalSessionReadout, theme: Theme) -> RenderableType:
@@ -1137,7 +1344,7 @@ def _terminal_section(term: TerminalSessionReadout, theme: Theme) -> RenderableT
     for row in term.sessions[:_TERMINAL_ROWS]:
         table.add_row(
             escape(row.terminal),
-            escape(row.session_id[-8:]) if row.session_id else "—",
+            escape(tail_terminal_text(row.session_id, 8)) if row.session_id else "—",
             escape(_cwd_label(row.cwd)) if row.cwd else "—",
             fmt_age_seconds(row.age_seconds),
         )

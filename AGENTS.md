@@ -12,25 +12,32 @@
 uv venv .venv --python 3.11
 source .venv/bin/activate
 uv sync --locked --all-extras --dev
-uv run pytest tests/ -q -ra --tb=short -W error::ResourceWarning --cov=hermesd --cov-report=term-missing  # full suite
-uv run pytest tests/ -q --cov=hermesd --cov-report=term-missing  # coverage (CI gate: 96%)
+uv run pytest tests/ -n auto -q -ra --tb=short -W error::ResourceWarning --cov=hermesd --cov-report=term-missing  # full suite
+uv run pytest tests/ -n auto -q --cov=hermesd --cov-report=term-missing  # coverage (CI gate: 96%)
 uv run ruff check .                 # lint
 uv run ruff format --check .        # format check
 uv run mypy hermesd scripts         # type check
 uv run python -m compileall hermesd # compile check
 uv run python scripts/pip_audit_gate.py  # dependency audit (classified gate)
+uvx --from actionlint-py==1.7.12.25 --with shellcheck-py==0.11.0.1 actionlint  # workflow lint
+uvx zizmor==1.33.1 --offline --config .github/zizmor.yml .  # workflow security lint
 uv lock --check                     # lockfile freshness
 uv build                            # package build
-python -m venv /tmp/hermesd-wheel-smoke
-/tmp/hermesd-wheel-smoke/bin/python -m pip install dist/hermesd-*.whl
-/tmp/hermesd-wheel-smoke/bin/hermesd --version
-/tmp/hermesd-wheel-smoke/bin/python -I -m hermesd --version
-/tmp/hermesd-wheel-smoke/bin/python scripts/installed_smoke.py
-python -m venv /tmp/hermesd-sdist-smoke
-/tmp/hermesd-sdist-smoke/bin/python -m pip install dist/hermesd-*.tar.gz
-/tmp/hermesd-sdist-smoke/bin/hermesd --version
-/tmp/hermesd-sdist-smoke/bin/python -I -m hermesd --version
-/tmp/hermesd-sdist-smoke/bin/python scripts/installed_smoke.py
+uv run python scripts/check_wheel_pins.py  # exact-pin wheel check
+WHEEL_SMOKE=$(mktemp -d)
+python -m venv "$WHEEL_SMOKE"
+"$WHEEL_SMOKE/bin/python" -m pip install dist/hermesd-*.whl
+"$WHEEL_SMOKE/bin/hermesd" --version
+"$WHEEL_SMOKE/bin/python" -I -m hermesd --version
+"$WHEEL_SMOKE/bin/python" scripts/installed_smoke.py
+rm -rf "$WHEEL_SMOKE"
+SDIST_SMOKE=$(mktemp -d)
+python -m venv "$SDIST_SMOKE"
+"$SDIST_SMOKE/bin/python" -m pip install dist/hermesd-*.tar.gz
+"$SDIST_SMOKE/bin/hermesd" --version
+"$SDIST_SMOKE/bin/python" -I -m hermesd --version
+"$SDIST_SMOKE/bin/python" scripts/installed_smoke.py
+rm -rf "$SDIST_SMOKE"
 uv run twine check dist/*           # package metadata
 hermesd                              # run the dashboard
 hermesd --hermes-home /path          # custom hermes home
@@ -58,10 +65,11 @@ hermesd/
   collect/        Per-domain readers (sessions, kanban, cron, skills, plugins,
                   operations, curator, config, gateway, migration, logs,
                   redaction, sqlite_util, system, common, recovery,
-                  hosted_rooms, api_runs, desktop_plugins, integrations)
+                  hosted_rooms, api_runs, desktop_plugins, integrations,
+                  fleet, local_runtime, security)
   defaults.py     Shared refresh-rate and log-tail-bytes defaults
   db.py           Read-only SQLite with PRAGMA data_version caching
-  file_cache.py   (mtime, size, inode)-keyed JSON/YAML cache
+  file_cache.py   (mtime, size, inode, mode, ctime)-keyed JSON/YAML cache
   models.py       Pydantic models for DashboardState
   paths.py        Profile-scoped path resolution
   theme.py        Skin/color system (inherits from hermes config.yaml)

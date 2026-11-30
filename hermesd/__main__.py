@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
+import secrets
 import signal
+import stat
 import sys
-import tempfile
 from pathlib import Path
 from types import FrameType
 
@@ -144,42 +146,75 @@ def resolve_profile_name(args: argparse.Namespace) -> str | None:
 
 
 def _snapshot_file_inside_hermes_home(snapshot_file: Path, hermes_home: Path) -> bool:
-    output_path = snapshot_file.expanduser().resolve(strict=False)
-    home_path = hermes_home.expanduser().resolve(strict=False)
-    if output_path == home_path or output_path.is_relative_to(home_path):
-        return True
-    # Path strings miss aliases of the same directory (case-insensitive
-    # filesystems: $d/HOME is $d/home), so compare existing ancestors by identity.
-    try:
-        home_stat = home_path.stat()
-    except OSError:
-        return False
-    for ancestor in (output_path, *output_path.parents):
-        try:
-            if os.path.samestat(ancestor.stat(), home_stat):
-                return True
-        except OSError:
-            continue
-    return False
+    from hermesd.collect.common import _path_is_within
+
+    return _path_is_within(snapshot_file.expanduser(), hermes_home.expanduser())
 
 
-def _write_snapshot_file(output_path: Path, snapshot_text: str) -> None:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    temp_path: Path | None = None
+def _open_snapshot_parent(parent: Path, protected_homes: tuple[Path, ...]) -> int:
+    """Open the resolved output directory without following any new redirects."""
+    from hermesd.collect.common import _resolve_path_or_oserror
+
+    parent = _resolve_path_or_oserror(parent)
+    protected = {_resolve_path_or_oserror(home) for home in protected_homes}
+    protected_ids = set()
+    for home in protected:
+        if parent.is_relative_to(home):
+            raise PermissionError("--snapshot-file must not write under hermes home")
+        with contextlib.suppress(FileNotFoundError):
+            metadata = home.stat()
+            protected_ids.add((metadata.st_dev, metadata.st_ino))
+
+    # Opening each directory for search also permits traversal without listing it.
+    search_mode = getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY))
+    flags = search_mode | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent_fd = os.open(parent.anchor, flags)
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            dir=output_path.parent,
-            prefix=f".{output_path.name}.",
-            delete=False,
-        ) as temp_file:
-            temp_path = Path(temp_file.name)
-            temp_file.write(snapshot_text)
-        os.replace(temp_path, output_path)
+        for part in parent.parts[1:]:
+            try:
+                child_fd = os.open(part, flags, dir_fd=parent_fd)
+            except FileNotFoundError:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, dir_fd=parent_fd)
+                child_fd = os.open(part, flags, dir_fd=parent_fd)
+            os.close(parent_fd)
+            parent_fd = child_fd
+            metadata = os.fstat(parent_fd)
+            if (metadata.st_dev, metadata.st_ino) in protected_ids:
+                raise PermissionError("--snapshot-file must not write under hermes home")
     except BaseException:
-        if temp_path is not None:
-            temp_path.unlink(missing_ok=True)
+        os.close(parent_fd)
         raise
+    return parent_fd
+
+
+def _write_snapshot_file(
+    output_path: Path, snapshot_text: str, protected_homes: tuple[Path, ...] = ()
+) -> None:
+    parent_fd = _open_snapshot_parent(output_path.parent, protected_homes)
+    temp_name: str | None = None
+    try:
+        with contextlib.suppress(FileNotFoundError):
+            output = os.stat(output_path.name, dir_fd=parent_fd, follow_symlinks=False)
+            if stat.S_ISLNK(output.st_mode):
+                raise OSError("--snapshot-file must not be a symlink")
+
+        name = f".hermesd-snapshot-{secrets.token_hex(8)}"
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent_fd)
+        temp_name = name
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as temp_file:
+                temp_file.write(snapshot_text)
+        finally:
+            os.close(fd)
+        os.replace(temp_name, output_path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+    except BaseException:
+        if temp_name is not None:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temp_name, dir_fd=parent_fd)
+        raise
+    finally:
+        os.close(parent_fd)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -189,12 +224,14 @@ def main(argv: list[str] | None = None) -> None:
     if not hermes_home.is_dir():
         print(f"Error: {hermes_home} does not exist", file=sys.stderr)
         sys.exit(1)
-    if args.snapshot_file is not None and _snapshot_file_inside_hermes_home(
-        args.snapshot_file,
-        hermes_home,
-    ):
-        print("Error: --snapshot-file must not write under hermes home", file=sys.stderr)
-        sys.exit(1)
+    if args.snapshot_file is not None:
+        raw_snapshot_path = args.snapshot_file.expanduser()
+        if raw_snapshot_path.is_symlink():
+            print("Error: --snapshot-file must not be a symlink", file=sys.stderr)
+            sys.exit(1)
+        if _snapshot_file_inside_hermes_home(args.snapshot_file, hermes_home):
+            print("Error: --snapshot-file must not write under hermes home", file=sys.stderr)
+            sys.exit(1)
     from hermesd.app import DashboardApp
 
     try:
@@ -222,6 +259,8 @@ def main(argv: list[str] | None = None) -> None:
 
         def _snapshot_signal_handler(sig: int, frame: FrameType | None) -> None:
             interrupted_signal.append(sig)
+            with contextlib.suppress(Exception):
+                app._collector.interrupt_searches()
             signal.signal(sig, signal.SIG_DFL)
 
         previous_sigint = signal.signal(signal.SIGINT, _snapshot_signal_handler)
@@ -239,13 +278,19 @@ def main(argv: list[str] | None = None) -> None:
                 )
                 sys.exit(128 + sig)
             if args.snapshot_file is not None:
-                output_path = args.snapshot_file.expanduser().resolve(strict=False)
-                if _snapshot_file_inside_hermes_home(output_path, hermes_home):
+                output_path = args.snapshot_file.expanduser()
+                if output_path.is_symlink():
+                    print("Error: --snapshot-file must not be a symlink", file=sys.stderr)
+                    sys.exit(1)
+                if any(
+                    _snapshot_file_inside_hermes_home(output_path, home)
+                    for home in (app.root_home, hermes_home)
+                ):
                     print(
                         "Error: --snapshot-file must not write under hermes home", file=sys.stderr
                     )
                     sys.exit(1)
-                _write_snapshot_file(output_path, snapshot_text)
+                _write_snapshot_file(output_path, snapshot_text, (app.root_home, hermes_home))
             else:
                 if args.snapshot_format == "json":
                     print(snapshot_text)
@@ -259,5 +304,14 @@ def main(argv: list[str] | None = None) -> None:
     app.run()
 
 
+def cli() -> None:
+    """Run the command-line entry point with user-facing I/O errors."""
+    try:
+        main()
+    except OSError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
 if __name__ == "__main__":  # pragma: no cover - exercised via subprocess test
-    main()
+    cli()

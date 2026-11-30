@@ -9,6 +9,7 @@ import os
 import re
 import sqlite3
 import time
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -35,6 +36,33 @@ from tests.test_collector_operations import (
     create_projects_db_tables,
     create_verification_evidence_db_tables,
 )
+
+
+def test_running_profile_keeps_its_data_when_its_directory_is_relinked(hermes_home: Path):
+    """Given a changed profile directory, a running dashboard keeps only its last-good rows."""
+    profiles = hermes_home / "profiles"
+    selected = profiles / "coding"
+    other = profiles / "research"
+    selected.mkdir(parents=True)
+    other.mkdir()
+    _write_minimal_state_db(selected / "state.db", "coding-session", "cli")
+    _write_minimal_state_db(other / "state.db", "research-session", "cli")
+
+    with closing(Collector(hermes_home, profile_name="coding")) as collector:
+        assert [s.session_id for s in collector.collect().sessions] == ["coding-session"]
+
+        original = selected.rename(profiles / "coding-saved")
+        selected.symlink_to(other, target_is_directory=True)
+        degraded = collector.collect()
+        assert "sessions" in degraded.health.failed_sources
+        assert [s.session_id for s in degraded.sessions] == ["coding-session"]
+
+        selected.unlink()
+        original.rename(selected)
+        for _ in range(4):
+            recovered = collector.collect()
+        assert "sessions" not in recovered.health.failed_sources
+        assert [s.session_id for s in recovered.sessions] == ["coding-session"]
 
 
 def test_summarize_profile_uses_session_count_reader(hermes_home: Path):
@@ -180,11 +208,13 @@ def test_collect_profiles_preserves_last_good_when_real_profile_db_becomes_unrea
 def test_collect_profiles_preserves_cached_count_when_profile_db_disappears(
     profiled_hermes_home: Path,
 ):
+    profile_home = profiled_hermes_home / "profiles" / "coding"
+    (profile_home / "config.yaml").write_text("{}\n", encoding="utf-8")
     c = Collector(profiled_hermes_home)
     state1 = c.collect()
     assert state1.profiles.profiles[0].session_count == 1
 
-    profile_db = profiled_hermes_home / "profiles" / "coding" / "state.db"
+    profile_db = profile_home / "state.db"
     profile_db.unlink()
     state2 = c.collect()
 
@@ -465,8 +495,8 @@ def test_plugin_catalog_cache_is_read_from_the_shared_root_under_a_profile(
     plugin_dir = profiled_hermes_home / "plugins" / "root-weather"
     plugin_dir.mkdir(parents=True)
     (plugin_dir / "plugin.yaml").write_text("name: root-weather\n")
-    (plugin_dir / ".hermes-catalog.json").write_text(
-        json.dumps({"catalog_name": "root-weather", "sha": "b" * 40})
+    (plugin_dir.parent / ".install-metadata.json").write_text(
+        json.dumps({"root-weather": {"catalog": {"name": "root-weather", "sha": "b" * 40}}})
     )
 
     c = Collector(profiled_hermes_home, profile_name="coding")
@@ -1584,7 +1614,7 @@ def _defined_test_names() -> set[str]:
     names: set[str] = set()
     for path in root.glob("test_*.py"):
         names.update(
-            re.findall(r"^def (test_[A-Za-z0-9_]+)", path.read_text(encoding="utf-8"), re.M)
+            re.findall(r"^def (test_[A-Za-z0-9_]+)", path.read_text(encoding="utf-8"), re.MULTILINE)
         )
     return names
 

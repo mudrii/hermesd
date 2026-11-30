@@ -7,8 +7,154 @@ and this project uses date-based versions in `YYYY.M.D` form.
 
 ## [Unreleased]
 
+## [2026.11.29] - 2026-11-29
+
+[Release notes and verification](docs/releases/2026.11.29.md)
+
+### Added
+
+- **Hermes Agent v0.21.6 → v0.23.5 Upstream Monitoring Sync (Phases 0–2):**
+  - **Unified Gateway Authority, Workers & Durable Subagents:** Reads `runtime_epoch`, `session_admissions`, `worker_executions`, `worker_receipts`, and `resumable_subagents` on the single shared `state.db` connection (metadata/status counts only, zero payloads), plus stat-only `worker-outboxes/` and `logs/managed-worker.log` (`[2] Sessions`, `[8] Logs`, `[12] Operations`).
+  - **Prompt-Cache Lifecycle & Warming Economics:** Parses `sessions.prompt_cache_clock` (redacted routes, warm/cold TTL countdown, confidence tier), classifies learned endpoint rules from `cache/prompt_cache_routes.json`, separates `task='cache_warm'` from `aux` in `[3] Tokens / Cost`, and tracks stat-only `cache/{pruned,spillover}/` disk usage.
+  - **Gateway Resilience, OOM Forensics & In-Flight Updates:** Adds 6-tier `previous_exit_class`, heartbeat OOM counters, `logs/gateway-shutdown-watchdog.log`, `state_db_integrity` exit-diag tags, `parked_profiles`, `active_work`, `api_server.metrics`, `.hermes-update-in-progress` v2, `.hermes-update-paused-gateways.*.json`, `installs/*/bootstrap/*.json`, `telemetry/shared_metrics/process_markers/`, and `backend_migration.json` + `logs/backend-migration.log`.
+  - **Multi-Host Fleet, Bot Relay, Live Bot Chat & Deep Hosted Rooms:** Adds `gateway-connections.json` (public metadata only, zero tokens/headers) + `.corrupt-*`, `bot_relay/` roster/queue counts (zero message bodies), `runtime/bot_live_delivery/` status counts, deep Hosted Rooms tables (`driver_tasks`, `driver_leases`, `owed_revokes` counts, `attachments`/`blobs` bytes, `replicas`), and unsettled `response_store.db` `response_keys`.
+  - **Plugin Auto-Update, Default Plugins & Desktop Plugin Halves:** Surfaces `plugins.{auto_apply,auto_update_check_hours,isolation,disabled_by_update}`, `plugin-update-checks/`, `cache/plugin-update-locks/`, `cache/default-plugins.*` + `logs/default-plugins.log`, Desktop plugin `.hermes-{package,origin}.json` + `desktop-installed-apps.json`, `plugin-data/` disk accounting, and `plugin-data/*/idle-tasks/` counts.
+  - **Managed `llama.cpp` Local Runtime & Package Manager Hygiene:** Monitors `runtimes/llamacpp/{server.json,presets.ini,window_overrides.json,models/}` + `logs/llama-server.log` (strictly dropping `api_key` and never reading `.api_key`), `tools/facts.json` + `facts.corrupt`, `installs/*/environments/`, `cache/partials/`, `sandboxes/`, stat-only `pastes/` + `pastes/pending.json`, `cache/scratch/.prune_stuck.json`, `backups/*.incomplete.zip`, expanded `_KNOWN_DATABASES` (+5 DBs), and read-only `os.statvfs` cron free-space checks.
+  - **Security Posture, Cron/Kanban/Telegram Depth, LSP, FTS & Doctor Parity:** Adds IT-managed `/etc/hermes/config.yaml` locked-key counts (gated to default home, never reading `.env`), `HERMES_CONFIG_BACKEND=remote` notice, `shell-hooks-allowlist.json` mtime-drift checks, stat-only Vault key and ciphertext posture plus validation of the bounded `vault.keyref` pointer, `/yolo` session badges, Webapp public-bind & sign-in checks, paid MCP & event subscription expiry health, `cron/notepad.db` (counts/bytes only, zero values), `cron/admissions/` (status/age only, zero prompts), `cron/cancels/`, `cron/dispatch_held.json`, `deliveries.db` `suppressed` + `delivery_tombstones`, Kanban worker logs/dispatcher lock/`worker_lost`+`pr_acceptance` events, Telegram 429 flood aggregates (zero chat IDs), `lsp/bin/` inventory, `state.db` FTS stale/rebuild/trash diagnostics + recovery lock/emergency backups, v0.23 profile model caches, `shared_metrics` `send_consent_windows`, new log streams (`desktop.update`, `gateway.stdout`, `tool.calls`), stat-only `subagent-timeout-*.log` count, and `doctor_config` checks (shadowed built-in providers, retired `session_reset`, stale `update.installs`).
+
+### Changed
+
+- **Release build reproducibility:** `uv build` now uses one exact build backend set through `[tool.uv] build-constraint-dependencies` (`hatchling==1.33.0` and its build requirements), recorded in `uv.lock`. `[build-system] requires` keeps its range for Nix and downstream builders.
+- **Publish verification:** After upload, the release workflow polls PyPI for up to 10 minutes, retrying transient network errors, and fails unless exactly the built wheel and sdist are published with the SHA-256 digests recorded at build time.
+- **CI speed and scope:** Tests run in parallel with `pytest-xdist` (the local suite runs about twice as fast). Coverage and its 96% gate are measured once, on Python 3.11; other interpreters and macOS run without coverage tracing. The Nix check enables xdist through nixpkgs' pytest-xdist hook. A non-blocking Python 3.15 canary runs outside the required gate.
+- **Workflow linting and alerting:** A required `workflow-lint` job runs pinned `actionlint` (with pinned `shellcheck`) and `zizmor`, and the one accepted zizmor rule is documented in `.github/zizmor.yml`. A failed scheduled Security run opens or updates one tracking issue; that job alone has `issues: write`.
+- **Dependabot:** All ecosystems wait seven days before proposing a version update. uv minor and patch updates are grouped. Docker never moves the `python` base image across minor versions (CI-18).
+- **Static analysis and tests:** mypy runs in full `strict` mode, ruff enforces twelve more rule families, and test fixtures ignore developer git configuration and copy a prebuilt checkpoint repository. A 50 ms wall-clock assertion became a structural check of the log pattern, every timed thread join asserts that the thread finished, and new tests cover gateway launch-home rejection, rendezvous overrides, CLI symlink guards, and input-error recovery.
+
+### Security
+
+- **ReDoS & Secret Redaction:** Eliminated quadratic backtracking in `_SECRET_TEXT_VALUE_RE` and bounded untrusted redaction inputs (`AUD-001`). Closed redaction bypasses on URL fragments, nested query URLs, malformed URL paths, comma-bearing userinfo, shell `-c` / attached flags / `-u user:pass` arguments, route free-text, MCP stderr signatures, pre-truncation slices, and additional bare token prefixes (`xapp-`, `AIza`, `AKIA`/`ASIA`, `gsk_`, `hf_`, `glpat-`, Telegram bot tokens), and redacted/capped previously unredacted collector free-text/command fields (`AUD-003`, `AUD-004`, `AUD-046`). Removed content-based redaction memoization so text that may contain credentials is processed without retaining fingerprints.
+- **Markup & Terminal Sanitization:** Eliminated split-field Rich markup crashes and OSC 8 hyperlink injection across Gateway, Operations, and Kanban panels (`AUD-002`); sanitized untrusted strings before slicing via `truncate_terminal_text`/`tail_terminal_text` (`AUD-008`); hardened ANSI/C1/CR sanitization in panels, `_excerpt`, and app header/footer (`AUD-023`).
+- **Confinement, Traversal, FIFO & SQL Safety:** Rejected symlinked profile homes and confined every profile-scoped reader and `HermesDB` to a frozen resolved `profile_home`; confined `skills/`, `plugins/`, `sessions/`, log streams, and loop-tick sockets; validated single-segment `board_slug`/`job_id` before stat (`AUD-005`, `AUD-006`). Blocked FIFO hangs on SQLite DB opens and `_read_journal_mode` (`AUD-007`). Staged SQLite copies outside the monitored Hermes home, kept SQLite temp stores in memory, and preserved committed data during rollback-journal writes. Rejected symlink targets in `--snapshot-file` (`AUD-011`). Escaped column identifiers and allowlisted `_read_schema_version` (`AUD-016`).
+- **CI/CD & Dependencies:** Upgraded locked dev dependencies (`certifi`, `filelock`, `msgpack>=1.2.3`, `urllib3`) to clear all 15 `pip-audit` advisories (`AUD-013`). Prevented `ci.yml` concurrency from cancelling or collapsing `main` push runs so each push produces its own release-eligibility CI evidence (`AUD-014`). Added `persist-credentials: false` across workflows, isolated release smoke copies + SHA-256 verification in `python-publish.yml`, multi-Python/locked `security.yml` audits, and hardened `scripts/{check_wheel_pins,pip_audit_gate,release_eligibility,installed_smoke}.py`, `Dockerfile`, and `flake.nix` (`AUD-034`, `AUD-035`, `AUD-036`, `AUD-051`, `AUD-052`).
+
+### Fixed
+
+- Keep the resolved Hermes Agent release name in the header when a busy checkout's tag scan times out for the same commit, instead of showing `git.<sha>` until the retry.
+- Mark Kanban and Checkpoints failed when `kanban/boards/_archived/` or `checkpoints/store/projects/` cannot be read, including a directory that lists but denies access to its entries (which Python 3.14 reports as empty), and keep the last good archived-board count and checkpoint workdir labels. A removed directory clears that retained data.
+- Keep cached PR monitor rows while reporting an incomplete scan after a monitor file or directory read fails. Preserve the last-good MoA summary and mark the trace source unreadable after a trace read failure. A trace rotated away between listing and reading yields to the next newest trace instead of failing the source.
+- Refresh cached JSON and YAML reads after permission-only or ACL-only changes. The file cache signature now includes file mode and change time.
+- Apply the legacy Agent's validity rules to a leftover `.update_check` file: it must match the installed HEAD when it names one, and it expires 24 hours after a completed check or one hour after a failed check. A source check recorded for an older HEAD now reports stale evidence instead of reviving the legacy file, and current root evidence for the same install outranks a missing, expired, failed, or superseded record in a profile launch home.
+- Treat nonfinite driver lease expiries in pending Hosted Rooms handoffs as expired, so they no longer hide another room's live lease.
+- Keep advancing Cron delivery and Hosted Rooms ages during an outage that follows a read raced by a concurrent write.
+- Classify Cron claims as wedged only when their live owner is verified and the observed timeout has elapsed. Display other silent claims separately.
+- Advance Cron delivery ages and Hosted Rooms expiries from retained timestamps during a database outage. Preserve exact last-good totals when recomputation requires the database.
+- Show expired or unverified Gateway update evidence separately from a current update check.
+- Keep lifetime model usage available and mark the 24-hour and 7-day model totals unavailable when an older database lacks `last_seen`.
+- Refresh partial GGUF counts as soon as the directory visit budget grows.
+- Keep Docker's default Git ownership checks and validate dependency markers that can apply to ordinary, non-extra installs.
+- Keep cold Kanban refreshes healthy and absent when the root database path is rejected, while preserving last-good data after a warm replacement.
+- Report incomplete PR monitor and MoA trace scans. Give MoA traces their own health source so a read failure preserves the last-good trace readout and leaves other Operations data free to refresh.
+- Treat nonfinite Hosted Rooms peer expiries as expired in both cached and exact counts.
+- Apply collector directory visit limits before filtering or sorting entries.
+- Report exact Hosted Rooms peer-reservation counts when the expiry inventory exceeds the cache limit.
+- Keep snapshot exports bound to their validated output directory throughout the atomic write.
+- Keep Hosted Rooms retirement counts visible when the target database contains only retirement records.
+- Preserve Cron execution, project, and verification history when a SQLite path becomes a broken symlink.
+- Sanitize Memory drift-backup filenames and Hosted Rooms handoff labels before rendering.
+- Keep Git metadata reads within the Hermes home, including linked worktrees.
+- Preserve last-good SQLite data when a database path becomes a broken symlink, and avoid double-counting Hosted Rooms during a degraded handoff.
+- Check async delegation owners against their recorded process start time when available, and expose the evidence in the Operations panel and the snapshot's `owner_identity` field.
+- Reject symlink loops while resolving SQLite protection roots and snapshot paths across Python 3.11–3.14.
+- Enforce each file reader's byte limit when returning a last-good cached document.
+- Keep prompt-cache routes visible when individual gap samples are invalid and classify them only from evidence in the route store.
+- Keep configuration, gateway, and authority health tied to their own files across repeated refreshes and profile switches.
+- Preserve imported hosted rooms in named profiles after gateway handoff and count migrated records once.
+- Align API response, cron dispatch, pending paste, package facts, and plugin lock counts with Hermes Agent v0.23.5.
+- Preserve last-good cron notepad totals during read failures while job refreshes continue independently.
+- Bound managed-config parsing and check approved shell-hook metadata inside the selected profile.
+- Keep local configuration and prompt-cache routes through brief file-replacement gaps. Scope the ambient remote-backend setting to the default Hermes home.
+- Redact Desktop plugin origins and all prompt-cache route fields before exporting them.
+- Share a bounded local model inventory across panels, verify router identity, and read backup and scratch markers from their upstream scopes.
+- Separate running, installed, and update-target Gateway versions, and route launch metadata through the verified profile.
+- Cache redacted migration and prompt-cache readouts without retaining their source documents.
+- Verify plugin catalog provenance against installer receipts and recognize annotated-tag pins.
+- Read Desktop plugin package and origin markers from the tagged writer schema and handle installed-app lists directly.
+- Interpret bootstrap step results, paused gateway owners, Bot receipt ages, supervisor diagnostics, and profile model-cache schemas.
+- Display the Gateway API Server's daily request and latency metrics from the current writer format.
+- Align Kanban board archives, claim counters, and subagent authority status with the persisted Agent records.
+- Reuse local Git version probes between refreshes and bound discovery of legacy update records.
+- Report dead Cron ticker writers, persisted retry attempts, and recent cancellation markers.
+- Batch checkpoint ref reads and reuse ancestry counts while checkout metadata stays confined.
+- Show Gateway activity, update receipts, and migration settings from the evidence available for each section.
+- Keep shared databases visible under named profiles and use one profile roster for inventory and Kanban notifications.
+- Report MCP renewals separately from expiry and align Webapp, webhook, Relay, LSP, and Doctor status with local evidence.
+- Restrict update-install path checks to the local default Hermes home.
+- Read delegated updater identities and the short in-flight grace period from v2 update markers.
+- Reuse memory and plugin task scans and read only usable default-plugin result records.
+- Preserve the last good Cron admission, cancellation, and hold counts independently during failures.
+- Improve panel readability for profile deletions, plugin lifecycle, cache rules, and file-specific log rotation.
+- Bound Kanban block-kind summaries and sanitize exported task and session labels.
+- Distinguish open consent windows from retained history and count only the standalone file in hosted-room storage size.
+- Reject stale Gateway PID markers when the recorded process identity has been disproved.
+- Count hosted-room work evidence by record type without reading its contents.
+- Recover fleet and Bot journals independently, verify process-marker ownership, and match plugin cadence checks to the current profile install.
+- Invalidate saved prompt-cache deadlines when session identity, route, or compaction generation changes.
+- Verify Curator run-claim ownership and display whether the claim blocks takeover.
+- Follow the verified Gateway launch home for the tool-call log.
+- Include named Kanban boards in the bounded worker-log inventory.
+- Keep shell-hook approvals, vault posture, MCP subscriptions, and Telegram cooldowns independent during read failures.
+- Preserve llama.cpp server state, tool-package facts, and pending-paste totals independently during read failures.
+- Show the last Cron failure, retry attempt, unverified delivery, and execution progress in detail view.
+- Distinguish retained emergency database backups from abandoned staging files.
+- Show response idempotency and Hosted Rooms driver, revoke, attachment, and replica totals in Operations.
+- Count a present legacy memory-provider failure marker even when it has no numeric payload.
+- Keep readable Hosted Rooms stores refreshing through a sibling-store failure and preserve handoff ownership during recovery.
+- Show plugin activation conflicts, update cadence, installer activity, and recorded Desktop app totals.
+- Show verified prompt-cache status and countdowns in Sessions and summarize the observed states in Tokens.
+- Keep the interactive dashboard and keyboard navigation working in a terminal with `--no-color`.
+- Count Ollama Cloud models from the tagged cache format and report Desktop-only encrypted Gateway tokens as unavailable to Agent.
+- Refresh Curator boot identity and compare whole-second process observations at their usable precision.
+- Bound YAML parsing across config, theme, and skill readers. Preserve security readouts during failed replacements and track hook drift and subscription expiry.
+- Sanitize status and plugin metadata before export, reject unsafe Desktop registry replacements, and bound Hosted Rooms handoff reads.
+- Confine installed Git and checkpoint reads, reuse unchanged ref results, and keep Gateway identity, update, drain, and version evidence current.
+- Retry inventory walks cut short by the refresh budget, recognize uppercase GGUF files, and retain unrelated SQLite snapshots during eviction.
+- Reuse unchanged Cron notepad and response-store summaries and skip unnecessary session JSON lookups.
+- Preserve Fleet, plugin, and Gateway update-marker state during source errors without freezing healthy sibling reads.
+- Share bounded Hermes home and install-directory listings between the Fleet, Gateway update-marker, and package-inventory readers during a refresh. Each affected source keeps its own last-good values on a listing failure.
+- Preserve package inventory, including unreadable nested environments and sandboxes, along with runtime presets and authority outbox totals when their sources cannot be read.
+- Normalize legacy Kanban claim times, isolate worker log errors, and reuse the root board query.
+- Keep priority alerts, alert overflow, and completed emergency backup counts visible in compact Operations. Show runtime and Gateway evidence in detail, disclose clipped lists, and give subagent state counts a separate row from owner status.
+- Allow sub-second clock skew when reading active Cron hold markers.
+- Match saved prompt-cache route and generation eligibility to Agent v0.23.5 and cache only the redacted clock projection.
+- Reuse Cron delivery and API-run evidence across unchanged reads. Recompute ages, deadlines, and owner liveness every refresh.
+- Retain last-good JSON per reader byte limit and exercise FIFO and terminal-markup boundaries.
+- Reuse confined Hosted Rooms, llama.cpp, and pending-paste readouts while refreshing timestamps, ownership, and deadlines.
+- Use one SQLite change fingerprint for snapshots and summaries. Keep verified checkpoint refs visible during a temporary loss of `HEAD`.
+- Bind each dashboard run to the Hermes home's resolved target. Accept explicit empty config mappings and keep Config and Local Runtime in sync when `config.yaml` is removed.
+- Reject malformed Fleet registry collections, refresh server liveness and paste expiry from last-good records, and count every deadline in a bounded Telegram journal.
+- Disclose capped package inventories and require distinct positions for split GGUF shards.
+- Reconcile the Gateway drain and update views with current boot and version evidence. Select the highest reachable stable Git release and sanitize Gateway JSON status text.
+- Apply the Agent's Curator claim timeout and distinguish native process observations from the whole-second fallback.
+- Keep pending Hosted Rooms visible until target copy or retirement is confirmed. Verify modern Kanban worker identities and retained API run owners using recorded process evidence.
+- Normalize legacy Kanban timestamps before sorting, count recent Cron failure tombstones, and compare stored prompt-cache routes as written by the Agent.
+- Keep Gateway and Operations warnings visible in short dashboard rows and show the Sessions prompt-cache scan limit even when the inspected window has no clocks.
+- Keep the Gateway serving state, priority warnings, and overflow visible in compact rows. Label the local GGUF counts as filesystem inventory.
+- Keep plugin discovery and installed-app counts available during optional Desktop metadata failures. Reject Fleet registries with malformed entries and preserve the last good summary.
+- Advance API run deadlines and owner liveness during store read failures. Identify expiry totals retained from the last readable snapshot.
+- Recognize exited, unreaped processes and compare modern Kanban births at native precision. Honor the Curator claim grace period while its owner metadata is incomplete.
+- Reuse the Cron failure query across refreshes when old tombstones fall outside the 24-hour window, and invalidate legacy checkpoint counts when shallow history changes.
+- Verify local linked Git checkout versions and HEAD-scoped update records when the shared Git store is confined to the Hermes home.
+- **v0.23 Upstream Drift Alignment (Phase 0):** Updated checkpoints v2 store (`checkpoints/store/` + `.gc-pending` + `legacy-*`), cron cancelled/missed execution counters, `ticker_heartbeat <epoch> <pid>`, pending-only suggestions, Curator per-state usage and recent ledger activity, WA-19 dual-store hosted rooms (`state.db` + `shared-state.db` on single shared `HermesDB` open) & new event kinds, `runs_idempotency.db` closed tombstones, profile-scoped `response_store.db`, 16 MiB/24h TTL plugin catalog + SSH URL normalization + dir-keyed `.install-metadata.json` provenance + `IN_BOTH_LISTS`, gateway `draining`/`starting` liveness, `.drain_request.json` boot-epoch & 1h TTL, `host-gateway.json` rendezvous discovery, `sessions.{created_source,compression_overload_streak,auto_archived}`, `profiles/.deleted/` tombstones & ghost filtering, Kanban 900s claim TTL & `board.json` validation, `memories/*.bak.*` drift backups & char-budget gauges, dead MCP supervisor regex, and expanded rotated log tracking.
+
+- **Resilience & Numeric Bounds:** Guarded against `OverflowError` on huge JSON/YAML integers (`AUD-009`), permanent `_signature_cached` poisoning on transient `PermissionError` (`AUD-010`), uncaught `RecursionError`/`ValueError`/SQLite typing crashes (`AUD-018`), `NaN`/`±inf` panel crashes and collector corruption (`AUD-019`), boolean-to-PID-1 / breaker-bypass coercions (`AUD-020`), and disarmed loop-tick probing (`AUD-021`). Reported malformed JSON/YAML sources on the first refresh and converted symlink-loop `RuntimeError` failures into clean `OSError` handling across CLI and SQLite paths.
+- **Collectors, SQLite & Subprocesses:** Fixed WAL signature TOCTOU, `0444` retry permission error, per-instance snapshot caches, thread-safe root resolution, and cache-preservation/staleness gaps (`AUD-022`, `AUD-025`). Tracked `-journal` sidecars in SQLite source signatures, included substring `LIKE` matches alongside FTS5 results without swallowing `SQLITE_INTERRUPT`, isolated per-repo checkpoint failures while keeping Git reads local and retrying failed commands. Fixed SQL `NULL`/`MIN(0)`/capped-count/multi-child bugs (`AUD-026`), log-health scanner exit/pruning/bounds (`AUD-027`), busy-home recovery/plugin kill-list/skills/scan-cap defects (`AUD-028`, `AUD-047`, `AUD-048`), Python 3.14 `_exists_strict` regressions (`AUD-039`, `AUD-040`), timestamp edge cases (`AUD-043`), `ps` `LC_ALL=C` locale parsing and Docker `git safe.directory` (`AUD-030`).
+- **Panels & TUI Runtime:** Preserved the full version string in narrow headers and reported export errors consistently through both CLI entry points (`hermesd` and `python -m hermesd`). Counted all distinct models and total input and output tokens across 24h/7d usage windows beyond the 50-row display limit, and labelled fallback session costs as estimated. Fixed wrapped log-line clipping and `G` scrolling in Logs detail (`AUD-012`), malformed/oversized CSI input wedges, sticky `_input_error`, signal handler restoration, and `LC_ALL=C` UTF-8 snapshot encoding (`AUD-024`). Unified binary byte formatting (`fmt_bytes`) and rollover handling (`AUD-031`), aligned Tokens/Sessions cost display with per-row `cost_is_estimated` (`AUD-032`), and resolved compact/detail mismatches and unrendered fields (`AUD-033`, `AUD-049`). Memoized hot collector/panel paths and bounded caches (`AUD-017`, `AUD-029`).
+
 ### Documentation
 
+- Updated `SECURITY.md`, `.codex/rules/source-ownership.md`, `AGENTS.md`, `CONTRIBUTING.md`, `.github/pull_request_template.md`, `README.md`, and `docs/ci-release-policy.md` (`AUD-015`, `AUD-037`, `AUD-050`, `AUD-053`).
+- Document the `workflow-lint` gate, coverage on Python 3.11, the Python 3.15 canary, post-publish verification and its recovery steps, the scheduled-failure alert, Dependabot cooldown and grouping, and the build-backend pins in `docs/ci-release-policy.md`, and add the workflow-lint commands to the contributor gate lists. `SECURITY.md` now lists the installed Agent version probe among the local `git` reads.
 - Correct the README's current-release references, macOS process detection, log-read budgets, Escape/filter behavior, and local wheel-pin validation command. Expand the 2026.9.26 release notes with per-panel changes, CLI limits, upgrade instructions, verification links, and JSON migration paths/examples under `state`.
 
 ## [2026.9.26] - 2026-09-26

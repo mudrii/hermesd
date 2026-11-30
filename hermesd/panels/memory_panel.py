@@ -8,7 +8,7 @@ from rich.text import Text
 
 from hermesd.models import DashboardState, MemoryOverview
 from hermesd.panels.formatting import escape_terminal_text as escape
-from hermesd.panels.formatting import sanitize_terminal_text, section_heading
+from hermesd.panels.formatting import fmt_bytes, sanitize_terminal_text, section_heading
 from hermesd.theme import Theme
 
 
@@ -23,9 +23,15 @@ def _render_compact(state: DashboardState, theme: Theme) -> Panel:
     lines = Text()
     lines.append("  Provider: ", style=theme.ui_label)
     lines.append(sanitize_terminal_text(memory.provider) or "builtin", style=theme.banner_text)
+    if memory.provider_disabled:
+        lines.append(" (⚠ disabled)", style=theme.ui_warn)
+    if memory.provider_migration_failures:
+        lines.append(f" (⚠ migration x{memory.provider_migration_failures})", style=theme.ui_error)
     lines.append("\n")
     lines.append("  Files: ", style=theme.ui_label)
     lines.append(f"{memory.memory_file_count}", style=theme.ui_accent)
+    if memory.drift_backup_count:
+        lines.append(f"  ⚠ {memory.drift_backup_count} drift backup(s)", style=theme.ui_warn)
     lines.append("\n")
     lines.append("  SOUL: ", style=theme.ui_label)
     lines.append(_soul_compact_label(memory), style=theme.banner_text)
@@ -47,10 +53,32 @@ def _render_detail(state: DashboardState, theme: Theme) -> Panel:
     summary = Table(box=None, show_header=False, padding=(0, 2))
     summary.add_column("Key", style=theme.ui_label, min_width=14)
     summary.add_column("Value", style=theme.banner_text, ratio=1)
-    summary.add_row("Provider", escape(memory.provider) if memory.provider else "builtin")
+    provider_label = escape(memory.provider) if memory.provider else "builtin"
+    if memory.provider_disabled:
+        provider_label += " (⚠ disabled)"
+    if memory.provider_migration_failures:
+        provider_label += f" · migration failed x{memory.provider_migration_failures}"
+    summary.add_row("Provider", provider_label)
     summary.add_row("Memory Files", str(memory.memory_file_count))
-    summary.add_row("MEMORY.md", f"{memory.memory_word_count} words")
-    summary.add_row("USER.md", f"{memory.user_word_count} words")
+    if memory.drift_backup_count:
+        backups_preview = ", ".join(
+            sanitize_terminal_text(name) for name in memory.drift_backup_files[:3]
+        )
+        hidden = max(0, memory.drift_backup_count - min(3, len(memory.drift_backup_files)))
+        count = memory.drift_backup_count
+        noun = "backup" if count == 1 else "backups"
+        preview = f" ({backups_preview})" if backups_preview else ""
+        suffix = f" (+{hidden} more)" if hidden else ""
+        summary.add_row(
+            "Drift Backups",
+            Text(f"⚠ {count} drift {noun}{preview}{suffix}", style=theme.ui_warn),
+        )
+    for name, words, chars, limit in (
+        ("MEMORY.md", memory.memory_word_count, memory.memory_char_count, memory.memory_char_limit),
+        ("USER.md", memory.user_word_count, memory.user_char_count, memory.user_char_limit),
+    ):
+        style = theme.ui_warn if limit and chars > limit else theme.banner_text
+        summary.add_row(name, Text(f"{words} words ({chars} / {limit} chars)", style=style))
     summary.add_row("SOUL.md", _soul_summary(memory.soul_size_bytes, memory.soul_excerpt))
     if (
         memory.skill_usage_count
@@ -115,6 +143,7 @@ def _soul_compact_label(memory: MemoryOverview) -> str:
 def _soul_summary(size_bytes: int, excerpt: str) -> str:
     if size_bytes <= 0:
         return "missing"
+    size_label = f"{size_bytes} bytes" if size_bytes < 1024 else fmt_bytes(size_bytes)
     if excerpt:
-        return f"{size_bytes} bytes"
-    return f"{size_bytes} bytes (empty)"
+        return size_label
+    return f"{size_label} (empty)"

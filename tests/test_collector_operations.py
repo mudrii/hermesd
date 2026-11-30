@@ -9,6 +9,8 @@ import shutil
 import sqlite3
 import subprocess
 import time
+from collections.abc import Sequence
+from contextlib import closing
 from pathlib import Path
 from subprocess import CompletedProcess
 
@@ -23,7 +25,7 @@ from hermesd.collector import (
     Collector,
     _git_checkpoint_summary,
 )
-from hermesd.models import PRMonitorSummary
+from hermesd.models import PRMonitorSummary, WorkerIdentity
 from hermesd.panels import render_panel
 from hermesd.theme import Theme
 from tests.conftest import (
@@ -139,6 +141,7 @@ def test_collect_operations_handles_empty_caches_and_corrupt_pr_monitor(hermes_h
     assert caches["models_dev_cache.json"].provider_count == 0
     assert caches["models_dev_cache.json"].model_count == 0
     assert state.operations.pr_monitors == []
+    assert state.operations.pr_monitor_scan_incomplete
     c.close()
 
 
@@ -357,6 +360,395 @@ def test_collect_moa_config_and_trace_inventory(hermes_home: Path):
     c.close()
 
 
+def test_operations_discloses_capped_pr_monitor_and_moa_scans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monitors = tmp_path / "pr-monitor"
+    traces = tmp_path / "moa-traces"
+    monitors.mkdir()
+    traces.mkdir()
+    monkeypatch.setattr(collector_module, "_BOUNDED_SCAN_LIMIT", 3)
+
+    with closing(Collector(tmp_path)) as collector:
+        empty = collector.collect()
+        assert not empty.operations.pr_monitor_scan_incomplete
+        assert empty.operations.moa_trace_scan_status == "complete"
+
+        for index in range(4):
+            (monitors / f"{index}.json").write_text(json.dumps({"repo": f"example/{index}"}))
+            (traces / f"{index}.jsonl").write_text(json.dumps({"status": "ok"}) + "\n")
+
+        capped = collector.collect()
+        assert len(capped.operations.pr_monitors) == 3
+        assert capped.operations.moa_trace_count == 3
+        assert capped.operations.pr_monitor_scan_incomplete
+        assert capped.operations.moa_trace_scan_status == "incomplete"
+        compact = render_to_str(render_panel(12, capped, Theme()), no_color=True)
+        assert "PR Monitors: 3 (incomplete)" in compact
+        assert "MoA Traces: 3 (incomplete)" in compact
+
+        for directory in (monitors, traces):
+            for path in directory.iterdir():
+                path.unlink()
+            for index in range(3):
+                (directory / f"{index}.txt").touch()
+
+        capped_empty = collector.collect()
+        assert capped_empty.operations.pr_monitors == []
+        assert capped_empty.operations.moa_trace_count == 0
+        assert capped_empty.operations.pr_monitor_scan_incomplete
+        assert capped_empty.operations.moa_trace_scan_status == "incomplete"
+        detail = render_to_str(render_panel(12, capped_empty, Theme(), detail=True), no_color=True)
+        assert "PR monitor scan incomplete" in detail
+        assert "MoA trace scan incomplete" in detail
+
+        (monitors / "2.txt").unlink()
+        (traces / "2.txt").unlink()
+        complete_empty = collector.collect().operations
+        assert complete_empty.pr_monitors == []
+        assert complete_empty.moa_trace_count == 0
+        assert not complete_empty.pr_monitor_scan_incomplete
+        assert complete_empty.moa_trace_scan_status == "complete"
+
+
+def test_pr_monitor_file_read_failure_preserves_rows_and_discloses_incomplete_scan(
+    hermes_home: Path,
+) -> None:
+    path = hermes_home / "pr-monitor-demo.json"
+    path.write_text('{"repo": "acme/widget"}')
+    with closing(Collector(hermes_home)) as collector:
+        first = collector.collect()
+        assert not first.operations.pr_monitor_scan_incomplete
+        assert [monitor.repo for monitor in first.operations.pr_monitors] == ["acme/widget"]
+
+        path.chmod(0)
+        try:
+            if not _unreadable(path):
+                pytest.skip("cannot enforce file read permissions")
+            degraded = collector.collect()
+            with closing(Collector(hermes_home)) as cold:
+                cold_state = cold.collect()
+        finally:
+            path.chmod(0o600)
+
+        assert degraded.operations.pr_monitor_scan_incomplete
+        assert degraded.operations.pr_monitors == first.operations.pr_monitors
+        assert "operations" not in degraded.health.failed_sources
+        assert cold_state.operations.pr_monitor_scan_incomplete
+        assert cold_state.operations.pr_monitors == []
+
+        assert not collector.collect().operations.pr_monitor_scan_incomplete
+        path.write_text('{"repo":')
+        torn = collector.collect()
+        assert torn.operations.pr_monitor_scan_incomplete
+        assert torn.operations.pr_monitors == first.operations.pr_monitors
+
+        path.write_text('{"repo": "acme/recovered"}')
+        recovered = collector.collect()
+        assert not recovered.operations.pr_monitor_scan_incomplete
+        assert [monitor.repo for monitor in recovered.operations.pr_monitors] == ["acme/recovered"]
+
+
+@pytest.mark.parametrize("mode", [0, 0o600])
+def test_pr_monitor_directory_read_failure_preserves_rows_and_discloses_incomplete_scan(
+    hermes_home: Path, mode: int
+) -> None:
+    monitors = hermes_home / "pr-monitor"
+    monitors.mkdir()
+    (monitors / "a.json").write_text('{"repo": "acme/a"}')
+    (monitors / "b.json").write_text('{"repo": "acme/b"}')
+    (hermes_home / "pr-monitor-root.json").write_text('{"repo": "acme/root"}')
+    with closing(Collector(hermes_home)) as collector:
+        first = collector.collect()
+        assert [m.repo for m in first.operations.pr_monitors] == ["acme/a", "acme/b", "acme/root"]
+        assert not first.operations.pr_monitor_scan_incomplete
+
+        monitors.chmod(mode)
+        try:
+            if not _unreadable(monitors / "a.json"):
+                pytest.skip("cannot enforce directory permissions")
+            degraded = collector.collect()
+            with closing(Collector(hermes_home)) as cold:
+                cold_state = cold.collect()
+        finally:
+            monitors.chmod(0o700)
+
+        assert degraded.operations.pr_monitor_scan_incomplete
+        assert degraded.operations.pr_monitors == first.operations.pr_monitors
+        assert "operations" not in degraded.health.failed_sources
+        assert cold_state.operations.pr_monitor_scan_incomplete
+        assert [m.repo for m in cold_state.operations.pr_monitors] == ["acme/root"]
+
+        (monitors / "b.json").unlink()
+        recovered = collector.collect()
+        assert not recovered.operations.pr_monitor_scan_incomplete
+        assert [m.repo for m in recovered.operations.pr_monitors] == ["acme/a", "acme/root"]
+
+        shutil.rmtree(monitors)
+        removed = collector.collect()
+        assert not removed.operations.pr_monitor_scan_incomplete
+        assert [m.repo for m in removed.operations.pr_monitors] == ["acme/root"]
+
+        # A removed directory's rows must not be revived by a later failure.
+        monitors.mkdir()
+        (monitors / "c.json").write_text('{"repo": "acme/c"}')
+        monitors.chmod(mode)
+        try:
+            revived = collector.collect()
+        finally:
+            monitors.chmod(0o700)
+        assert revived.operations.pr_monitor_scan_incomplete
+        assert [m.repo for m in revived.operations.pr_monitors] == ["acme/root"]
+
+
+def test_moa_trace_rotated_after_listing_uses_the_next_newest_trace(
+    hermes_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace_dir = hermes_home / "moa-traces"
+    trace_dir.mkdir()
+    older = trace_dir / "older.jsonl"
+    older.write_text('{"status": "older"}\n')
+    os.utime(older, (1_000, 1_000))
+    newer = trace_dir / "newer.jsonl"
+    newer.write_text('{"status": "newer"}\n')
+    real_mtime = collector_module._safe_mtime
+
+    def rotate_after_selection(path: Path) -> float:
+        value = real_mtime(path)
+        if path == newer and path.exists():
+            path.unlink()
+        return value
+
+    with closing(Collector(hermes_home)) as collector:
+        monkeypatch.setattr(collector_module, "_safe_mtime", rotate_after_selection)
+        state = collector.collect()
+
+    assert "moa_traces" not in state.health.failed_sources
+    assert state.operations.moa_trace_scan_status == "complete"
+    assert state.operations.moa_trace_count == 1
+    assert state.operations.moa_trace_newest_session_id == "older"
+    assert state.operations.moa_trace_latest_record_summary == "older"
+
+
+def test_moa_traces_all_rotated_after_listing_report_only_the_scan_status(
+    hermes_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace_dir = hermes_home / "moa-traces"
+    trace_dir.mkdir()
+    older = trace_dir / "older.jsonl"
+    older.write_text('{"status": "older"}\n')
+    os.utime(older, (1_000, 1_000))
+    newer = trace_dir / "newer.jsonl"
+    newer.write_text('{"status": "newer"}\n')
+    real_mtime = collector_module._safe_mtime
+
+    def rotate_everything_after_selection(path: Path) -> float:
+        value = real_mtime(path)
+        if path.parent == trace_dir:
+            path.unlink(missing_ok=True)
+        return value
+
+    with closing(Collector(hermes_home)) as collector:
+        monkeypatch.setattr(collector_module, "_safe_mtime", rotate_everything_after_selection)
+        state = collector.collect()
+
+    assert not older.exists() and not newer.exists()
+    assert "moa_traces" not in state.health.failed_sources
+    assert state.operations.moa_trace_scan_status == "complete"
+    assert state.operations.moa_trace_count == 0
+    assert state.operations.moa_trace_newest_session_id == ""
+    assert state.operations.moa_trace_latest_record_summary == ""
+
+
+def test_moa_latest_trace_read_failure_preserves_last_good_details(hermes_home: Path) -> None:
+    trace_dir = hermes_home / "moa-traces"
+    trace_dir.mkdir()
+    trace = trace_dir / "session.jsonl"
+    trace.write_text('{"status": "ok"}\n{"torn":\n')
+    build_stamp = hermes_home / "desktop-build-stamp.json"
+    build_stamp.write_text('{"stamp": "old"}')
+
+    with closing(Collector(hermes_home)) as collector:
+        first = collector.collect()
+        assert first.operations.moa_trace_latest_record_summary == "ok"
+        assert first.operations.moa_trace_latest_record_keys == ["status"]
+        assert first.operations.moa_trace_scan_status == "complete"
+
+        build_stamp.write_text('{"stamp": "new"}')
+        trace.chmod(0)
+        try:
+            if not _unreadable(trace):
+                pytest.skip("cannot enforce file read permissions")
+            degraded = collector.collect()
+            with closing(Collector(hermes_home)) as cold:
+                cold_state = cold.collect()
+        finally:
+            trace.chmod(0o600)
+
+        assert degraded.operations.moa_trace_count == 1
+        assert degraded.operations.moa_trace_latest_record_summary == "ok"
+        assert degraded.operations.moa_trace_latest_record_keys == ["status"]
+        assert degraded.operations.moa_trace_scan_status == "unreadable"
+        assert degraded.operations.desktop_build_stamp == "new"
+        assert "moa_traces" in degraded.health.failed_sources
+        assert "operations" not in degraded.health.failed_sources
+        assert cold_state.operations.moa_trace_scan_status == "unreadable"
+        assert "moa_traces" in cold_state.health.failed_sources
+
+        trace.write_text('{"event": "recovered"}\n')
+        recovered = collector.collect()
+        assert recovered.operations.moa_trace_latest_record_summary == "recovered"
+        assert recovered.operations.moa_trace_scan_status == "complete"
+        assert "moa_traces" not in recovered.health.failed_sources
+
+
+def test_collect_moa_permission_failure_preserves_traces_and_updates_unrelated_operations(
+    hermes_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace_dir = hermes_home / "moa-traces"
+    trace_dir.mkdir()
+    trace = trace_dir / "session.jsonl"
+    trace.write_text('{"status": "ok"}\n')
+    build_stamp = hermes_home / "desktop-build-stamp.json"
+    build_stamp.write_text('{"stamp": "old"}')
+
+    with closing(Collector(hermes_home)) as collector:
+        first = collector.collect()
+        assert first.operations.moa_trace_count == 1
+        assert first.operations.desktop_build_stamp == "old"
+        scandir = os.scandir
+
+        def deny_trace_listing(path: Path):
+            if path == trace_dir:
+                raise PermissionError("fixture trace directory unavailable")
+            return scandir(path)
+
+        build_stamp.write_text('{"stamp": "new"}')
+        with monkeypatch.context() as context:
+            context.setattr(os, "scandir", deny_trace_listing)
+            for _ in range(2):
+                stale = collector.collect()
+                assert stale.operations.moa_trace_count == 1
+                assert stale.operations.moa_trace_latest_record_summary == "ok"
+                assert stale.operations.moa_trace_scan_status == "unreadable"
+                assert stale.operations.desktop_build_stamp == "new"
+                assert "moa_traces" in stale.health.failed_sources
+                assert "operations" not in stale.health.failed_sources
+
+        for detail in (False, True):
+            rendered = render_to_str(render_panel(12, stale, Theme(), detail=detail), no_color=True)
+            assert "MoA trace scan unreadable" in rendered
+
+        trace.unlink()
+        recovered = collector.collect()
+        assert recovered.operations.moa_trace_count == 0
+        assert recovered.operations.moa_trace_scan_status == "complete"
+        assert recovered.operations.desktop_build_stamp == "new"
+        assert "moa_traces" not in recovered.health.failed_sources
+
+
+def test_collect_moa_and_operations_keep_independent_last_good_state(
+    hermes_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace_dir = hermes_home / "moa-traces"
+    trace_dir.mkdir()
+    trace = trace_dir / "session.jsonl"
+    trace.write_text('{"status": "first"}\n')
+    db_path = hermes_home / "projects.db"
+    project_sql = "INSERT INTO projects (id, slug, name, created_at) VALUES (?, ?, ?, ?)"
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        create_projects_db_tables(conn, optional=False)
+        conn.execute(project_sql, ("p1", "old", "Old", "2026-07-10T00:00:00Z"))
+
+    scandir = os.scandir
+
+    def deny_trace_listing(path: Path):
+        if path == trace_dir:
+            raise PermissionError("fixture trace directory unavailable")
+        return scandir(path)
+
+    with closing(Collector(hermes_home)) as collector:
+        first = collector.collect()
+        assert first.operations.project_count == 1
+        assert first.operations.moa_trace_latest_record_summary == "first"
+
+        with closing(sqlite3.connect(db_path)) as conn, conn:
+            conn.execute(project_sql, ("p2", "new", "New", "2026-07-11T00:00:00Z"))
+        with monkeypatch.context() as context:
+            context.setattr(os, "scandir", deny_trace_listing)
+            trace_failed = collector.collect()
+        assert trace_failed.operations.project_count == 2
+        assert trace_failed.operations.moa_trace_latest_record_summary == "first"
+        assert trace_failed.operations.moa_trace_scan_status == "unreadable"
+        assert "moa_traces" in trace_failed.health.failed_sources
+        assert "operations" not in trace_failed.health.failed_sources
+
+        db_path.unlink()
+        trace.write_text('{"status": "recovered"}\n')
+        projects_failed = collector.collect()
+        assert projects_failed.operations.project_count == 2
+        assert projects_failed.operations.moa_trace_latest_record_summary == "recovered"
+        assert projects_failed.operations.moa_trace_scan_status == "complete"
+        assert "operations" in projects_failed.health.failed_sources
+        assert "moa_traces" not in projects_failed.health.failed_sources
+
+        db_path.write_bytes(b"not a sqlite database")
+        with monkeypatch.context() as context:
+            context.setattr(os, "scandir", deny_trace_listing)
+            both_failed = collector.collect()
+        assert both_failed.operations.project_count == 2
+        assert both_failed.operations.moa_trace_latest_record_summary == "recovered"
+        assert both_failed.operations.moa_trace_scan_status == "unreadable"
+        assert "operations" in both_failed.health.failed_sources
+        assert "moa_traces" in both_failed.health.failed_sources
+
+
+def test_operations_discloses_unreadable_metadata_in_listable_directories(
+    hermes_home: Path,
+) -> None:
+    trace_dir = hermes_home / "moa-traces"
+    trace_dir.mkdir()
+    (trace_dir / "session.jsonl").write_text('{"status": "ok"}\n')
+    monitor_dir = hermes_home / "pr-monitor"
+    monitor_dir.mkdir()
+    (monitor_dir / "state.json").write_text('{"repo": "acme/widget"}')
+    (hermes_home / "pr_monitor_root.json").write_text('{"repo": "acme/root"}')
+
+    with closing(Collector(hermes_home)) as collector:
+        first = collector.collect()
+        assert first.operations.moa_trace_count == 1
+        assert {monitor.repo for monitor in first.operations.pr_monitors} == {
+            "acme/widget",
+            "acme/root",
+        }
+
+        trace_dir.chmod(0o400)
+        monitor_dir.chmod(0o400)
+        try:
+            if os.access(trace_dir, os.X_OK):
+                pytest.skip("cannot enforce directory search permissions")
+            with os.scandir(trace_dir) as entries:
+                assert {entry.name for entry in entries} == {"session.jsonl"}
+            degraded = collector.collect()
+        finally:
+            trace_dir.chmod(0o700)
+            monitor_dir.chmod(0o700)
+
+        assert degraded.operations.moa_trace_count == 1
+        assert degraded.operations.moa_trace_latest_record_summary == "ok"
+        assert degraded.operations.moa_trace_scan_status == "unreadable"
+        assert degraded.operations.pr_monitor_scan_incomplete
+        assert degraded.operations.pr_monitors == first.operations.pr_monitors
+        assert "moa_traces" in degraded.health.failed_sources
+        assert "operations" not in degraded.health.failed_sources
+
+        recovered = collector.collect()
+        assert recovered.operations.moa_trace_scan_status == "complete"
+        assert not recovered.operations.pr_monitor_scan_incomplete
+        assert len(recovered.operations.pr_monitors) == 2
+        assert "moa_traces" not in recovered.health.failed_sources
+
+
 def test_collect_projects_db_summary(hermes_home: Path):
     db_path = hermes_home / "projects.db"
     conn = sqlite3.connect(str(db_path))
@@ -456,8 +848,11 @@ def test_collect_moa_traces_preserves_last_good_when_trace_dir_disappears(
     shutil.rmtree(trace_dir)
     second = c.collect()
 
-    assert second.operations == first.operations
-    assert "operations" in second.health.failed_sources
+    assert second.operations.moa_trace_count == first.operations.moa_trace_count
+    assert second.operations.moa_trace_latest_record_summary == "ok"
+    assert second.operations.moa_trace_scan_status == "unreadable"
+    assert "moa_traces" in second.health.failed_sources
+    assert "operations" not in second.health.failed_sources
     c.close()
 
 
@@ -479,8 +874,11 @@ def test_collect_moa_traces_preserves_last_good_when_trace_dir_becomes_unsafe_sy
     trace_dir.symlink_to(outside_trace_dir)
     second = c.collect()
 
-    assert second.operations == first.operations
-    assert "operations" in second.health.failed_sources
+    assert second.operations.moa_trace_count == first.operations.moa_trace_count
+    assert second.operations.moa_trace_latest_record_summary == "ok"
+    assert second.operations.moa_trace_scan_status == "unreadable"
+    assert "moa_traces" in second.health.failed_sources
+    assert "operations" not in second.health.failed_sources
     c.close()
 
 
@@ -854,27 +1252,30 @@ def test_git_checkpoint_summary_handles_missing_git(monkeypatch):
         raise OSError("git not found")
 
     monkeypatch.setattr("hermesd.collector.subprocess.run", fake_run)
-    assert _git_checkpoint_summary(Path("/tmp/repo.git")) == (0, None, "")
+    with pytest.raises(OSError, match="git not found"):
+        _git_checkpoint_summary(Path("/tmp/repo.git"))
 
 
-def test_git_checkpoint_summary_log_failure_keeps_commit_count(monkeypatch):
+def test_git_checkpoint_summary_reports_log_io_error(monkeypatch):
     def fake_run(*args, **kwargs):
         if "rev-list" in args[0]:
             return CompletedProcess(args[0], 0, stdout="3\n")
         raise OSError("git log failed")
 
     monkeypatch.setattr("hermesd.collector.subprocess.run", fake_run)
-    assert _git_checkpoint_summary(Path("/tmp/repo.git")) == (3, None, "")
+    with pytest.raises(OSError, match="git log failed"):
+        _git_checkpoint_summary(Path("/tmp/repo.git"))
 
 
-def test_git_checkpoint_summary_log_nonzero_exit_keeps_commit_count(monkeypatch):
+def test_git_checkpoint_summary_reports_unsuccessful_log_command(monkeypatch):
     def fake_run(*args, **kwargs):
         if "rev-list" in args[0]:
             return CompletedProcess(args[0], 0, stdout="3\n")
         return CompletedProcess(args[0], 128, stdout="")
 
     monkeypatch.setattr("hermesd.collector.subprocess.run", fake_run)
-    assert _git_checkpoint_summary(Path("/tmp/repo.git")) == (3, None, "")
+    with pytest.raises(OSError, match="git log failed"):
+        _git_checkpoint_summary(Path("/tmp/repo.git"))
 
 
 def test_git_checkpoint_summary_log_without_tab_returns_raw_reason(monkeypatch):
@@ -1223,7 +1624,7 @@ def _open_state_db(home: Path) -> sqlite3.Connection:
 
 
 def test_delegations_happy_path(hermes_home: Path, sample_db: Path):
-    ops = _collect_ops(hermes_home, pid_exists=lambda pid: pid == 4242).operations
+    ops = _collect_ops(hermes_home).operations
     assert ops.delegation_count == 3
     assert ops.delegation_running_count == 1
     assert ops.delegation_failed_count == 1
@@ -1236,7 +1637,6 @@ def test_delegations_happy_path(hermes_home: Path, sample_db: Path):
     running = ops.delegations[0]
     assert running.state == "running"
     assert running.goal == "crawl the docs"
-    assert running.owner_alive is True
     failed = ops.delegations[1]
     assert failed.result_status == "error"
     assert failed.error_excerpt == "boom in the worker"
@@ -1283,6 +1683,98 @@ def test_delegation_counts_follow_upstream_live_and_failed_states(hermes_home: P
 def test_delegation_owner_alive_uses_injected_pid_exists(hermes_home: Path, sample_db: Path):
     ops = _collect_ops(hermes_home, pid_exists=lambda pid: False).operations
     assert all(not d.owner_alive for d in ops.delegations)
+
+
+def test_delegation_owner_identity_refreshes_and_renders(hermes_home: Path) -> None:
+    birth = 1_775_791_399
+    conn = _open_state_db(hermes_home)
+    create_async_delegations_table(conn)
+    for delegation_id, pid, started in (
+        ("matched", 4101, birth * 100),
+        ("replaced", 4101, (birth - 100) * 100),
+        ("unobservable", 4102, birth * 100),
+        ("departed", 4103, birth * 100),
+        ("legacy", 4104, None),
+        ("unrecorded", 4105, 0),
+        ("malformed", 4101, f"unexpected|{birth * 100}"),
+    ):
+        insert_delegation(
+            conn, delegation_id, state="running", owner_pid=pid, owner_started_at=started
+        )
+    conn.commit()
+    conn.close()
+
+    actual_starts = {4101: birth + 1.0}
+    probes: list[tuple[int, ...]] = []
+
+    def process_start_times(pids: Sequence[int]) -> dict[int, float]:
+        if any(4101 <= pid <= 4105 for pid in pids):
+            probes.append(tuple(pids))
+        return {pid: actual_starts[pid] for pid in pids if pid in actual_starts}
+
+    collector = Collector(
+        hermes_home,
+        clock=_fixed_clock,
+        pid_exists=lambda pid: pid in {4101, 4102, 4104, 4105},
+        process_start_times=process_start_times,
+    )
+    try:
+        state = collector.collect()
+        by_id = {row.delegation_id: row for row in state.operations.delegations}
+        assert by_id["replaced"].owner_alive is False
+        assert {key: (row.owner_identity, row.owner_alive) for key, row in by_id.items()} == {
+            "matched": (WorkerIdentity.LIVE, True),
+            "replaced": (WorkerIdentity.REUSED, False),
+            "unobservable": (WorkerIdentity.UNVERIFIED, False),
+            "departed": (WorkerIdentity.DEAD, False),
+            "legacy": (WorkerIdentity.LEGACY, True),
+            "unrecorded": (WorkerIdentity.UNVERIFIED, False),
+            "malformed": (WorkerIdentity.UNVERIFIED, False),
+        }
+        assert probes == [(4101, 4102)]
+
+        text = render_to_str(render_panel(12, state, Theme(), detail=True), width=160)
+        for delegation_id, label in (
+            ("matched", "alive"),
+            ("replaced", "reused"),
+            ("unobservable", "unverified"),
+            ("departed", "gone"),
+            ("legacy", "PID only"),
+        ):
+            assert any(delegation_id in line and label in line for line in text.splitlines())
+        assert str(birth * 100) not in state.operations.model_dump_json()
+
+        actual_starts[4101] += 100.0
+        refreshed = collector.collect()
+        refreshed_match = next(
+            row for row in refreshed.operations.delegations if row.delegation_id == "matched"
+        )
+        assert refreshed_match.owner_identity == WorkerIdentity.REUSED
+        assert refreshed_match.owner_alive is False
+        assert probes == [(4101, 4102), (4101, 4102)]
+    finally:
+        collector.close()
+
+
+def test_delegation_legacy_schema_keeps_pid_only_liveness(hermes_home: Path) -> None:
+    conn = _open_state_db(hermes_home)
+    conn.execute(
+        "CREATE TABLE async_delegations (delegation_id TEXT, state TEXT, delivery_state TEXT, "
+        "dispatched_at REAL, owner_pid INTEGER)"
+    )
+    conn.execute(
+        "INSERT INTO async_delegations VALUES (?, ?, ?, ?, ?)",
+        ("legacy-schema", "running", "pending", _FIXED_NOW - 10, 4104),
+    )
+    conn.commit()
+    conn.close()
+
+    state = _collect_ops(hermes_home, pid_exists=lambda pid: pid == 4104)
+    entry = state.operations.delegations[0]
+    assert entry.owner_alive is True
+    assert entry.owner_identity == WorkerIdentity.LEGACY
+    text = render_to_str(render_panel(12, state, Theme(), detail=True), width=160)
+    assert any("legacy-schema" in line and "PID only" in line for line in text.splitlines())
 
 
 def test_delegation_table_absent_leaves_counts_at_zero(hermes_home: Path):
@@ -1667,13 +2159,16 @@ def test_connect_readonly_sqlite_cleans_up_snapshot_when_close_raises(
             cleaned_up = True
 
     class _CloseRaisingConnection:
+        def execute(self, *args: object, **kwargs: object) -> None:
+            return None
+
         def close(self) -> None:
             raise RuntimeError("close failed")
 
     monkeypatch.setattr(
         sqlite_util_module,
         "snapshot_wal_database",
-        lambda path, *, prefix: (_FakeSnapshotDir(), path),
+        lambda path, **kwargs: (_FakeSnapshotDir(), path),
     )
     monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: _CloseRaisingConnection())
 
@@ -1823,14 +2318,14 @@ def test_state_snapshot_failure_preserves_latest_count_and_fresh_operations(
         if fail_at_reader:
             monkeypatch.setattr(collector_module, "_read_state_snapshots", fail_scan)
         else:
-            original = Path.iterdir
+            original = os.scandir
 
             def fail_directory(path):
                 if path == sample_state_snapshots:
                     raise OSError("temporary snapshot directory failure")
                 return original(path)
 
-            monkeypatch.setattr(Path, "iterdir", fail_directory)
+            monkeypatch.setattr(os, "scandir", fail_directory)
         after = c.collect()
         assert "state_snapshots" in after.health.failed_sources
         assert after.operations.snapshot_count == before.operations.snapshot_count
@@ -2152,9 +2647,9 @@ def test_state_db_wal_snapshot_is_shared_and_reused_until_change(
     snapshots: list[Path] = []
     original = db_module.snapshot_wal_database
 
-    def counting(target: Path, *, prefix: str):
+    def counting(target: Path, **kwargs):
         snapshots.append(Path(target))
-        return original(target, prefix=prefix)
+        return original(target, **kwargs)
 
     monkeypatch.setattr(db_module, "snapshot_wal_database", counting)
     monkeypatch.setattr(sqlite_util_module, "snapshot_wal_database", counting)

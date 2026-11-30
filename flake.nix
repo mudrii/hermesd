@@ -78,8 +78,12 @@
           # The package build itself executes the pytest suite (checkPhase),
           # so `nix build .#hermesd` and `nix flake check` both prove that the
           # packaged code passes its tests — not merely that it evaluates.
+          # pytest-xdist's nixpkgs setup hook appends
+          # --numprocesses=$NIX_BUILD_CORES, so the suite runs in parallel
+          # across the builder's cores without a hard-coded -n flag.
           nativeCheckInputs = [
             python.pkgs.pytestCheckHook
+            python.pkgs.pytest-xdist
             python.pkgs.packaging
             pkgs.git
           ];
@@ -122,6 +126,8 @@
               python.pkgs.pyyaml
               python.pkgs.pydantic
               python.pkgs.pytest
+              python.pkgs.packaging
+              pkgs.git
               pkgs.uv
             ];
           };
@@ -146,10 +152,16 @@
             ''
               output="$(hermesd --version)"
               echo "installed executable: $output"
-              echo "$output" | grep -F "hermesd $expectedVersion" > /dev/null || {
+              echo "$output" | grep -Fx "hermesd $expectedVersion" > /dev/null || {
                 echo "installed hermesd does not report version $expectedVersion" >&2
                 exit 1
               }
+              home="$TMPDIR/.hermes-smoke"
+              mkdir -p "$home"/{logs,sessions,skills,memories,cron}
+              hermesd --hermes-home "$home" --snapshot --no-color > overview.txt
+              test -s overview.txt
+              hermesd --hermes-home "$home" --snapshot-format json > state.json
+              grep -F '"panel_num": null' state.json > /dev/null
               touch "$out"
             '';
 

@@ -11,38 +11,52 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from hermesd.collect.common import (
+    _MAX_PID,
     _age_seconds,
+    _as_dict,
     _as_list,
     _coerce_bool,
+    _coerce_finite_float_or_none,
     _coerce_float,
     _coerce_int,
+    _excerpt,
     _iso_to_epoch,
     _json_object_capped,
+    _optional_epoch,
+    _printable_capped,
 )
 from hermesd.collect.redaction import (
     _redact_bare_credentials,
+    _redact_command_string,
+    _redact_secret_args,
     _redact_secret_text,
-    _redact_secret_url,
     _redact_text_fields,
+    _redact_url_capped,
 )
 from hermesd.collect.sqlite_util import (
+    _count_by,
     _count_rows,
     _query_rows,
+    _table_columns,
     _table_count_or_zero,
     _table_exists,
 )
+from hermesd.collect.system import _fingerprint_start_epoch, _worker_identity
 from hermesd.file_cache import _read_capped
 from hermesd.models import (
     AUTHORITATIVE_COST_STATUSES,
+    AuthorityState,
     BackgroundProcessInfo,
     ConversationGeneration,
     DailyUsage,
     GatewayHygieneState,
     GatewayRouteState,
     ProcessLiveness,
+    PromptCacheRouteEntry,
+    PromptCacheRoutesState,
     RepoActivity,
     SessionLease,
     SessionLeaseKind,
@@ -51,6 +65,7 @@ from hermesd.models import (
     TokenWindowSummary,
     TopSession,
     UsageAnalytics,
+    WorkerIdentity,
 )
 
 
@@ -111,6 +126,7 @@ def _summarize_window(
         cache_read_tokens=totals.cache_read_tokens,
         total_cost_usd=totals.total_cost_usd,
         cache_ratio=cache_ratio,
+        cost_is_estimated=totals.cost_is_estimated,
     )
 
 
@@ -122,12 +138,23 @@ def _count_cost_statuses(rows: list[dict[str, Any]]) -> dict[str, int]:
     return counts
 
 
-def _summarize_breakdown(rows: list[dict[str, Any]], key_name: str) -> list[TokenBreakdown]:
+def _effective_session_source(row: Mapping[str, Any]) -> str:
+    """Originating surface when v0.23 normalized ``source`` to ``local``."""
+    return str(row.get("created_source") or row.get("source") or "unknown")
+
+
+def _summarize_breakdown(
+    rows: list[dict[str, Any]],
+    key_name: str,
+    *,
+    key_fn: Callable[[dict[str, Any]], str] | None = None,
+) -> list[TokenBreakdown]:
     grouped: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         # Breakdown labels are rendered and serialized; URL-shaped values such
         # as billing_base_url may carry userinfo or secret query params.
-        label = _redact_secret_url(str(row.get(key_name) or "unknown"))
+        raw_label = key_fn(row) if key_fn is not None else str(row.get(key_name) or "unknown")
+        label = _redact_url_capped(raw_label, 256)
         grouped.setdefault(label, []).append(row)
 
     summaries = []
@@ -141,6 +168,7 @@ def _summarize_breakdown(rows: list[dict[str, Any]], key_name: str) -> list[Toke
                 output_tokens=totals.output_tokens,
                 cache_read_tokens=totals.cache_read_tokens,
                 total_cost_usd=totals.total_cost_usd,
+                cost_is_estimated=totals.cost_is_estimated,
             )
         )
     return sorted(
@@ -170,8 +198,12 @@ def _usage_analytics(rows: list[dict[str, Any]], *, now: float) -> UsageAnalytic
     day = [row for started_at, row in started if started_at >= now - _DAY_SECONDS]
     return UsageAnalytics(
         daily=_daily_usage(started, now),
-        by_source_24h=_summarize_breakdown(day, key_name="source"),
-        by_source_7d=_summarize_breakdown(week, key_name="source"),
+        by_source_24h=_summarize_breakdown(
+            day, key_name="source", key_fn=_effective_session_source
+        ),
+        by_source_7d=_summarize_breakdown(
+            week, key_name="source", key_fn=_effective_session_source
+        ),
         top_sessions_7d=_top_sessions(week),
         hourly_sessions_7d=_hourly_sessions(
             started_at for started_at, _ in started if started_at >= week_cutoff
@@ -224,7 +256,7 @@ def _top_sessions(rows: list[dict[str, Any]]) -> list[TopSession]:
             # Same chat-controlled free text as the session listing: redact at
             # this boundary too, before the Tokens panel or JSON snapshot sees it.
             title=_redact_secret_text(str(row.get("display_name") or row.get("title") or "")),
-            source=str(row.get("source") or ""),
+            source=_excerpt(row.get("created_source") or row.get("source") or "", 80),
             model=str(row.get("model") or ""),
             input_tokens=_coerce_int(row.get("input_tokens")),
             output_tokens=_coerce_int(row.get("output_tokens")),
@@ -362,7 +394,10 @@ def _context_limit_for(context_lengths: Mapping[str, int], model: str, base_url:
 
 
 def _url_origin(value: str) -> str:
-    parsed = urlsplit(value)
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return ""
     if not parsed.scheme or not parsed.netloc:
         return ""
     return f"{parsed.scheme}://{parsed.netloc}"
@@ -413,11 +448,17 @@ def _background_process_from_ledger(
     entry: Mapping[str, Any],
     pid_exists: Callable[[int], bool],
 ) -> BackgroundProcessInfo:
-    pid = _coerce_int(entry.get("pid"))
+    raw_pid = entry.get("pid")
+    pid = 0 if isinstance(raw_pid, bool) else _coerce_int(raw_pid)
     purpose = str(entry.get("purpose") or "")
+    raw_argv = entry.get("argv")
+    if isinstance(raw_argv, list):
+        command = " ".join(_redact_secret_args(raw_argv))[:400]
+    else:
+        command = _redact_command_string(str(raw_argv or "")[:4096])[:400]
     return BackgroundProcessInfo(
         session_id=str(entry.get("session_id") or "") or purpose or f"pid:{pid}",
-        command=str(entry.get("argv") or ""),
+        command=command,
         pid=pid,
         # The ledger records the install root a process runs from; it is the
         # closest thing it carries to a working directory.
@@ -428,7 +469,7 @@ def _background_process_from_ledger(
         purpose=purpose,
         port=_coerce_int(entry.get("port")),
         profile=str(entry.get("profile") or ""),
-        alive=bool(pid) and pid_exists(pid),
+        alive=0 < pid <= _MAX_PID and pid_exists(pid),
     )
 
 
@@ -445,7 +486,7 @@ _GENERATION_ROW_LIMIT = 10
 # Holder strings embed the owning process: "pid=N:tid=N:agent=hex:nonce=hex8"
 # (agent/conversation_compression.py:1485). Same parse upstream uses when it
 # decides a holder is reclaimable (hermes_state.py:124).
-_HOLDER_PID_RE = re.compile(r"(?:^|:)pid=(\d+)(?::|$)")
+_HOLDER_PID_RE = re.compile(r"(?:^|:)pid=(\d{1,10})(?::|$)")
 
 
 def _holder_pid(holder: str) -> int:
@@ -456,7 +497,10 @@ def _holder_pid(holder: str) -> int:
     reclaiming on a kernel guess (``hermes_state.py:119-143``).
     """
     match = _HOLDER_PID_RE.search(holder or "")
-    return int(match.group(1)) if match else 0
+    if not match:
+        return 0
+    pid = int(match.group(1))
+    return pid if 0 < pid <= 2**31 - 1 else 0
 
 
 def _holder_liveness(pid: int, pid_exists: Callable[[int], bool]) -> ProcessLiveness:
@@ -495,10 +539,26 @@ class _SessionCoordinationRows:
     session_ids: frozenset[str] = frozenset()
     # Recorded compression failure per hygiene session_key, hidden chats included.
     hygiene_errors: Mapping[str, str] = field(default_factory=dict)
+    # Unified gateway authority, managed workers & durable subagents (v0.23).
+    authority_present: bool = False
+    runtime_epoch: int = 0
+    instance_id: str = ""
+    admissions_by_status: Mapping[str, int] = field(default_factory=dict)
+    admissions_by_intent: Mapping[str, int] = field(default_factory=dict)
+    admissions_by_outcome: Mapping[str, int] = field(default_factory=dict)
+    workers_by_kind: Mapping[str, int] = field(default_factory=dict)
+    workers_by_status: Mapping[str, int] = field(default_factory=dict)
+    worker_receipt_count: int = 0
+    subagent_total: int = 0
+    subagent_by_state: Mapping[str, int] = field(default_factory=dict)
+    subagent_by_stop_cause: Mapping[str, int] = field(default_factory=dict)
+    subagent_pinned_count: int = 0
+    subagent_owner_rows: tuple[tuple[int, int, int], ...] = ()
+    subagent_expiry_available: bool = False
 
 
 def _read_session_coordination_rows(
-    conn: Any, errors: dict[str, sqlite3.Error]
+    conn: sqlite3.Connection, errors: dict[str, sqlite3.Error]
 ) -> _SessionCoordinationRows:
     """Every coordination table hermesd reads from state.db, absent-tolerant.
 
@@ -528,7 +588,7 @@ def _read_session_coordination_rows(
     return _SessionCoordinationRows(**fields)
 
 
-def _read_lease_rows(conn: Any) -> dict[str, Any]:
+def _read_lease_rows(conn: sqlite3.Connection) -> dict[str, Any]:
     lease_rows: tuple[dict[str, Any], ...] = ()
     lock_rows: tuple[dict[str, Any], ...] = ()
     lease_total = 0
@@ -554,7 +614,7 @@ def _read_lease_rows(conn: Any) -> dict[str, Any]:
     return {"lease_rows": lease_rows, "lock_rows": lock_rows, "lease_total": lease_total}
 
 
-def _read_hygiene_rows(conn: Any) -> dict[str, Any]:
+def _read_hygiene_rows(conn: sqlite3.Connection) -> dict[str, Any]:
     if not _table_exists(conn, "gateway_hygiene_state"):
         return {}
     # A 0-streak row is cleared state upstream keeps only transiently; it is
@@ -580,7 +640,9 @@ def _read_hygiene_rows(conn: Any) -> dict[str, Any]:
     }
 
 
-def _read_hygiene_errors(conn: Any, hygiene_rows: tuple[dict[str, Any], ...]) -> dict[str, str]:
+def _read_hygiene_errors(
+    conn: sqlite3.Connection, hygiene_rows: tuple[dict[str, Any], ...]
+) -> dict[str, str]:
     """Recorded compression failure per hygiene ``session_key``, newest first.
 
     Read from the *unfiltered* sessions table: canonical bot chats are born
@@ -613,33 +675,48 @@ def _read_hygiene_errors(conn: Any, hygiene_rows: tuple[dict[str, Any], ...]) ->
     return errors
 
 
-def _read_routing_rows(conn: Any) -> dict[str, Any]:
+def _read_routing_rows(conn: sqlite3.Connection) -> dict[str, Any]:
     fields: dict[str, Any] = {}
+    routing_rows: tuple[dict[str, Any], ...] = ()
     if _table_exists(conn, "gateway_routing"):
-        fields["routing_rows"] = tuple(
+        routing_rows = tuple(
             _query_rows(
                 conn,
                 "SELECT scope, session_key, entry_json, updated_at FROM gateway_routing "
                 f"ORDER BY COALESCE(updated_at, 0) DESC LIMIT {_ROUTE_ROW_LIMIT}",
             )
         )
+        fields["routing_rows"] = routing_rows
         fields["routing_total"] = _table_count_or_zero(conn, "gateway_routing")
-    # Route targets: the *unfiltered* id set. Upstream hides a session from the
-    # default listing while keeping it resumable (``hermes_state_sessions.py:898-900``;
-    # ``get_session`` ``:737-746`` selects by id with no hidden filter), and
-    # canonical bot chats are born hidden — so a route to a hidden session is a
-    # live route, not a dangling one. Only ids are read: 64-bit integers plus the
-    # id string, one indexed column scan on the same cached connection.
-    if _table_exists(conn, "sessions"):
-        fields["session_ids"] = frozenset(
-            str(row.get("id"))
-            for row in _query_rows(conn, "SELECT id FROM sessions")
-            if row.get("id")
+    # Route targets: probe only the <=_ROUTE_ROW_LIMIT session_ids referenced by
+    # the loaded routing rows instead of scanning the entire sessions table.
+    # Unfiltered by `hidden`: upstream keeps hidden sessions resumable.
+    if routing_rows and _table_exists(conn, "sessions"):
+        target_ids = sorted(
+            {
+                sid
+                for row in routing_rows
+                if (entry := _json_object_capped(row.get("entry_json"))) is not None
+                and (sid := str(entry.get("session_id") or ""))
+            }
         )
+        if target_ids:
+            placeholders = ", ".join("?" for _ in target_ids)
+            fields["session_ids"] = frozenset(
+                str(row.get("id"))
+                for row in _query_rows(
+                    conn,
+                    f"SELECT id FROM sessions WHERE id IN ({placeholders})",
+                    tuple(target_ids),
+                )
+                if row.get("id")
+            )
+        else:
+            fields["session_ids"] = frozenset()
     return fields
 
 
-def _read_generation_rows(conn: Any) -> dict[str, Any]:
+def _read_generation_rows(conn: sqlite3.Connection) -> dict[str, Any]:
     if not _table_exists(conn, "conversation_generations"):
         return {}
     return {
@@ -657,12 +734,164 @@ def _read_generation_rows(conn: Any) -> dict[str, Any]:
     }
 
 
+_ADMISSION_STATUSES = ("queued", "started", "unknown", "terminal")
+_ADMISSION_INTENTS = ("queue", "steer", "redirect")
+_ADMISSION_OUTCOMES = (
+    "completed",
+    "interrupted",
+    "rejected",
+    "failed",
+    "cancelled",
+    "steering",
+    "steered",
+)
+_WORKER_KINDS = ("cron", "child", "compute", "kanban")
+_WORKER_STATUSES = ("registered", "running", "unknown", "terminal")
+_SUBAGENT_OWNER_GROUP_LIMIT = 500
+_ACTIVE_SUBAGENT_STATES = ("running", "claimed")
+_EXPIRING_SUBAGENT_STATES = ("resumable", "completed", "stopped", "superseded")
+_SUBAGENT_STATES = (*_ACTIVE_SUBAGENT_STATES, *_EXPIRING_SUBAGENT_STATES, "expired")
+
+
+def _authority_histogram(
+    conn: sqlite3.Connection,
+    table: str,
+    column: str,
+    columns: frozenset[str],
+    values: tuple[str, ...],
+) -> dict[str, int]:
+    if column not in columns:
+        return {}
+    placeholders = ", ".join("?" * len(values))
+    return _count_by(
+        conn,
+        f"SELECT {column}, COUNT(*) FROM {table} WHERE {column} IN ({placeholders}) GROUP BY {column}",
+        values,
+    )
+
+
+def _subagent_expired_count(conn: sqlite3.Connection, now: float) -> int:
+    placeholders = ", ".join("?" * len(_EXPIRING_SUBAGENT_STATES))
+    # The reaper expires overdue parked and terminal rows even when pinned,
+    # clearing the pin in the same write. Live or claimed rows are excluded.
+    return _count_rows(
+        conn,
+        "SELECT COUNT(*) FROM resumable_subagents WHERE state = 'expired' "
+        f"OR (expires_at <= ? AND state IN ({placeholders}))",
+        (now, *_EXPIRING_SUBAGENT_STATES),
+    )
+
+
+def _read_authority_rows(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Read unified gateway authority, worker, and subagent counts without content columns.
+
+    Strictly never selects ``payload_json``, ``lineage_json``, ``adoption_digest``,
+    ``result_json``, or ``record_json``.
+    """
+    present = False
+    runtime_epoch = 0
+    instance_id = ""
+    epoch_columns = _table_columns(conn, "runtime_epoch")
+    if {"singleton", "epoch"}.issubset(epoch_columns):
+        selected_epoch = "epoch, instance_id" if "instance_id" in epoch_columns else "epoch"
+        rows = _query_rows(
+            conn, f"SELECT {selected_epoch} FROM runtime_epoch WHERE singleton = 1 LIMIT 1"
+        )
+        if rows:
+            present = True
+            runtime_epoch = max(0, _coerce_int(rows[0].get("epoch")))
+            instance_id = _printable_capped(rows[0].get("instance_id"), 64)
+
+    admissions_table = "session_admissions"
+    admissions_columns = _table_columns(conn, admissions_table)
+    admissions_by_status = _authority_histogram(
+        conn, admissions_table, "status", admissions_columns, _ADMISSION_STATUSES
+    )
+    admissions_by_intent = _authority_histogram(
+        conn, admissions_table, "intent", admissions_columns, _ADMISSION_INTENTS
+    )
+    admissions_by_outcome = _authority_histogram(
+        conn, admissions_table, "outcome", admissions_columns, _ADMISSION_OUTCOMES
+    )
+    workers_table = "worker_executions"
+    worker_columns = _table_columns(conn, workers_table)
+    workers_by_kind = _authority_histogram(
+        conn, workers_table, "kind", worker_columns, _WORKER_KINDS
+    )
+    workers_by_status = _authority_histogram(
+        conn, workers_table, "status", worker_columns, _WORKER_STATUSES
+    )
+    worker_receipt_count = _table_count_or_zero(conn, "worker_receipts")
+
+    subagents_table = "resumable_subagents"
+    subagent_cols = _table_columns(conn, subagents_table)
+    subagent_total = _table_count_or_zero(conn, subagents_table)
+    subagent_by_state = _authority_histogram(
+        conn, subagents_table, "state", subagent_cols, _SUBAGENT_STATES
+    )
+    subagent_by_stop_cause = _authority_histogram(
+        conn, subagents_table, "stop_cause", subagent_cols, ("gateway_shutdown",)
+    )
+    subagent_pinned_count = 0
+    if "pinned" in subagent_cols:
+        subagent_pinned_count = _count_rows(
+            conn, "SELECT COUNT(*) FROM resumable_subagents WHERE COALESCE(pinned, 0) != 0"
+        )
+    subagent_owners: list[tuple[int, int, int]] = []
+    if {"state", "owner_pid"}.issubset(subagent_cols):
+        start = "owner_started_at" if "owner_started_at" in subagent_cols else "NULL"
+        for row in _query_rows(
+            conn,
+            f"SELECT owner_pid, {start} AS started, COUNT(*) AS row_count FROM resumable_subagents "
+            "WHERE state IN ('running', 'claimed') AND owner_pid BETWEEN 1 AND ? "
+            f"GROUP BY owner_pid, {start} ORDER BY row_count DESC, owner_pid LIMIT {_SUBAGENT_OWNER_GROUP_LIMIT}",
+            (_MAX_PID,),
+        ):
+            subagent_owners.append(
+                (
+                    _coerce_int(row.get("owner_pid")),
+                    _coerce_int(row.get("started")),
+                    _coerce_int(row.get("row_count")),
+                )
+            )
+
+    return {
+        "authority_present": present
+        or bool(
+            admissions_by_status
+            or admissions_by_intent
+            or admissions_by_outcome
+            or workers_by_kind
+            or workers_by_status
+            or worker_receipt_count
+            or subagent_total
+        ),
+        "runtime_epoch": runtime_epoch,
+        "instance_id": instance_id,
+        "admissions_by_status": admissions_by_status,
+        "admissions_by_intent": admissions_by_intent,
+        "admissions_by_outcome": admissions_by_outcome,
+        "workers_by_kind": workers_by_kind,
+        "workers_by_status": workers_by_status,
+        "worker_receipt_count": worker_receipt_count,
+        "subagent_total": subagent_total,
+        "subagent_by_state": subagent_by_state,
+        "subagent_by_stop_cause": subagent_by_stop_cause,
+        "subagent_pinned_count": subagent_pinned_count,
+        "subagent_owner_rows": tuple(subagent_owners),
+        "subagent_expiry_available": {"state", "expires_at"}.issubset(subagent_cols),
+    }
+
+
 # Each coordination table group, keyed by the collector source that owns it.
-_COORDINATION_GROUP_READERS: tuple[tuple[str, Callable[[Any], dict[str, Any]]], ...] = (
+_COORDINATION_GROUP_READERS: tuple[
+    tuple[str, Callable[[sqlite3.Connection], dict[str, Any]]], ...
+] = (
     ("session_leases", _read_lease_rows),
     ("gateway_hygiene", _read_hygiene_rows),
     ("gateway_routes", _read_routing_rows),
     ("generation_churn", _read_generation_rows),
+    ("authority", _read_authority_rows),
 )
 
 
@@ -750,11 +979,12 @@ def _hygiene_fields(
 def _route_free_text(value: object) -> str:
     """Redact one remote-controlled ``entry_json`` string.
 
-    Bare credential shapes are scrubbed first (a chat display name carries no
-    ``key = value`` label), then the field-oriented pass runs so multi-word
-    values under a secret key still collapse.
+    Runs the full text redactor (URLs, Bearer tokens, key=value fields, and
+    bounded bare credentials) plus the unanchored bare-credential pass for
+    glued chat metadata prefixes.
     """
-    return _redact_text_fields(_redact_bare_credentials(str(value or "")))
+    raw = str(value or "")[:4096]
+    return _redact_text_fields(_redact_bare_credentials(_redact_secret_text(raw)))
 
 
 # Chat-controlled free text from ``entry_json``: redacted *and* clipped, because
@@ -835,3 +1065,254 @@ def _generation_fields(rows: _SessionCoordinationRows) -> dict[str, Any]:
         "generation_chat_total": rows.generation_chat_total,
         "generation_reset_total": rows.generation_reset_total,
     }
+
+
+def _authority_fields(
+    rows: _SessionCoordinationRows,
+    *,
+    expired: int,
+    pid_exists: Callable[[int], bool],
+    observed_owner_start_times: Mapping[int, float],
+    worker_outbox_count: int = 0,
+) -> dict[str, Any]:
+    """Materialize current owner identity for running and claimed subagents."""
+    live_owners = 0
+    dead_owners = 0
+    owner_alive = {pid: pid_exists(pid) for pid in {row[0] for row in rows.subagent_owner_rows}}
+    for pid, started, count in rows.subagent_owner_rows:
+        owner = _worker_identity(
+            pid,
+            _fingerprint_start_epoch(str(started)),
+            observed_owner_start_times,
+            owner_alive.__getitem__,
+        )
+        if owner is WorkerIdentity.LIVE:
+            live_owners += count
+        elif owner in (WorkerIdentity.DEAD, WorkerIdentity.REUSED):
+            dead_owners += count
+    active_subagents = sum(
+        rows.subagent_by_state.get(state, 0) for state in _ACTIVE_SUBAGENT_STATES
+    )
+    admissions = dict(rows.admissions_by_status)
+    workers = dict(rows.workers_by_status)
+    return {
+        "authority": AuthorityState(
+            present=rows.authority_present or worker_outbox_count > 0,
+            runtime_epoch=rows.runtime_epoch,
+            instance_id=rows.instance_id,
+            admissions_by_status=admissions,
+            admissions_by_intent=dict(rows.admissions_by_intent),
+            admissions_by_outcome=dict(rows.admissions_by_outcome),
+            admissions_queued=int(admissions.get("queued") or 0),
+            admissions_started=int(admissions.get("started") or 0),
+            admissions_unknown=int(admissions.get("unknown") or 0),
+            workers_by_kind=dict(rows.workers_by_kind),
+            workers_by_status=workers,
+            workers_active=int(workers.get("registered") or 0) + int(workers.get("running") or 0),
+            workers_unknown=int(workers.get("unknown") or 0),
+            worker_receipt_count=rows.worker_receipt_count,
+            worker_outbox_count=max(0, worker_outbox_count),
+            subagent_total=rows.subagent_total,
+            subagent_by_state=dict(rows.subagent_by_state),
+            subagent_by_stop_cause=dict(rows.subagent_by_stop_cause),
+            subagent_pinned_count=rows.subagent_pinned_count,
+            subagent_expired_count=expired,
+            subagent_live_owner_count=live_owners,
+            subagent_dead_owner_count=dead_owners,
+            subagent_unverified_owner_count=max(0, active_subagents - live_owners - dead_owners),
+        )
+    }
+
+
+# ── Prompt cache lifecycle & learned routes (v0.23 P1-2) ───────────────────
+
+_PROMPT_CACHE_ROUTE_EXPIRY_SECONDS = 7 * 24 * 3600.0
+_PROMPT_CACHE_MIN_SAMPLES = 2
+_PROMPT_CACHE_ROUTE_ROW_LIMIT = 24
+
+
+def _format_cache_route(raw_route: object) -> str:
+    """Format and redact a prompt_cache_clock ``route`` tuple or string."""
+    if isinstance(raw_route, list | tuple) and len(raw_route) >= 3:
+        provider = _redact_url_capped(raw_route[0], 40)
+        endpoint = _redact_url_capped(raw_route[1], 200)
+        model = _redact_url_capped(raw_route[2], 80)
+        head = f"{provider}/{model}" if provider and model else (model or provider)
+        combined = f"{head}@{endpoint}" if endpoint else head
+        return _redact_secret_text(combined)[:200]
+    if isinstance(raw_route, str) and raw_route.strip():
+        return _redact_url_capped(raw_route, 200)
+    return ""
+
+
+def _cache_route_url(value: str) -> str:
+    """Normalize endpoint syntax that Hermes Agent treats as equivalent."""
+    if any(ord(char) <= 0x20 for char in value):
+        return value
+    try:
+        parsed = urlsplit(value)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return value
+    if not parsed.scheme or not host:
+        return value
+    userinfo, separator, host_port = parsed.netloc.rpartition("@")
+    if host_port.startswith("[") or ":" in host:
+        host = f"[{host}]"
+    if port is not None and (parsed.scheme, port) not in {("http", 80), ("https", 443)}:
+        host = f"{host}:{port}"
+    has_query = "?" in value.split("#", 1)[0]
+    path = parsed.path if has_query else parsed.path.removesuffix("/")
+    result = urlunsplit((parsed.scheme, f"{userinfo}{separator}{host}", path, parsed.query, ""))
+    return result + "?" if has_query and not parsed.query else result
+
+
+def _cache_route_changed(route: object, row: Mapping[str, Any]) -> bool:
+    if not isinstance(route, list) or len(route) != 3:
+        return False
+    provider, base_url, model = route
+    # Billing metadata describes usage, not the route a resumed session loads.
+    saved_provider = str(row.get("cache_route_provider") or "")
+    saved_base_url = _cache_route_url(str(row.get("cache_route_base_url") or ""))
+    saved_model = str(row.get("model") or "")
+    return bool(
+        (saved_model and model != saved_model)
+        or (saved_provider and provider not in ("custom", saved_provider))
+        # The writer already normalized event.route when it saved the clock.
+        or (saved_base_url and saved_base_url != base_url)
+    )
+
+
+def _parse_prompt_cache_clock(
+    raw: object, *, session: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    """Project the redacted clock and keep deadlines only while the saved evidence agrees."""
+    data = _json_object_capped(raw)
+    if not data:
+        return {}
+    confidence = _excerpt(data.get("confidence") or "", 32)
+    generation = data.get("generation")
+    if session is not None:
+        current_generation = session.get("cache_generation")
+        recorded_id = data.get("session_id")
+        if (
+            (recorded_id and recorded_id != session.get("id"))
+            or generation == -1
+            or (current_generation is not None and generation != current_generation)
+            or _cache_route_changed(data.get("route"), session)
+        ):
+            confidence = "unknown"
+    eligible = confidence != "unknown"
+    return {
+        "prompt_cache_tier": _excerpt(data.get("tier") or "", 32) if eligible else "",
+        "prompt_cache_confidence": confidence,
+        "prompt_cache_route_class": _excerpt(data.get("route_class") or "", 32),
+        "prompt_cache_route": _format_cache_route(data.get("route") or data.get("destination")),
+        "prompt_cache_guaranteed_until": (
+            _optional_epoch(data.get("guaranteed_until")) if eligible else None
+        ),
+        "prompt_cache_estimated_until": (
+            _optional_epoch(data.get("estimated_until")) if eligible else None
+        ),
+    }
+
+
+def _distinct_sample_sessions(entry: Mapping[str, Any], field_name: str) -> int:
+    values = _as_list(entry.get(field_name))
+    if not values:
+        return 0
+    sids = [str(s) for s in _as_list(entry.get(f"{field_name}_sessions"))]
+    aligned = ([""] * len(values) + sids)[-len(values) :]
+    return len(
+        {
+            sid
+            for gap, sid in zip(values, aligned, strict=True)
+            if _coerce_finite_float_or_none(gap) is not None
+        }
+    )
+
+
+def _classify_prompt_cache_route(entry: Mapping[str, Any]) -> str:
+    """Mirror ``agent/prompt_cache_routes.py::_rule`` without mutating disk."""
+    reads = max(0, _coerce_int(entry.get("reads")))
+    attempts = max(0, _coerce_int(entry.get("attempts")))
+    write_on_hit = max(0, _coerce_int(entry.get("write_on_hit")))
+    if (
+        reads == 0
+        and attempts >= _PROMPT_CACHE_MIN_SAMPLES
+        and _distinct_sample_sessions(entry, "miss_gaps") >= _PROMPT_CACHE_MIN_SAMPLES
+    ):
+        return "no-cache"
+    if (
+        write_on_hit >= _PROMPT_CACHE_MIN_SAMPLES
+        and _distinct_sample_sessions(entry, "write_on_hit_gaps") >= _PROMPT_CACHE_MIN_SAMPLES
+    ):
+        return "write-on-hit"
+    # The store does not persist the caller's cache tier. Agent skips lifetime
+    # classification when that context is missing.
+    return "healthy" if reads >= _PROMPT_CACHE_MIN_SAMPLES else "learning"
+
+
+@dataclass(frozen=True, slots=True)
+class _PromptCacheRouteReadout:
+    entries: tuple[tuple[float, PromptCacheRouteEntry], ...]
+    malformed_count: int
+
+    def summarize(self, now: float) -> PromptCacheRoutesState:
+        active_count = 0
+        rule_counts: dict[str, int] = {}
+        routes: list[PromptCacheRouteEntry] = []
+        for updated, route in self.entries:
+            if now - updated >= _PROMPT_CACHE_ROUTE_EXPIRY_SECONDS:
+                continue
+            active_count += 1
+            rule_counts[route.rule] = rule_counts.get(route.rule, 0) + 1
+            if len(routes) < _PROMPT_CACHE_ROUTE_ROW_LIMIT:
+                routes.append(route.model_copy(update={"age_seconds": _age_seconds(updated, now)}))
+        return PromptCacheRoutesState(
+            present=True,
+            active_route_count=active_count,
+            expired_route_count=len(self.entries) - active_count,
+            malformed_route_count=self.malformed_count,
+            rule_counts=rule_counts,
+            routes=routes,
+            routes_truncated=active_count > len(routes),
+        )
+
+
+def _parse_prompt_cache_routes(raw: Mapping[str, Any]) -> _PromptCacheRouteReadout:
+    """Project only redacted route metadata and the original update time."""
+    malformed = 0
+    entries: list[tuple[float, PromptCacheRouteEntry]] = []
+    for raw_key, raw_val in raw.items():
+        entry = _as_dict(raw_val)
+        updated = _coerce_finite_float_or_none(entry.get("updated")) if entry else None
+        if not entry or updated is None:
+            malformed += 1
+            continue
+        parts = str(raw_key).split("|", 3)
+        provider = _redact_url_capped(parts[0], 40)
+        endpoint = _redact_url_capped(parts[1] if len(parts) > 1 else "", 160)
+        model = _redact_url_capped(parts[2] if len(parts) > 2 else "", 80)
+        mode = _redact_url_capped(parts[3] if len(parts) > 3 else "", 16)
+        rule = _classify_prompt_cache_route(entry)
+        route = PromptCacheRouteEntry(
+            provider=provider,
+            endpoint=endpoint,
+            model=model,
+            mode=mode,
+            rule=rule,
+            reads=max(0, _coerce_int(entry.get("reads"))),
+            attempts=max(0, _coerce_int(entry.get("attempts"))),
+            write_on_hit=max(0, _coerce_int(entry.get("write_on_hit"))),
+            samples=max(0, _coerce_int(entry.get("samples"))),
+            longest_hit_seconds=max(
+                0.0, _coerce_finite_float_or_none(entry.get("longest_hit")) or 0.0
+            ),
+        )
+        entries.append((updated, route))
+    # Surface degraded rules first, then newest updated.
+    severity = {"no-cache": 0, "write-on-hit": 1}
+    entries.sort(key=lambda entry: (severity.get(entry[1].rule, 2), -entry[0], entry[1].model))
+    return _PromptCacheRouteReadout(tuple(entries), malformed)

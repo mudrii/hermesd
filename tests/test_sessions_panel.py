@@ -21,6 +21,7 @@ from hermesd.models import (
     TerminalSessionReadout,
     UsageAnalytics,
 )
+from hermesd.panels import render_panel
 from hermesd.panels.sessions import render_sessions
 from hermesd.theme import Theme
 from tests.conftest import render_to_str
@@ -44,6 +45,30 @@ def test_sessions_detail_no_footer_when_under_cap() -> None:
         render_sessions(DashboardState(sessions=sessions), Theme(), detail=True)
     )
     assert "… and" not in rendered
+
+
+def test_sessions_discloses_empty_prompt_cache_scan_window() -> None:
+    state = DashboardState(
+        collected_at=1000.0,
+        sessions=[
+            SessionInfo(session_id=f"recent-{index}", started_at=900.0 + index)
+            for index in range(50)
+        ]
+        + [
+            SessionInfo(
+                session_id="older-warm",
+                started_at=99.0,
+                prompt_cache_confidence="proven",
+                prompt_cache_guaranteed_until=2000.0,
+            )
+        ],
+    )
+    sessions = render_to_str(render_panel(2, state, Theme(), detail=True), no_color=True)
+    tokens = render_to_str(render_panel(3, state, Theme(), detail=True), no_color=True)
+
+    assert "Prompt Cache" in sessions
+    assert "first 50 sessions checked" in sessions
+    assert "1 warm" in tokens
 
 
 def _session(**overrides: object) -> SessionInfo:

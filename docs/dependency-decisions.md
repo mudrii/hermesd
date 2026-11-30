@@ -56,3 +56,51 @@ defect.
 **Policy applied:** upgrades land only after the complete supported Python
 matrix and type gate pass on hermesd itself; alignment with hermes-agent is
 a hint, never a substitute for evidence.
+
+## 2026-11: security refresh of dev-toolchain transitives
+
+**Decision: upgrade.** Refreshed four development-only packages in `uv.lock`
+and raised the `msgpack` dev floor in `pyproject.toml` (`>=1.2.3`) to resolve
+15 `pip-audit` findings (14 distinct advisory identifiers across `certifi`,
+`filelock`, `msgpack`, and `urllib3`):
+
+- `certifi`: `2026.2.25` → `2026.11.20` (fixes `PYSEC-2026-4320` / `GHSA-6q48-6c7w-9gw2`)
+- `filelock`: `3.28.0` → `4.3.2` (fixes `CVE-2026-112907` et al.)
+- `msgpack`: `1.2.1` → `1.2.4` (fixes `CVE-2026-114613`)
+- `urllib3`: `2.7.0` → `2.8.0` (fixes `PYSEC-2026-4175`, `PYSEC-2026-4176`, `PYSEC-2026-4177`)
+
+**Scope note:** none of the four packages appear in hermesd's published runtime
+dependency closure (`pydantic==2.13.4`, `pyyaml==6.0.3`, `rich==14.3.3`), which
+had zero advisories. `uv run python scripts/pip_audit_gate.py` now reports
+`no known vulnerabilities`.
+
+**Integration checkpoint on November 29, 2026 (UTC).** All four lockfile
+updates reached protected `main` in `0181e7e` through PR #53. The PR dependency
+review and all four exact-commit main-push dependency audits passed. GitHub
+marked the `certifi`, `filelock`, and `msgpack` alerts fixed and reported zero
+open Dependabot alerts. The earlier scheduled audit at `1183277` recorded the
+15 findings before integration. [PR #53](https://github.com/mudrii/hermesd/pull/53) · [Main CI](https://github.com/mudrii/hermesd/actions/runs/46283740934) · [Dependabot alerts](https://github.com/mudrii/hermesd/security/dependabot) · [Earlier scheduled audit](https://github.com/mudrii/hermesd/actions/runs/45126319154)
+
+## 2026-11: parallel tests and an exact build backend
+
+**Decision: add `pytest-xdist` to the dev extras and pin the build backend.**
+
+- `pytest-xdist>=3.8.0` (locked `3.8.0`, with its dependency `execnet`
+  `2.1.2`) runs the suite in parallel locally and in CI. It is development
+  only and does not enter the published runtime closure. Coverage stays
+  correct because pytest-cov combines worker data before enforcing the 96%
+  floor. Nix uses nixpkgs' `pytest-xdist` 3.8.0, whose setup hook appends
+  `--numprocesses=$NIX_BUILD_CORES`.
+- `uv build` previously resolved `hatchling>=1.32,<2` fresh at publish time.
+  `[tool.uv] build-constraint-dependencies` now pins the exact set `uv build`
+  resolved on November 30, 2026: `hatchling==1.33.0`, `packaging==26.4`,
+  `pathspec==1.1.1`, `pluggy==1.7.0`, `tomlkit==0.15.3`, and
+  `trove-classifiers==2026.9.21.13`. `uv lock --check` fails if the pins and
+  `uv.lock` drift apart. Two builds produced the same wheel digest, and the
+  sdist still builds with plain `pip wheel` and `python -m build`, which
+  ignore `[tool.uv]`. Dependabot does not update these pins; the
+  [release policy](ci-release-policy.md#dependency-policy-ci-06070813)
+  describes the manual bump.
+
+`scripts/pip_audit_gate.py` reported no known vulnerabilities with both
+changes in the lock.

@@ -21,6 +21,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
+from stat import S_ISSOCK
 from typing import Any
 
 from hermesd.collect.common import (
@@ -28,13 +29,16 @@ from hermesd.collect.common import (
     _as_dict,
     _as_list,
     _coerce_bool,
+    _coerce_finite_float_or_none,
     _coerce_float,
     _coerce_int,
+    _coerce_pid,
     _excerpt,
     _file_size,
     _iso_to_epoch,
     _mtime,
     _optional_int,
+    _printable_capped,
     _read_tail_text,
     _read_text_capped,
     _safe_child_path,
@@ -92,8 +96,8 @@ _RESTART_LOOP_BOOT_LIMIT = 200
 # serve_restart_pending/: one file per owed manual serve; bound the listing.
 _SERVE_OBLIGATION_SCAN_LIMIT = 64
 _SERVE_OBLIGATION_ROW_LIMIT = 5
-# logs/update_receipts/: upstream keeps 20 archived runs; read only the newest.
-_ARCHIVED_RECEIPT_RE = re.compile(r"update_\d{8}_\d{6}_\d+\.json")
+# logs/update_receipts/: upstream keeps 20 archived runs; v0.23 appends a UUID hex suffix.
+_ARCHIVED_RECEIPT_RE = re.compile(r"update_\d{8}_\d{6}_\d+(?:_[0-9a-fA-F-]+)?\.json")
 _UPDATE_HISTORY_LIST_LIMIT = 64
 _UPDATE_HISTORY_SCAN_LIMIT = 10
 _UPDATE_FAILURE_LIMIT = 3
@@ -119,19 +123,25 @@ _DASHBOARD_CLIENT_ATTACHED_SECONDS = 60.0
 # out). Warn once the file is past a couple of megabytes; read only the tail.
 _EXIT_DIAG_SIZE_WARN_BYTES = 2 * 1024 * 1024
 _EXIT_DIAG_TAG_CHARS = 120
-_UNCLEAN_EXIT_TAG = "gateway.previous_unclean_exit"
-# Event-only companion logs. Signal-initiated shutdown blocks (POSIX), freeze
-# dumps, and macOS supervisor reload attempts: metadata only, never contents.
+_UNCLEAN_EXIT_TAGS = frozenset({"gateway.previous_unclean_exit", "gateway.previous_watchdog_exit"})
+# Event-only companion logs. Signal-initiated shutdown blocks (POSIX), watchdog
+# dumps, freeze dumps, and macOS supervisor reload attempts: metadata only.
 _FORENSIC_COMPANION_FILES = (
     "gateway-shutdown-diag.log",
+    "gateway-shutdown-watchdog.log",
     "gateway_faulthandler.log",
     "launchd-reload.log",
 )
-# Port binders whose /p/<profile>/ surface is a MIRROR served by the default
-# profile's own adapter; a secondary never gets an instance of these. Copied
-# from gateway/config.py (SHARED_LISTENER_MIRROR_*), never imported.
-_SHARED_LISTENER_MIRROR_PLATFORMS = frozenset({"api_server", "webhook"})
-_SHARED_LISTENER_MIRROR_PATHS = {"api_server": "/v1", "webhook": "/webhooks/<route>"}
+# Port binders and relay whose /p/<profile>/ surface is mirrored from the default
+# profile's own adapter (gateway/config.py SERVED_PROFILE_MIRROR_PLATFORMS).
+_SHARED_LISTENER_MIRROR_PLATFORMS = frozenset({"api_server", "webhook", "relay"})
+_SHARED_LISTENER_MIRROR_PATHS = {
+    "api_server": "/v1",
+    "webhook": "/webhooks/<route>",
+    "relay": "",
+}
+_DRAIN_REQUEST_MAX_AGE_SECONDS = 3600.0
+_PM_RECEIPT_KINDS = frozenset({"sync", "update", "plugin-check"})
 _MIRROR_PROFILE_LIMIT = 16
 _DAY_SECONDS = 86400.0
 # Undelivered obligations still in flight; "delivered" is done and "failed" is
@@ -159,7 +169,7 @@ _PLAUSIBLE_EPOCH_WINDOW_SECONDS = 50 * 365 * _DAY_SECONDS
 # Outcomes that mean the update never reached a clean finish. Upstream also
 # stamps a ``stop_reason`` on successful receipts, so that field alone is not
 # evidence of failure and is only read alongside a missing success marker.
-_UNFINISHED_OUTCOMES = frozenset({"failed", "partial", "running"})
+_UNFINISHED_OUTCOMES = frozenset({"failed", "partial", "running", "interrupted", "refused"})
 # The receipt's fleet matrix holds one row per profile. Cap the retained state
 # vocabulary so an untrusted file cannot grow the map; never cap the skew scan.
 _FLEET_STATE_KIND_LIMIT = 8
@@ -197,7 +207,7 @@ _MIRROR_SERVING_STATES = frozenset({"connected", "connecting", "retrying"})
 # ``degraded`` is stamped by ``_serving_state`` when a platform is parked
 # (gateway/run_startup.py:56-59) and by the out-of-loop watchdogs right before
 # they hard-exit (gateway/shutdown_watchdog.py:148-163).
-_SERVING_GATEWAY_STATES = frozenset({"running", "degraded"})
+_SERVING_GATEWAY_STATES = frozenset({"running", "degraded", "draining", "starting"})
 # ``exit_reason`` values the watchdogs stamp beside ``degraded``
 # (``WATCHDOG_EXIT_REASONS``, gateway/status.py:362-364).
 _WATCHDOG_EXIT_REASONS = frozenset({"loop_liveness_watchdog", "shutdown_watchdog"})
@@ -256,6 +266,25 @@ def _record_writer(data: JsonMapping) -> _RecordWriter:
         pid=_identity_stamp(data.get("pid")),
         start_time=_identity_stamp(data.get("start_time")),
     )
+
+
+def _local_pid_namespace() -> str | None:
+    with contextlib.suppress(OSError):
+        match = re.fullmatch(r"pid:\[(\d+)\]", os.readlink("/proc/self/ns/pid"))
+        if match:
+            return match[1]
+    return None
+
+
+def _current_instantiation_epoch() -> str:
+    boot_id = ""
+    pid_one_start = ""
+    with contextlib.suppress(OSError):
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+    with contextlib.suppress(OSError, IndexError):
+        stat = Path("/proc/1/stat").read_text(encoding="utf-8")
+        pid_one_start = stat.rsplit(")", 1)[1].split()[19]
+    return f"{boot_id}:{pid_one_start}" if boot_id or pid_one_start else ""
 
 
 def _identity_stamp(value: object) -> int | None:
@@ -343,21 +372,23 @@ def _listener_mirror_urls(
     mean the URL is history rather than an endpoint, and the value is redacted at
     the data boundary. Only a bounded roster of served profiles is synthesized.
     """
-    if not record_current or state not in _MIRROR_SERVING_STATES:
-        return {}
-    if name not in _SHARED_LISTENER_MIRROR_PLATFORMS:
-        return {}
     base = info.get("listener_base")
     if not isinstance(base, str) or not base:
         return {}
     mirrors: dict[str, str] = {}
-    for profile in served_profiles[:_MIRROR_PROFILE_LIMIT]:
-        if not profile or profile == "default":
-            # "default" owns the listener; it needs no mirror of itself.
-            continue
+    for profile in _mirrored_profiles(name, state, served_profiles, current=record_current):
         path = _SHARED_LISTENER_MIRROR_PATHS.get(name, "")
         mirrors[profile] = _redact_secret_url(f"{base}/p/{profile}{path}")
     return mirrors
+
+
+def _mirrored_profiles(name: str, state: str, served: list[str], *, current: bool) -> list[str]:
+    if not current or name not in _SHARED_LISTENER_MIRROR_PLATFORMS:
+        return []
+    # Relay serves every profile through one adapter, even when it has failed.
+    if name != "relay" and state not in _MIRROR_SERVING_STATES:
+        return []
+    return [p for p in served if p and p != "default"][:_MIRROR_PROFILE_LIMIT]
 
 
 def _platform_status(
@@ -373,6 +404,10 @@ def _platform_status(
     state = str(info.get("state") or "unknown")
     retrying_since = str(info.get("retrying_since") or "")
     served = served_profiles or []
+    non_default_served = [p for p in served if p and p != "default"]
+    mirrored_profiles = (
+        [] if profile else _mirrored_profiles(name, state, served, current=record_current)
+    )
     # Only the default profile's bare entry owns the shared listener; a
     # namespaced ``<profile>:api_server`` key is never a mirror source upstream.
     mirrors = (
@@ -383,21 +418,23 @@ def _platform_status(
             info,
             state,
             record_current=record_current,
-            served_profiles=served,
+            served_profiles=non_default_served,
         )
     )
     return PlatformStatus(
         name=name,
         profile=profile,
+        mirrored_profiles=mirrored_profiles,
         mirror_urls=mirrors,
         # Only a built roster can be short: an empty one means nothing was
         # mirrored, not that the profile list was cut.
-        mirror_urls_truncated=bool(mirrors) and len(served) > _MIRROR_PROFILE_LIMIT,
+        mirror_urls_truncated=bool(mirrored_profiles)
+        and len(non_default_served) > _MIRROR_PROFILE_LIMIT,
         ingress_url=_recorded_ingress_url(info, state=state, record_current=record_current),
         state=state,
         updated_at=str(info.get("updated_at") or ""),
-        error_code=str(info.get("error_code") or ""),
-        error_message=_redact_secret_text(str(info.get("error_message") or "")),
+        error_code=str(info.get("error_code") or "")[:120],
+        error_message=_redact_secret_text(str(info.get("error_message") or "")[:4096])[:500],
         needs_attention=_coerce_bool(info.get("needs_attention")),
         retrying_since=retrying_since,
         retrying_since_age_seconds=_age_seconds(_iso_to_epoch(retrying_since), now),
@@ -430,7 +467,7 @@ def _heartbeat_liveness(
 
 @dataclass(frozen=True, slots=True)
 class _HeartbeatMemory:
-    """The heartbeat's ``mem`` block (KiB) and its pressure tier.
+    """The heartbeat's ``mem`` and ``oom`` blocks (Linux-only upstream).
 
     ``sample_memory`` (gateway/lifecycle_ledger.py:64-74) is Linux-only and
     returns ``{}`` elsewhere, and the heartbeat writer embeds it only when
@@ -443,6 +480,8 @@ class _HeartbeatMemory:
     available_kib: int | None = None
     swap_used_kib: int | None = None
     pressure: str = ""
+    host_oom_kills: int | None = None
+    cgroup_oom_kills: int | None = None
 
     def as_update(self) -> dict[str, Any]:
         return {
@@ -451,6 +490,8 @@ class _HeartbeatMemory:
             "memory_available_kib": self.available_kib,
             "memory_swap_used_kib": self.swap_used_kib,
             "memory_pressure": self.pressure,
+            "heartbeat_host_oom_kills": self.host_oom_kills,
+            "heartbeat_cgroup_oom_kills": self.cgroup_oom_kills,
         }
 
 
@@ -472,8 +513,11 @@ def _memory_pressure(available: int | None, total: int | None) -> str:
 
 def _heartbeat_memory(data: JsonMapping, age_seconds: float | None) -> _HeartbeatMemory:
     mem = data.get("mem") if data else None
+    oom = data.get("oom") if data else None
+    host_oom = _nonneg_kib(oom.get("host_oom_kills")) if isinstance(oom, dict) else None
+    cgroup_oom = _nonneg_kib(oom.get("cgroup_oom_kills")) if isinstance(oom, dict) else None
     if not isinstance(mem, dict):
-        return _HeartbeatMemory()
+        return _HeartbeatMemory(host_oom_kills=host_oom, cgroup_oom_kills=cgroup_oom)
     available = _nonneg_kib(mem.get("mem_available_kib"))
     total = _nonneg_kib(mem.get("mem_total_kib"))
     fresh = age_seconds is not None and age_seconds <= _MEMORY_SAMPLE_FRESH_SECONDS
@@ -483,6 +527,8 @@ def _heartbeat_memory(data: JsonMapping, age_seconds: float | None) -> _Heartbea
         available_kib=available,
         swap_used_kib=_nonneg_kib(mem.get("swap_used_kib")),
         pressure=_memory_pressure(available, total) if fresh else "unknown",
+        host_oom_kills=host_oom,
+        cgroup_oom_kills=cgroup_oom,
     )
 
 
@@ -530,15 +576,9 @@ def _loop_tick_probe_plan(
     """
     if not running or not heartbeat:
         return None
-    pid = _coerce_int(heartbeat.get("pid"))
+    pid = _coerce_pid(heartbeat.get("pid"))
     if pid <= 0 or gateway_pid <= 0 or pid != gateway_pid:
         return None
-    raw_port = heartbeat.get("loop_tick_tcp_port")
-    tcp_port: int | None = None
-    if raw_port is not None and not isinstance(raw_port, bool):
-        port = _coerce_int(raw_port)
-        if 0 < port <= 65535:
-            tcp_port = port
     raw_armed = heartbeat.get("loop_tick_socket")
     armed: bool | None
     if "loop_tick_socket" not in heartbeat:
@@ -546,8 +586,14 @@ def _loop_tick_probe_plan(
     elif raw_armed is True:
         armed = True
     else:
-        # Malformed or explicitly false: never a reason to escalate.
+        # Malformed or explicitly false: never a reason to probe or escalate.
         armed = False
+    raw_port = heartbeat.get("loop_tick_tcp_port")
+    tcp_port: int | None = None
+    if armed is True and raw_port is not None and not isinstance(raw_port, bool):
+        port = _coerce_int(raw_port)
+        if 0 < port <= 65535:
+            tcp_port = port
     return _LoopTickPlan(pid=pid, tcp_port=tcp_port, armed=armed)
 
 
@@ -572,10 +618,11 @@ def _loop_tick_verdict(
     """
     if plan is None or age is None:
         return current
-    if probe_result is True:
+    effective_probe = probe_result if plan.armed is True else None
+    if effective_probe is True:
         return GatewayLoopHealth.ALIVE
     if age <= _HEARTBEAT_TICKING_SECONDS:
-        return GatewayLoopHealth.UNKNOWN if probe_result is False else current
+        return GatewayLoopHealth.UNKNOWN if effective_probe is False else current
     # Past the stale budget the witness decides, exactly as upstream escalates
     # (``:465-497``): there is no milder band between the budget and the
     # old on-loop 300 s cutoff, because a gateway wedged for four minutes is
@@ -585,7 +632,7 @@ def _loop_tick_verdict(
         return GatewayLoopHealth.LEGACY
     if plan.armed is False:
         return GatewayLoopHealth.UNKNOWN
-    if probe_result is False:
+    if effective_probe is False:
         return GatewayLoopHealth.WEDGED if sustained_silence else GatewayLoopHealth.STALE
     return GatewayLoopHealth.UNKNOWN
 
@@ -610,8 +657,10 @@ def _default_loop_tick_probe(
         address: tuple[str, int] | str = ("127.0.0.1", tcp_port)
     else:
         node = home / "state" / f"gateway.loop-tick.{pid}.sock"
+        if not _safe_child_path(node, home):
+            return None
         try:
-            if not node.is_socket():
+            if not S_ISSOCK(os.lstat(node).st_mode):
                 return None
         except OSError:
             return None
@@ -631,6 +680,37 @@ def _default_loop_tick_probe(
                 sock.close()
 
 
+def _drain_request_status(
+    data: JsonMapping,
+    *,
+    present: bool,
+    now: float,
+    current_epoch: str = "",
+) -> tuple[bool, bool]:
+    """``(active, stale)`` for ``.drain_request.json`` (gateway/drain_control.py:158-207).
+
+    A present malformed/empty marker stays active (fail-safe toward quiescing).
+    Staleness triggers only on a definite instantiation-epoch mismatch or an
+    explicit ``requested_at`` older than 1 hour.
+    """
+    if not present:
+        return False, False
+    if not data:
+        return True, False
+    marker_epoch = data.get("epoch")
+    if (
+        current_epoch
+        and isinstance(marker_epoch, str)
+        and marker_epoch
+        and marker_epoch != current_epoch
+    ):
+        return False, True
+    req_epoch = _iso_to_epoch(data.get("requested_at"))
+    if req_epoch is not None and (now - req_epoch) > _DRAIN_REQUEST_MAX_AGE_SECONDS:
+        return False, True
+    return True, False
+
+
 @dataclass(frozen=True, slots=True)
 class _LifecycleStatus:
     phase: str = ""
@@ -639,27 +719,80 @@ class _LifecycleStatus:
     unclean_previous_exit: bool = False
     prior_unclean_exit: bool = False
     prior_suspected_oom: bool = False
+    prior_oom_kill_seen: bool = False
+    prior_oom_kill_scope: str = ""
+    prior_exit_reason: str = ""
+    prior_host_memory_pressure: str = ""
+    previous_exit_class: str = ""
 
 
-def _lifecycle_status(data: JsonMapping, pid_exists: Callable[[int], bool]) -> _LifecycleStatus:
+def _classify_previous_exit(
+    *,
+    unclean_previous_exit: bool,
+    prior_unclean_exit: bool,
+    prior_suspected_oom: bool,
+    prior_oom_kill_seen: bool,
+    prior_oom_kill_scope: str,
+    prior_exit_reason: str,
+    prior_host_memory_pressure: str,
+) -> str:
+    """6-tier previous exit classification matching upstream lifecycle telemetry."""
+    if prior_oom_kill_seen and prior_oom_kill_scope == "cgroup":
+        return "oom_kill_cgroup"
+    if prior_exit_reason in _WATCHDOG_EXIT_REASONS:
+        if prior_host_memory_pressure == "critical":
+            return "watchdog_memory_starved"
+        return "watchdog_exit"
+    if prior_oom_kill_seen and prior_oom_kill_scope == "host":
+        return "oom_kill_host"
+    if prior_suspected_oom:
+        return "suspected_oom"
+    if prior_unclean_exit or unclean_previous_exit:
+        return "unclean_unknown"
+    return ""
+
+
+def _lifecycle_status(
+    data: JsonMapping, pid_exists: Callable[[int], bool], *, namespace_comparable: bool = True
+) -> _LifecycleStatus:
     """A ``running`` phase whose pid is gone means the previous life never wrote an exit.
 
     The running record can also carry the previous life's verdict
-    (``record_startup``, gateway/lifecycle_ledger.py:84-93): ``prior_unclean_exit``
-    and ``prior_suspected_oom``. Strict boolean reads — the sentinel is written by
-    the live gateway, so only a literal True is evidence.
+    (``record_startup``, gateway/lifecycle_ledger.py:415-470): ``prior_unclean_exit``,
+    ``prior_suspected_oom``, ``prior_oom_kill_seen``/``scope``, ``prior_exit_reason``,
+    and ``prior_host_memory_pressure``.
     """
     if not data:
         return _LifecycleStatus()
     phase = str(data.get("phase") or "")
-    pid = _coerce_int(data.get("pid"))
+    pid = _coerce_pid(data.get("pid"))
+    unclean_prev = namespace_comparable and phase == "running" and pid > 0 and not pid_exists(pid)
+    prior_unclean = data.get("prior_unclean_exit") is True
+    prior_suspected = data.get("prior_suspected_oom") is True
+    prior_oom_seen = data.get("prior_oom_kill_seen") is True
+    prior_oom_scope = _excerpt(data.get("prior_oom_kill_scope") or "", 64)
+    prior_reason = _excerpt(data.get("prior_exit_reason") or "", 120)
+    prior_pressure = _excerpt(data.get("prior_host_memory_pressure") or "", 64)
     return _LifecycleStatus(
         phase=phase,
         last_exit_code=_optional_int(data.get("exit_code")),
-        last_exit_reason=str(data.get("exit_reason") or ""),
-        unclean_previous_exit=phase == "running" and pid > 0 and not pid_exists(pid),
-        prior_unclean_exit=data.get("prior_unclean_exit") is True,
-        prior_suspected_oom=data.get("prior_suspected_oom") is True,
+        last_exit_reason=_excerpt(data.get("exit_reason") or "", 200),
+        unclean_previous_exit=unclean_prev,
+        prior_unclean_exit=prior_unclean,
+        prior_suspected_oom=prior_suspected,
+        prior_oom_kill_seen=prior_oom_seen,
+        prior_oom_kill_scope=prior_oom_scope,
+        prior_exit_reason=prior_reason,
+        prior_host_memory_pressure=prior_pressure,
+        previous_exit_class=_classify_previous_exit(
+            unclean_previous_exit=unclean_prev,
+            prior_unclean_exit=prior_unclean,
+            prior_suspected_oom=prior_suspected,
+            prior_oom_kill_seen=prior_oom_seen,
+            prior_oom_kill_scope=prior_oom_scope,
+            prior_exit_reason=prior_reason,
+            prior_host_memory_pressure=prior_pressure,
+        ),
     )
 
 
@@ -806,6 +939,53 @@ class _UpdateReceipt:
         }
 
 
+def _is_pm_receipt(data: JsonMapping) -> bool:
+    """True for a unified ``pm.receipt`` document (pm/receipt.py:132-155)."""
+    return (
+        type(data.get("schema")) is int
+        and data.get("schema") == 1
+        and isinstance(data.get("kind"), str)
+        and data["kind"] in _PM_RECEIPT_KINDS
+    )
+
+
+def _pm_receipt_fields(data: JsonMapping, now: float) -> dict[str, Any]:
+    """Summary fields when ``latest.json`` holds a ``pm.receipt``."""
+    if not _is_pm_receipt(data):
+        return {
+            "pm_receipt_kind": "",
+            "pm_receipt_outcome": "",
+            "pm_receipt_age_seconds": None,
+        }
+    return {
+        "pm_receipt_kind": _excerpt(data.get("kind") or "", 64),
+        "pm_receipt_outcome": _excerpt(data.get("outcome") or "", 64),
+        "pm_receipt_age_seconds": _age_seconds(_iso_to_epoch(data.get("finished_at")), now),
+    }
+
+
+def _manual_serve_debt_count(data: JsonMapping) -> int:
+    """Count pending + carried manual/unit serve obligations in an update receipt."""
+    pending = _as_list(data.get("pending_manual_serves"))
+    carried = _as_list(data.get("carried_manual_serves"))
+    if not carried:
+        return len(pending)
+    if not pending:
+        return len(carried)
+    seen: set[tuple[str, str, int]] = set()
+    total = 0
+    for item in (*pending, *carried):
+        info = _as_dict(item)
+        pid = _strict_pid(info.get("pid"))
+        if pid is not None:
+            key = (str(info.get("kind") or ""), str(info.get("profile") or ""), pid)
+            if key in seen:
+                continue
+            seen.add(key)
+        total += 1
+    return total
+
+
 def _update_receipt_status(data: JsonMapping, now: float, code_sha: str) -> _UpdateReceipt:
     if not data:
         return _UpdateReceipt()
@@ -814,11 +994,11 @@ def _update_receipt_status(data: JsonMapping, now: float, code_sha: str) -> _Upd
     evidence = _skew_evidence(fleet, data, code_sha, unfinished)
     skips = _as_list(data.get("skips"))
     return _UpdateReceipt(
-        outcome=str(data.get("outcome") or ""),
+        outcome=_excerpt(data.get("outcome") or "", 120),
         finished_age_seconds=_age_seconds(_iso_to_epoch(data.get("finished_at")), now),
-        from_version=str(_as_dict(data.get("pre_update")).get("version") or ""),
-        to_version=str(_as_dict(data.get("post_update")).get("version") or ""),
-        failed_step=_first_failed_step(data.get("steps")),
+        from_version=str(_as_dict(data.get("pre_update")).get("version") or "")[:64],
+        to_version=str(_as_dict(data.get("post_update")).get("version") or "")[:64],
+        failed_step=_excerpt(_first_failed_step(data.get("steps")), 120),
         runtime_code_skew=evidence.skewed,
         runtime_code_skew_source=evidence.source,
         update_receipt_unfinished=unfinished,
@@ -828,9 +1008,9 @@ def _update_receipt_status(data: JsonMapping, now: float, code_sha: str) -> _Upd
         # ``resume_update_receipt`` stamps the interpreter that finished the run
         # after the code swap (hermes_cli/update_receipt.py:149-155).
         update_post_swap_pid=_strict_pid(data.get("post_swap_pid")),
-        # Manual serve restarts still owed when the receipt was written
-        # (hermes_cli/update_receipt.py:201-203).
-        update_pending_manual_serve_count=len(_as_list(data.get("pending_manual_serves"))),
+        # Manual/unit serve restarts still owed when the receipt was written
+        # (including carried_manual_serves from a running/interrupted receipt).
+        update_pending_manual_serve_count=_manual_serve_debt_count(data),
         # ``settle_latest_receipt_fleet`` (hermes_cli/update_receipt.py:249-280)
         # rewrites latest.json once a later check saw the whole fleet current.
         update_settled_from_live_fleet_age_seconds=_age_seconds(
@@ -908,12 +1088,13 @@ def _receipt_looks_unfinished(data: JsonMapping) -> bool:
     else vouched for success — otherwise a successful update looks unfinished and
     its pre-pull plan SHAs retrigger a restart forever.
     """
-    exit_code = data.get("exit_code")
+    raw_exit_code = data.get("exit_code")
+    exit_code = None if isinstance(raw_exit_code, bool) else raw_exit_code
     outcome = data.get("outcome")
     unfinished_outcome = isinstance(outcome, str) and outcome in _UNFINISHED_OUTCOMES
-    if exit_code not in (0, None) or unfinished_outcome:
+    if isinstance(raw_exit_code, bool) or exit_code not in (0, None) or unfinished_outcome:
         return True
-    if _as_dict(data.get("gateway_restart")).get("incomplete"):
+    if _coerce_bool(_as_dict(data.get("gateway_restart")).get("incomplete")):
         return True
     succeeded = exit_code == 0 or outcome == "success"
     return bool(data.get("stop_reason")) and not succeeded
@@ -1062,8 +1243,6 @@ def _read_start_storm(
     if cap <= 0 or not path.is_file():
         return _StartStorm(cap=cap, window_seconds=window_seconds)
     text = _read_text_capped(path, root)
-    if not text and _file_size(path) > 0:
-        return _StartStorm(cap=cap, window_seconds=window_seconds)
     starts: list[float] = []
     for line in text.splitlines():
         try:
@@ -1133,6 +1312,7 @@ class _ExitDiag:
     unclean_24h: int = 0
     size_bytes: int = 0
     oversized: bool = False
+    state_db_integrity: str = ""
 
 
 def _read_exit_diag(path: Path, root: Path, now: float, tail_bytes: int) -> _ExitDiag:
@@ -1144,32 +1324,37 @@ def _read_exit_diag(path: Path, root: Path, now: float, tail_bytes: int) -> _Exi
     last_tag = ""
     last_age: float | None = None
     unclean_24h = 0
+    state_db_integrity = ""
     for line in text.splitlines():
         try:
             record = json.loads(line)
-        except ValueError:
-            continue  # includes a line the tail cut in half
+        except (ValueError, RecursionError):
+            continue  # includes a line the tail cut in half or nesting bomb
         if not isinstance(record, dict):
             continue
         tag = str(record.get("tag") or "")
         if not tag:
             continue
-        last_tag = tag[:_EXIT_DIAG_TAG_CHARS]
+        last_tag = tag
         stamp = _iso_to_epoch(record.get("ts"))
-        if stamp is not None:
-            last_age = _age_seconds(stamp, now)
-            if tag == _UNCLEAN_EXIT_TAG and 0 <= now - stamp <= _DAY_SECONDS:
-                unclean_24h += 1
+        last_age = _age_seconds(stamp, now)
+        if stamp is not None and tag in _UNCLEAN_EXIT_TAGS and 0 <= now - stamp <= _DAY_SECONDS:
+            unclean_24h += 1
+        raw_integrity = record.get("state_db_integrity")
+        if isinstance(raw_integrity, str) and raw_integrity.strip():
+            state_db_integrity = _printable_capped(
+                _redact_secret_text(raw_integrity.strip()[:512]), 120
+            )
     return _ExitDiag(
         recorded=True,
-        # The ledger is a log file: upstream writes literal tags, but a foreign
-        # or tampered writer can put credential-shaped text in one, and every
-        # other log-derived string hermesd surfaces goes through the redactor.
-        last_tag=_redact_secret_text(last_tag[:_EXIT_DIAG_TAG_CHARS]),
+        # Redact before capping so a credential spanning the cap boundary cannot
+        # survive as a truncated prefix.
+        last_tag=_excerpt(last_tag, _EXIT_DIAG_TAG_CHARS),
         last_age_seconds=last_age,
         unclean_24h=unclean_24h,
         size_bytes=size,
         oversized=size > _EXIT_DIAG_SIZE_WARN_BYTES,
+        state_db_integrity=state_db_integrity,
     )
 
 
@@ -1282,7 +1467,7 @@ def _gateway_ledger_fields(
     newest_start = max(starts) if starts and running else None
     return {
         "gateway_incarnation_count": rows.incarnation_count,
-        "gateway_restarts_24h": sum(1 for start in starts if now - start <= _DAY_SECONDS),
+        "gateway_restarts_24h": sum(1 for start in starts if 0 <= now - start <= _DAY_SECONDS),
         "current_incarnation_uptime_seconds": _age_seconds(newest_start, now),
         "pending_delivery_count": sum(counts.get(state) or 0 for state in _PENDING_DELIVERY_STATES),
         "failed_delivery_count": counts.get("failed") or 0,
@@ -1364,11 +1549,8 @@ def _dead_target_platform(info: dict[str, Any]) -> str:
 
 
 def _dead_target_marked_at(info: dict[str, Any]) -> float | None:
-    raw = info.get("marked_at")
-    if isinstance(raw, bool) or not isinstance(raw, int | float):
-        return None
-    value = float(raw)
-    return value if math.isfinite(value) and value > 0 else None
+    value = _coerce_finite_float_or_none(info.get("marked_at"))
+    return value if value is not None and value > 0 else None
 
 
 def _dead_target_fields(rows: _DeadTargetRows, now: float) -> dict[str, Any]:
@@ -1420,7 +1602,7 @@ def _restart_loop_policy(cfg: JsonMapping) -> _RestartLoopPolicy:
 
     def int_or(key: str, default: int, *, positive: bool) -> int:
         value = section.get(key)
-        if isinstance(value, int) and (value > 0 or not positive):
+        if isinstance(value, int) and not isinstance(value, bool) and (value > 0 or not positive):
             return int(value)
         return default
 
@@ -1435,10 +1617,8 @@ def _restart_loop_boots(data: JsonMapping) -> list[float]:
     """Recorded boot epochs; junk entries are dropped like ``_load_boots`` does."""
     boots: list[float] = []
     for raw in _as_list(data.get("boots"))[:_RESTART_LOOP_BOOT_LIMIT]:
-        if isinstance(raw, bool) or not isinstance(raw, int | float):
-            continue
-        value = float(raw)
-        if math.isfinite(value):
+        value = _coerce_finite_float_or_none(raw)
+        if value is not None:
             boots.append(value)
     return boots
 
@@ -1495,12 +1675,7 @@ def _restart_loop_fields(
 
 
 def _restart_notice_fields(data: JsonMapping, now: float) -> dict[str, Any]:
-    raw_requested = data.get("requested_at")
-    requested = (
-        float(raw_requested)
-        if isinstance(raw_requested, int | float) and not isinstance(raw_requested, bool)
-        else None
-    )
+    requested = _coerce_finite_float_or_none(data.get("requested_at"))
     return {
         "restart_notice_pending": bool(data),
         "restart_notice_requested_age_seconds": _age_seconds(requested, now),
@@ -1527,9 +1702,13 @@ def _serve_obligation_paths(directory: Path, root: Path) -> tuple[list[Path], bo
         return [], False
     paths: list[Path] = []
     truncated = False
+    max_scanned = _SERVE_OBLIGATION_SCAN_LIMIT * 4
     with os.scandir(directory) as entries:
-        for entry in entries:
-            if not entry.name.endswith(".json"):
+        for scanned, entry in enumerate(entries):
+            if scanned >= max_scanned:
+                truncated = True
+                break
+            if not entry.name.endswith(".json") or entry.is_symlink():
                 continue
             if len(paths) >= _SERVE_OBLIGATION_SCAN_LIMIT:
                 truncated = True
@@ -1538,40 +1717,45 @@ def _serve_obligation_paths(directory: Path, root: Path) -> tuple[list[Path], bo
     return sorted(paths), truncated
 
 
-def _serve_obligation_row(data: JsonMapping) -> tuple[str, str, int, float] | None:
-    """``(kind, profile, pid, create_time)`` for a well-formed record, else None."""
+def _serve_obligation_row(data: JsonMapping) -> tuple[str, str, int, float, bool] | None:
+    """``(kind, profile, pid, create_time, managed_restart)`` for a well-formed record."""
     pid = data.get("pid")
-    created = data.get("create_time")
     if type(pid) is not int or pid <= 0:
         return None
-    if isinstance(created, bool) or not isinstance(created, int | float):
+    created = _coerce_finite_float_or_none(data.get("create_time"))
+    if created is None or created <= 0:
         return None
-    if not math.isfinite(float(created)) or created <= 0:
-        return None
+    restart_cmd = data.get("restart")
+    managed_restart = isinstance(restart_cmd, list) and bool(restart_cmd)
     return (
         _excerpt(data.get("kind") or "unknown", _BACKEND_LABEL_CHARS),
         _excerpt(data.get("profile") or "unknown", _BACKEND_LABEL_CHARS),
         pid,
-        float(created),
+        created,
+        managed_restart,
     )
 
 
 def _serve_obligation_fields(
-    rows: list[tuple[str, str, int, float]],
+    rows: list[tuple[str, str, int, float, bool]],
     liveness: Callable[[int, float], ProcessLiveness],
     *,
     truncated: bool,
 ) -> dict[str, Any]:
     pending: list[ServeRestartObligation] = []
     stale = 0
-    for kind, profile, pid, created in rows:
+    for kind, profile, pid, created, managed_restart in rows:
         verdict = liveness(pid, created)
         if verdict is ProcessLiveness.DEAD:
             stale += 1
             continue
         pending.append(
             ServeRestartObligation(
-                kind=kind, profile=profile, pid=pid, verified=verdict is ProcessLiveness.LIVE
+                kind=kind,
+                profile=profile,
+                pid=pid,
+                verified=verdict is ProcessLiveness.LIVE,
+                managed_restart=managed_restart,
             )
         )
     return {

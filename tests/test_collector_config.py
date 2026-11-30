@@ -4,6 +4,7 @@ credential pools, skins, and version metadata."""
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -262,7 +263,7 @@ def test_collect_provider_auth_freshness(hermes_home: Path):
 
 
 def test_collect_version_behind(hermes_home: Path):
-    (hermes_home / ".update_check").write_text(json.dumps({"behind": 7}))
+    (hermes_home / ".update_check").write_text(json.dumps({"behind": 7, "ts": time.time()}))
     c = Collector(hermes_home)
     state = c.collect()
     assert state.version_behind == 7

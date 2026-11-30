@@ -1,12 +1,4 @@
-"""Hosted-room coordination monitoring from the ROOT-scoped ``shared-state.db``.
-
-Upstream keeps hosted-room coordination in its own database and deliberately
-*not* in the master ``state.db``: ``gateway/hosted_rooms.py:398-414`` resolves
-even a profile gateway to the shared ROOT ``shared-state.db``, because pointing
-profile gateways at the session store makes every profile process a long-lived
-writer on it. The live ``state.db`` nonetheless still carries empty legacy
-``hosted_room*`` tables, so "which file did the reader open?" is a real question
-here, and several tests below exist only to pin that answer.
+"""Hosted-room monitoring across the WA-19 profile and shared stores.
 
 The other half of the file is the content-free contract: grants, link catalogs
 and target URLs, event payloads and actors, revoked-grant scope keys and the
@@ -20,13 +12,19 @@ import json
 import re
 import sqlite3
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
+from sys import float_info
+from unittest.mock import patch
 
 import pytest
 
 import hermesd.collect.hosted_rooms as hosted_rooms_module
 from hermesd.collector import Collector
 from hermesd.models import HostedRoomEventKind, HostedRoomState, HostedRoomSummary
+from hermesd.panels.operations import render_operations
+from hermesd.theme import Theme
+from tests.conftest import render_to_str
 
 _NOW = 1_800_000_000.0
 _DAY = 86_400.0
@@ -143,8 +141,8 @@ def create_shared_state_db(
 ) -> None:
     """Create the hosted-room schema.
 
-    ``journal_mode=DELETE`` keeps the read on the ``immutable=1`` branch of
-    ``_connect_readonly_sqlite``; pass ``WAL`` to exercise the snapshot branch.
+    ``journal_mode=DELETE`` uses the rollback-journal snapshot path of
+    ``_connect_readonly_sqlite``; pass ``WAL`` to exercise WAL sidecar snapshotting.
     """
     conn.execute(f"PRAGMA journal_mode={journal_mode}")
     ddl = HOSTED_ROOM_DDL
@@ -400,19 +398,15 @@ def test_hosted_rooms_absent_database_is_not_a_failed_source(hermes_home: Path):
     assert "hosted_rooms" not in state.health.failed_sources
 
 
-def test_hosted_rooms_reader_targets_shared_state_db_not_the_master_session_store(
+def test_hosted_rooms_reader_ignores_empty_legacy_tables_in_state_db(
     hermes_home: Path,
 ):
-    """The live ``state.db`` carries empty legacy hosted_room* tables.
-
-    Reading them would be reading a dead table, so a populated ``state.db`` and
-    no ``shared-state.db`` must report an absent database.
-    """
+    """An empty legacy ``hosted_rooms`` table in ``state.db`` with no ``shared-state.db``
+    still reports an absent hosted-room store; populated WA-19 gateway rooms in
+    ``state.db`` ARE read."""
     conn = sqlite3.connect(str(hermes_home / "state.db"))
     try:
         create_shared_state_db(conn, with_policy_tables=False)
-        insert_hosted_room(conn, "room-in-state-db", name="WRONG STORE")
-        insert_hosted_room_event(conn, "room-in-state-db", 1, "room.created")
         conn.commit()
     finally:
         conn.close()
@@ -423,31 +417,30 @@ def test_hosted_rooms_reader_targets_shared_state_db_not_the_master_session_stor
     assert hosted.db_present is False
     assert hosted.active_room_count == 0
     assert hosted.event_count == 0
-    assert "room-in-state-db" not in _dump(state)
     assert "hosted_rooms" not in state.health.failed_sources
 
 
-def test_hosted_rooms_reader_issues_no_query_against_the_master_session_store(
+def test_hosted_rooms_reader_queries_shared_state_and_wa19_state_db(
     hermes_home: Path, shared_state_db: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """SQL-level pin on the same fact: the room queries run on shared-state.db."""
+    """SQL-level pin: WA-19 dual-store queries shared-state.db and checks state.db."""
     statements = _traced_statements(monkeypatch)
 
     _collect(hermes_home)
 
     hosted = [(target, sql) for target, sql in statements if "hosted_room" in sql]
     assert hosted, "expected the reader to issue hosted_room* queries"
-    for target, sql in hosted:
-        assert "shared-state.db" in target, f"hosted_room query on {target!r}: {sql}"
+    assert any("shared-state.db" in target for target, _sql in hosted)
 
 
-def test_hosted_rooms_prefers_shared_state_db_over_a_populated_state_db(
+def test_hosted_rooms_merges_wa19_state_db_and_shared_state_db(
     hermes_home: Path, shared_state_db: Path
 ):
+    """WA-19: live gateway rooms in ``state.db`` merge with standalone rooms in ``shared-state.db``."""
     conn = sqlite3.connect(str(hermes_home / "state.db"))
     try:
         create_shared_state_db(conn, with_policy_tables=False)
-        insert_hosted_room(conn, "room-in-state-db", name="WRONG STORE")
+        insert_hosted_room(conn, "room-in-state-db", name="GATEWAY STORE")
         conn.commit()
     finally:
         conn.close()
@@ -455,9 +448,8 @@ def test_hosted_rooms_prefers_shared_state_db_over_a_populated_state_db(
     state = _collect(hermes_home)
 
     room_ids = [room.room_id for room in state.operations.hosted_rooms.rooms]
-    assert "room-in-state-db" not in room_ids
+    assert "room-in-state-db" in room_ids
     assert "room-active" in room_ids
-    assert "room-in-state-db" not in _dump(state)
 
 
 def test_hosted_rooms_is_root_scoped_under_a_profile(profiled_hermes_home: Path):
@@ -480,6 +472,130 @@ def test_hosted_rooms_is_root_scoped_under_a_profile(profiled_hermes_home: Path)
     assert [room.room_id for room in hosted.rooms] == ["root-room"]
     assert "profile-room" not in _dump(state)
     assert "hosted_rooms" not in state.health.failed_sources
+
+
+def test_named_profile_keeps_shared_room_visible_after_wa19_handoff(
+    profiled_hermes_home: Path,
+) -> None:
+    root = profiled_hermes_home
+    for db, ids in (
+        (root / "state.db", ("imported", "default-only")),
+        (root / "profiles" / "coding" / "state.db", ("coding-only",)),
+        (root / "shared-state.db", ("imported", "standalone")),
+    ):
+        with closing(sqlite3.connect(db)) as conn, conn:
+            create_shared_state_db(conn)
+            for room_id in ids:
+                insert_hosted_room(conn, room_id, name=room_id, event_bytes=100)
+                insert_hosted_room_event(conn, room_id, 1, "room.created")
+                insert_room_link(conn, room_id, "peer")
+            if db.name == "shared-state.db":
+                conn.execute(
+                    "CREATE TABLE hosted_room_gateway_handoffs (room_id TEXT PRIMARY KEY, handed_at REAL)"
+                )
+                conn.executemany(
+                    "INSERT INTO hosted_room_gateway_handoffs VALUES (?, ?)",
+                    (("imported", _NOW), (None, _NOW)),
+                )
+
+    named_state = _collect(root, profile_name="coding")
+    named = named_state.operations.hosted_rooms
+    assert {room.room_id for room in named.rooms} == {"imported", "coding-only", "standalone"}
+    assert named.active_room_count == named.event_count == named.link_count == 3
+    assert named.accounted_event_bytes == 300
+    rendered = render_to_str(render_operations(named_state, Theme(), detail=True), width=160)
+    assert "imported" in rendered
+    assert "default-only" not in rendered
+
+    default = _collect(root).operations.hosted_rooms
+    assert {room.room_id for room in default.rooms} == {"imported", "default-only", "standalone"}
+    assert default.active_room_count == default.event_count == default.link_count == 3
+
+
+def test_handoff_counts_room_copies_once_and_retains_shared_only_data(hermes_home: Path) -> None:
+    for name in ("shared-state.db", "state.db"):
+        with closing(sqlite3.connect(hermes_home / name)) as conn, conn:
+            create_shared_state_db(conn)
+            insert_hosted_room(conn, "fenced")
+            insert_peer_reservation(conn, "fenced", "peer", expires_at=_NOW + 10)
+            conn.executescript(
+                "CREATE TABLE hosted_room_driver_tasks (room_id TEXT, status TEXT);"
+                "INSERT INTO hosted_room_driver_tasks VALUES ('fenced', 'queued');"
+                "CREATE TABLE hosted_room_replicas (room_id TEXT, last_seq INT, latest_seq INT);"
+                "INSERT INTO hosted_room_replicas VALUES ('fenced', 1, 4);"
+                "CREATE TABLE hosted_room_owed_revokes (room_id TEXT, held INT);"
+                "INSERT INTO hosted_room_owed_revokes VALUES ('fenced', 1);"
+                "CREATE TABLE hosted_room_work_records_source (room_id TEXT, record_json TEXT);"
+                "INSERT INTO hosted_room_work_records_source VALUES ('fenced', 'sample-content');"
+            )
+            if name == "shared-state.db":
+                conn.executescript(
+                    "UPDATE hosted_rooms SET authority_gateway_id='install:gateway-store';"
+                    "INSERT INTO hosted_room_owed_revokes VALUES ('purged', 0);"
+                    "INSERT INTO hosted_room_owed_revokes VALUES (NULL, 0);"
+                    "CREATE TABLE hosted_room_attachment_blobs (blob_id TEXT, size INT);"
+                    "INSERT INTO hosted_room_attachment_blobs VALUES ('blob', 4096);"
+                    "CREATE TABLE hosted_room_work_records_invalid (room_id TEXT, record_json TEXT);"
+                    "INSERT INTO hosted_room_work_records_invalid VALUES ('purged', 'sample-content');"
+                )
+                conn.execute(
+                    "CREATE TABLE hosted_room_driver_leases (room_id TEXT, expires_at REAL, released_at REAL)"
+                )
+                conn.execute(
+                    "INSERT INTO hosted_room_driver_leases VALUES ('fenced', ?, NULL)", (_NOW + 10,)
+                )
+                conn.execute(
+                    "INSERT INTO hosted_room_revoked_grants VALUES ('local-revocation', ?, ?)",
+                    (_NOW + 10, _NOW - 10),
+                )
+
+    hosted = _collect(hermes_home).operations.hosted_rooms
+    assert hosted.active_room_count == hosted.live_peer_reservation_count == 1
+    assert hosted.db_size_bytes == (hermes_home / "shared-state.db").stat().st_size
+    assert hosted.driver_task_status_counts == {"queued": 1}
+    assert (hosted.replica_count, hosted.replica_lag_events) == (1, 3)
+    assert (hosted.owed_revoke_count, hosted.owed_revoke_held_count) == (3, 1)
+    assert (hosted.attachment_blob_bytes, hosted.revoked_grant_count) == (4096, 1)
+    assert hosted.driver_active_lease_count == 1
+    assert hosted.work_record_counts == {"source": 1, "invalid": 1}
+    assert "sample-content" not in hosted.model_dump_json()
+
+
+def test_handoff_projection_preserves_last_good_when_default_store_fails(
+    profiled_hermes_home: Path,
+) -> None:
+    root = profiled_hermes_home
+    default_db = root / "state.db"
+    with closing(sqlite3.connect(default_db)) as conn, conn:
+        create_shared_state_db(conn)
+        insert_hosted_room(conn, "imported")
+    with closing(sqlite3.connect(root / "shared-state.db")) as conn, conn:
+        create_shared_state_db(conn)
+        insert_hosted_room(conn, "imported")
+        conn.execute("UPDATE hosted_rooms SET authority_gateway_id='install:gateway-store'")
+
+    with closing(Collector(root, profile_name="coding", clock=lambda: _NOW)) as collector:
+        first = collector.collect()
+        assert [room.room_id for room in first.operations.hosted_rooms.rooms] == ["imported"]
+
+        default_db.write_bytes(b"not a SQLite database")
+        second = collector.collect()
+
+    assert second.operations.hosted_rooms == first.operations.hosted_rooms
+    assert "hosted_rooms" in second.health.failed_sources
+
+
+def test_profile_room_obligations_survive_room_purge(hermes_home: Path) -> None:
+    with closing(sqlite3.connect(hermes_home / "state.db")) as conn, conn:
+        create_shared_state_db(conn)
+        conn.executescript(
+            "CREATE TABLE hosted_room_owed_revokes (room_id TEXT, held INT);"
+            "INSERT INTO hosted_room_owed_revokes VALUES ('purged', 1);"
+        )
+
+    hosted = _collect(hermes_home).operations.hosted_rooms
+    assert hosted.db_present
+    assert (hosted.room_count, hosted.owed_revoke_count, hosted.owed_revoke_held_count) == (0, 1, 1)
 
 
 # --- counts and bounded summaries -------------------------------------------
@@ -554,6 +670,136 @@ def test_hosted_rooms_counts_side_tables_and_peer_reservation_liveness(
     assert hosted.expired_peer_reservation_count == 1
     assert hosted.revoked_peer_reservation_count == 1
     assert hosted.peer_reservation_count == 3
+
+
+@pytest.mark.parametrize("extra_rows", [0, 1], ids=["at-cache-limit", "above-cache-limit"])
+def test_primary_peer_reservation_counts_age_without_a_database_change(
+    hermes_home: Path, extra_rows: int
+) -> None:
+    non_revoked_count = hosted_rooms_module._PEER_EXPIRY_ROW_LIMIT + extra_rows
+    soon_count = non_revoked_count // 2
+    with closing(sqlite3.connect(hermes_home / "state.db")) as conn, conn:
+        create_shared_state_db(conn)
+        for index in range(non_revoked_count):
+            expires_at = _NOW + (30 if index < soon_count else 60)
+            insert_peer_reservation(conn, "room", str(index), expires_at=expires_at)
+        insert_peer_reservation(conn, "room", "revoked", expires_at=_NOW + 30, revoked_at=_NOW - 1)
+
+    now = _NOW
+    with (
+        closing(Collector(hermes_home, clock=lambda: now)) as collector,
+        patch(
+            "hermesd.collector._read_hosted_rooms_raw",
+            wraps=hosted_rooms_module._read_hosted_rooms_raw,
+        ) as readout,
+    ):
+        first = collector.collect().operations.hosted_rooms
+        assert first.live_peer_reservation_count == non_revoked_count
+        assert first.expired_peer_reservation_count == 0
+        assert first.revoked_peer_reservation_count == 1
+        assert first.peer_reservation_count == non_revoked_count + 1
+
+        warm = collector.collect().operations.hosted_rooms
+        assert warm == first
+
+        now += 30
+        refreshed = collector.collect()
+        hosted = refreshed.operations.hosted_rooms
+        assert hosted.live_peer_reservation_count == non_revoked_count - soon_count
+        assert hosted.expired_peer_reservation_count == soon_count
+        assert hosted.revoked_peer_reservation_count == 1
+        assert hosted.peer_reservation_count == non_revoked_count + 1
+        assert "hosted_rooms" not in refreshed.health.failed_sources
+        assert readout.call_count <= 3
+        if not extra_rows:
+            assert readout.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "fillers", [0, hosted_rooms_module._PEER_EXPIRY_ROW_LIMIT], ids=["cached", "exact"]
+)
+def test_primary_peer_counts_treat_nonfinite_expiries_as_expired(
+    hermes_home: Path, fillers: int
+) -> None:
+    with closing(sqlite3.connect(hermes_home / "state.db")) as conn, conn:
+        # Permit NULL here to check fallback behavior with older or incomplete data.
+        conn.execute(
+            "CREATE TABLE hosted_room_peer_reservations "
+            "(room_id TEXT, expires_at REAL, revoked_at REAL)"
+        )
+        conn.executemany(
+            "INSERT INTO hosted_room_peer_reservations VALUES ('room', ?, ?)",
+            [
+                (_NOW + 30, None),
+                (float_info.max, None),
+                (_NOW - 30, None),
+                (float("inf"), None),
+                (float("-inf"), None),
+                (None, None),
+                (float("inf"), _NOW - 1),
+                *((0, None) for _ in range(fillers)),
+            ],
+        )
+
+    now = _NOW
+    with closing(Collector(hermes_home, clock=lambda: now)) as collector:
+        first_state = collector.collect()
+        first = first_state.operations.hosted_rooms
+        assert "hosted_rooms" not in first_state.health.failed_sources
+        assert first.live_peer_reservation_count == 2
+        assert first.expired_peer_reservation_count == fillers + 4
+        assert first.revoked_peer_reservation_count == 1
+        assert first.peer_reservation_count == fillers + 7
+
+        now += 30
+        refreshed_state = collector.collect()
+        refreshed = refreshed_state.operations.hosted_rooms
+        assert "hosted_rooms" not in refreshed_state.health.failed_sources
+        assert refreshed.live_peer_reservation_count == 1
+        assert refreshed.expired_peer_reservation_count == fillers + 5
+        assert refreshed.revoked_peer_reservation_count == 1
+        assert refreshed.peer_reservation_count == fillers + 7
+
+
+@pytest.mark.parametrize(
+    ("moving_expiry", "leases_before"),
+    [(float("inf"), 1), (float("-inf"), 1), (_NOW - 60, 1), (_NOW + 60, 2)],
+)
+def test_pending_handoff_leases_treat_nonfinite_expiries_as_expired(
+    hermes_home: Path, moving_expiry: float, leases_before: int
+) -> None:
+    """A fenced room's lease is hidden only when standalone counted it live."""
+    shared = hermes_home / "shared-state.db"
+    with closing(sqlite3.connect(shared)) as conn, conn:
+        create_shared_state_db(conn)
+        for room_id in ("moving", "other"):
+            insert_hosted_room(conn, room_id)
+            insert_hosted_room_event(conn, room_id, 1, "room.created")
+        conn.execute(
+            "CREATE TABLE hosted_room_driver_leases "
+            "(room_id TEXT PRIMARY KEY, expires_at REAL, released_at REAL)"
+        )
+        conn.executemany(
+            "INSERT INTO hosted_room_driver_leases VALUES (?, ?, NULL)",
+            [("moving", moving_expiry), ("other", _NOW + 60)],
+        )
+
+    with closing(Collector(hermes_home, clock=lambda: _NOW)) as collector:
+        before = collector.collect().operations.hosted_rooms
+        with closing(sqlite3.connect(shared)) as conn, conn:
+            conn.execute(
+                "UPDATE hosted_rooms SET authority_gateway_id = 'install:gateway-store' "
+                "WHERE room_id = 'moving'"
+            )
+            conn.execute(
+                "CREATE TABLE hosted_room_gateway_handoffs "
+                "(room_id TEXT PRIMARY KEY, handed_at REAL NOT NULL)"
+            )
+        after = collector.collect().operations.hosted_rooms
+
+    assert before.driver_active_lease_count == leases_before
+    assert after.pending_handoff_count == 1
+    assert after.driver_active_lease_count == 1
 
 
 def test_hosted_rooms_tolerates_a_legacy_schema_without_event_bytes(hermes_home: Path):
@@ -961,6 +1207,18 @@ def test_hosted_rooms_members_json_as_a_mapping_is_counted(hermes_home: Path):
         conn.close()
 
     assert _collect(hermes_home).operations.hosted_rooms.rooms[0].member_count == 3
+
+
+def test_hosted_room_readout_retains_only_member_counts() -> None:
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        create_shared_state_db(conn)
+        insert_hosted_room(conn, "fixture", member_count=3)
+        raw = hosted_rooms_module._read_hosted_rooms_raw(conn, now=_NOW)
+
+    assert raw is not None
+    assert raw.room_rows[0]["member_count"] == 3
+    assert "members_json" not in raw.room_rows[0]
 
 
 def test_hosted_rooms_table_without_a_room_id_fails_the_source(

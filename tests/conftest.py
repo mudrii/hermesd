@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -21,6 +22,14 @@ if TYPE_CHECKING:
     from hermesd.models import DashboardState
 
 _AMBIENT_RUNTIME_ENV = ("HERMES_HOME", "HERMES_PROFILE", "NO_COLOR", "FORCE_COLOR")
+# A developer's global/system git config (commit signing, hooks, templates,
+# default branch) must not change what fixture repos look like or whether
+# fixture commits succeed.
+_ISOLATED_GIT_ENV = {
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_TERMINAL_PROMPT": "0",
+}
 
 
 @pytest.fixture(autouse=True)
@@ -36,6 +45,8 @@ def isolate_runtime_environment(
     for name in _AMBIENT_RUNTIME_ENV:
         if name != "HERMES_HOME" or not preserve_live_home:
             monkeypatch.delenv(name, raising=False)
+    for name, value in _ISOLATED_GIT_ENV.items():
+        monkeypatch.setenv(name, value)
 
 
 @pytest.fixture(autouse=True)
@@ -1251,12 +1262,14 @@ def _init_shadow_checkpoint_repo(repo_dir: Path, workdir: Path, commits: list[st
     repo_dir.mkdir(parents=True, exist_ok=True)
     workdir.mkdir(parents=True, exist_ok=True)
     (repo_dir / "HERMES_WORKDIR").write_text(str(workdir))
+    git_env = {**os.environ, **_ISOLATED_GIT_ENV}
 
     subprocess.run(
         ["git", "init", "--bare", str(repo_dir)],
         check=True,
         capture_output=True,
         text=True,
+        env=git_env,
     )
     subprocess.run(
         [
@@ -1272,6 +1285,7 @@ def _init_shadow_checkpoint_repo(repo_dir: Path, workdir: Path, commits: list[st
         check=True,
         capture_output=True,
         text=True,
+        env=git_env,
     )
     subprocess.run(
         [
@@ -1287,6 +1301,7 @@ def _init_shadow_checkpoint_repo(repo_dir: Path, workdir: Path, commits: list[st
         check=True,
         capture_output=True,
         text=True,
+        env=git_env,
     )
 
     target_file = workdir / "tracked.txt"
@@ -1297,6 +1312,7 @@ def _init_shadow_checkpoint_repo(repo_dir: Path, workdir: Path, commits: list[st
             check=True,
             capture_output=True,
             text=True,
+            env=git_env,
         )
         subprocess.run(
             [
@@ -1312,15 +1328,36 @@ def _init_shadow_checkpoint_repo(repo_dir: Path, workdir: Path, commits: list[st
             check=True,
             capture_output=True,
             text=True,
+            env=git_env,
         )
 
 
+@pytest.fixture(scope="session")
+def _sample_checkpoint_template(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    """Build the sample shadow repo once per session; tests get private copies.
+
+    Creating a real git repository costs several subprocesses, and nearly every
+    populated-home test needs one, so copying a prebuilt template keeps setup
+    cheap without sharing mutable state between tests.
+    """
+    root = tmp_path_factory.mktemp("checkpoint-template")
+    repo_dir = root / "repo"
+    workdir = root / "workdir"
+    _init_shadow_checkpoint_repo(repo_dir, workdir, ["Before patch", "Refine config panel"])
+    return repo_dir, workdir
+
+
 @pytest.fixture
-def sample_checkpoints(hermes_home: Path, tmp_path: Path) -> Path:
+def sample_checkpoints(
+    hermes_home: Path, tmp_path: Path, _sample_checkpoint_template: tuple[Path, Path]
+) -> Path:
     checkpoints_dir = hermes_home / "checkpoints"
     repo_dir = checkpoints_dir / "abc123def4567890"
     workdir = tmp_path / "workspaces" / "project-alpha"
-    _init_shadow_checkpoint_repo(repo_dir, workdir, ["Before patch", "Refine config panel"])
+    template_repo, template_workdir = _sample_checkpoint_template
+    shutil.copytree(template_repo, repo_dir, symlinks=True)
+    shutil.copytree(template_workdir, workdir, symlinks=True)
+    (repo_dir / "HERMES_WORKDIR").write_text(str(workdir))
     return checkpoints_dir
 
 
@@ -1846,7 +1883,7 @@ def profiled_hermes_home(hermes_home: Path) -> Path:
             }
         )
     )
-    (hermes_home / ".update_check").write_text(json.dumps({"behind": 2}))
+    (hermes_home / ".update_check").write_text(json.dumps({"behind": 2, "ts": time.time()}))
 
     # Root-scoped runtime data
     _write_minimal_state_db(hermes_home / "state.db", "root_session", "root")
