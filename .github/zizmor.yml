@@ -1,0 +1,12 @@
+# zizmor configuration (used by the CI `workflow-lint` job). Every accepted
+# finding is listed here with its justification; anything else fails CI.
+rules:
+  # self-repository: zizmor recommends GitHub's newer `uses: $/...` form for
+  # in-repo actions. The pinned actionlint (1.7.12) rejects that syntax as an
+  # invalid action reference, so adopting it would break the required
+  # workflow-lint check. The `./.github/actions/locked-env` references stay
+  # safe here: every job checks out the triggering commit (persist-credentials
+  # false) immediately before using the action, and no earlier step can place
+  # other files in the workspace. Revisit once actionlint accepts `$/`.
+  self-repository:
+    disable: true

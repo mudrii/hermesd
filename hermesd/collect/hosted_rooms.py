@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -558,8 +559,12 @@ def _read_pending_room_handoffs(conn: sqlite3.Connection) -> _PendingRoomHandoff
     ).fetchall()
     if len(rows) > _HANDOFF_ROOM_ID_LIMIT:
         raise RuntimeError("hosted room handoff leases exceed the safe read limit")
+    # Standalone counts read a non-finite expiry as expired, so it never
+    # contributed a live lease that the pending room could hide.
     return _PendingRoomHandoffs(
-        room_ids, tuple((room_id, expiry) for room_id, expiry in rows), room_labels
+        room_ids,
+        tuple((room_id, expiry) for room_id, expiry in rows if math.isfinite(expiry)),
+        room_labels,
     )
 
 

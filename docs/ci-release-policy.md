@@ -11,10 +11,11 @@ and their evidence live in [`dependency-decisions.md`](dependency-decisions.md).
 |------|-------|----------------|
 | Static analysis | CI `static` job | lint, format, types, compilation |
 | Dependency audit | CI `security` job + weekly `security.yml` | locked environment has no known advisories, per supported Python |
-| Tests | CI `test` matrix + `macos` job | behavior on Python 3.11–3.14 and macOS |
+| Tests | CI `test` matrix + `macos` job | behavior on Python 3.11–3.14 and macOS, run in parallel with `pytest-xdist`; coverage and its 96% floor are measured once, on Python 3.11 |
 | Package | CI `package` job | wheel/sdist build, exact-pin metadata, install + behavior smoke, twine |
 | Docker | CI `docker` job | image builds; installed CLI and git-checkpoint support work |
 | Nix | CI `nix` matrix (Linux + macOS, x86_64 + arm64) | flake builds the package, runs its pytest suite, smokes the installed CLI and Git checkpoint collection |
+| Workflow lint | CI `workflow-lint` job | pinned `actionlint` (with pinned `shellcheck`) and `zizmor` find no workflow defects; accepted zizmor rules are justified in `.github/zizmor.yml` |
 | Dependency review | CI `dependency-review` job (pull requests) | changed runtime, development, and unknown-scope dependencies meet the vulnerability policy |
 | **CI gate** | CI `gate` job | single aggregate required check: every expected job succeeded or every intentionally omitted job was skipped |
 
@@ -29,6 +30,11 @@ Rules that keep the gate honest:
   scripts, and workflows, so a relevant change cannot silently skip them.
   The classifier has explicit read access to pull-request file metadata.
   Pushes to `main` and manual dispatch always run Docker and Nix.
+- The `python-canary` job (the newest Python, currently 3.15) is
+  informational: it uses `continue-on-error` and is not a gate input, so it
+  can warn about upcoming breakage without blocking merges or releases.
+- A failed scheduled `security.yml` run opens or updates one tracking issue
+  ("Scheduled security audit failed"); only that alert job has `issues: write`.
 - pip-audit outcomes are classified by `scripts/pip_audit_gate.py`:
   vulnerabilities block; scanner/network failures retry once, then fail as
   infrastructure errors so a broken scan can never look clean.
@@ -67,6 +73,15 @@ The publication workflow enforces the following checks. Complete the
    publication.
 4. The `pypi` GitHub environment accepts only `v*` tag refs. Publication uses
    OIDC trusted publishing after the eligibility and release-test jobs succeed.
+5. After upload, `verify-pypi` polls the PyPI JSON API for up to 10 minutes
+   and fails unless exactly the built wheel and sdist are listed, their
+   published digests match `wheel-sha256` / `sdist-sha256`, and the bytes
+   downloaded from `files.pythonhosted.org` hash to the same values. A failure
+   here means the published files must be investigated. If the log shows only
+   network errors, use "Re-run failed jobs": it re-runs `verify-pypi` alone
+   with the recorded digests. A real digest mismatch means yanking the release
+   on PyPI; PyPI files cannot be replaced, so the fix is a new version, never a
+   re-upload.
 
 A repository controls recheck on 29 November 2026 (UTC) confirmed the `pypi` environment
 has one deployment policy: pattern `v*`, type `tag`. The former `main`-branch
@@ -109,9 +124,18 @@ after creation. They do not prove protected-`main` ancestry; the
   upstream release supporting this target. The platform decision is still
   open. The Intel job passed on the protected `main` release checkpoint `0181e7e`.
   [Nixpkgs 26.05 support announcement](https://nixos.org/blog/announcements/2026/nixos-2605/) · [Intel Nix CI job](https://github.com/mudrii/hermesd/actions/runs/46283740934/job/141411579844)
-- Dependabot opens weekly PRs for GitHub Actions (minor/patch grouped,
-  majors separate), uv, and Docker. Security alerts and security updates
-  from repository settings are always active and unaffected by cadence.
+- Dependabot opens weekly PRs for GitHub Actions and uv (minor/patch grouped,
+  majors separate) and Docker, after a seven-day cooldown on every ecosystem.
+  Docker updates never move the `python` base image across minor or major
+  versions (CI-18). Security alerts and security updates from repository
+  settings are always active and unaffected by cadence or cooldown.
+- The release build backend is pinned exactly through `[tool.uv]
+  build-constraint-dependencies` in `pyproject.toml` (recorded in `uv.lock`),
+  so `uv build` cannot pick up an untested hatchling. `[build-system]
+  requires` keeps a range for Nix and downstream builders. Dependabot does not
+  update these pins: bump them by running `uv build -v` without the
+  constraints, copying the selected versions, running `uv lock`, and updating
+  `BUILD_CONSTRAINTS` in `tests/test_package_metadata.py`.
 - Dependency changes in PRs pass the SHA-pinned `dependency-review` job inside
   the required **`CI gate`**. Moderate-or-higher findings in runtime,
   development, or unknown scope block; missing snapshots are retried and

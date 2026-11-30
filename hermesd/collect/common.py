@@ -15,7 +15,7 @@ from copy import copy
 from datetime import UTC, datetime
 from itertools import islice, tee
 from pathlib import Path
-from stat import S_ISLNK, S_ISREG
+from stat import S_ISDIR, S_ISLNK, S_ISREG
 from typing import Any, BinaryIO
 
 import yaml
@@ -300,6 +300,18 @@ def _is_regular_file_strict(path: Path) -> bool:
     """Check for a regular file without following symlinks or hiding I/O errors."""
     try:
         return S_ISREG(path.lstat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def _is_directory_strict(path: Path) -> bool:
+    """Check for a real directory without following symlinks or hiding I/O errors.
+
+    Python 3.14's ``Path.is_dir()`` returns False on EACCES, which would read a
+    listable-but-unsearchable directory's children as absent.
+    """
+    try:
+        return S_ISDIR(path.lstat().st_mode)
     except (FileNotFoundError, NotADirectoryError):
         return False
 

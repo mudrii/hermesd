@@ -23,7 +23,7 @@ import threading
 import time
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import islice
 from pathlib import Path, PurePath
 from stat import S_ISDIR
@@ -52,6 +52,7 @@ from hermesd.collect.common import (
     _file_size,
     _FileSignature,
     _int_mapping,
+    _is_directory_strict,
     _is_regular_file_strict,
     _iso_to_epoch,
     _len_if_sized,
@@ -301,7 +302,6 @@ from hermesd.collect.plugins import (
     FOREIGN_HARNESS_DIRS,
     INSTALL_METADATA_NAME,
     LIVE_CATALOG_MAX_STALE_SECONDS,
-    MANIFEST_NAMES,
     MAX_PLUGIN_SCAN_DEPTH,
     PLUGIN_CATALOG_MAX_BYTES,
     PLUGIN_KIND_STANDALONE,
@@ -417,6 +417,7 @@ from hermesd.db import HermesDB
 from hermesd.defaults import DEFAULT_LOG_TAIL_BYTES
 from hermesd.file_cache import JsonMapping, JsonObjectList, LastGoodFileCache, _load_json_mapping
 from hermesd.models import (
+    MANIFEST_NAMES,
     PORTABLE_MANIFEST_NAME,
     ActiveSurface,
     BackgroundProcessInfo,
@@ -636,6 +637,45 @@ _GATEWAY_VERSION_FIELDS = (
 # Match the tagged Agent source-check cache validity windows.
 _SOURCE_CHECK_TTL_SECONDS = 24 * 3600
 _SOURCE_CHECK_ERROR_TTL_SECONDS = 3600
+
+
+def _legacy_update_check_status(
+    record: JsonMapping, installed_commit: str, now: float
+) -> UpdateCheckStatus:
+    """Apply the pre-v0.23 banner cache's own validity rules to `.update_check`.
+
+    The legacy reader trusted the file only for the HEAD it was written at,
+    for 24 hours after a completed check, and for one hour after a failed
+    check (`behind` is null). v0.23 no longer writes it, so a leftover file
+    must satisfy those rules before it can drive a current badge.
+
+    One deliberate deviation: upstream compares ``head`` to ``git rev-parse
+    HEAD`` exactly, so a record without ``head`` matched only a non-git
+    install. hermesd's installed commit can come from a packaged install's
+    stamp, so a record without ``head`` is accepted on age alone, and a record
+    naming a HEAD while the installed commit is unknown reads as stale.
+    """
+    if record.get("error"):
+        return "unavailable"
+    observed_at = record.get("ts")
+    if (
+        not isinstance(observed_at, (int, float))
+        or isinstance(observed_at, bool)
+        or (isinstance(observed_at, float) and not math.isfinite(observed_at))
+        or observed_at < 0
+        or observed_at > now
+    ):
+        return "unavailable"
+    head = record.get("head")
+    if isinstance(head, str) and head != installed_commit:
+        return "stale"
+    failed = record.get("behind") is None
+    ttl = _SOURCE_CHECK_ERROR_TTL_SECONDS if failed else _SOURCE_CHECK_TTL_SECONDS
+    if observed_at <= now - ttl:
+        return "stale"
+    return "unavailable" if failed else "current"
+
+
 _FLEET_RELAY_FIELDS = ("fleet_relay",)
 _FLEET_CONNECTION_FIELDS = (
     "connections_present",
@@ -986,7 +1026,9 @@ class _StandaloneRoomsReadout:
 
 @dataclass(frozen=True, slots=True)
 class _StandaloneRoomsCache:
-    signature: _DbSourceSignature
+    # None marks a read raced by a writer: not a cache hit, but still the
+    # last-good base for projecting ages.
+    signature: _DbSourceSignature | None
     include_standalone_ids: bool
     raw: _HostedRoomsRaw
     db_size_bytes: int
@@ -1250,6 +1292,8 @@ class Collector:
         self._installed_git_probe: (
             tuple[tuple[GitStoreSignature, str], float, tuple[str, str]] | None
         ) = None
+        # (commit, release) of the last probe that resolved a release name.
+        self._installed_git_release: tuple[str, str] = ("", "")
         self._managed_config_path = managed_config_path
         self._config_yaml_pass: tuple[int, _ConfigYamlReadout] | None = None
         self._desktop_plugin_scan = DesktopPluginScan()
@@ -1286,7 +1330,6 @@ class Collector:
                 allowed_root=self._paths.profile_home,
                 protected_home=self._paths.root_home,
             )
-        self._db_factory = db_factory
         self._db = db_factory(self._paths.profile_path("state.db"))
         self._env = env if env is not None else os.environ
         self._env_is_injected = env is not None
@@ -1358,6 +1401,9 @@ class Collector:
         # pass retries.
         self._collect_pass = 0
         self._memory_listing_pass: tuple[int, Path] | None = None
+        # Last successful PR monitor listing per directory, reused while that
+        # directory is unreadable.
+        self._pr_monitor_listings: dict[Path, list[Path]] = {}
         self._memory_listing: tuple[list[str], list[str]] = ([], [])
         self._plugin_idle_task_cache: dict[Path, tuple[tuple[int, int, int], int]] = {}
         self._state_db_pass_readout: tuple[int, _StateDbReadout | sqlite3.Error] | None = None
@@ -1390,12 +1436,20 @@ class Collector:
         self._derived_file_cache: dict[str, tuple[_FileSignature | None, Any]] = {}
         self._kanban_board_errors: list[str] = []
         self._checkpoint_errors: list[str] = []
+        # Last successful scans of directories whose read failure must not
+        # read as "empty": kanban/boards/_archived and checkpoints/store/projects.
+        self._kanban_archive_slugs: frozenset[str] = frozenset()
+        self._checkpoint_v2_project_meta: dict[str, dict[str, Any]] = {}
         # telemetry/shared_metrics/metrics.sqlite3 readout keyed on the db+WAL
         # signature, so an idle store is not re-queried every refresh.
         self._shared_metrics_cache: tuple[_DbSourceSignature, dict[str, Any]] | None = None
         self._sqlite_summary_cache: dict[Path, tuple[_DbSourceSignature, dict[str, Any]]] = {}
         self._api_run_cache: tuple[_DbSourceSignature | None, _ApiRunReadout] | None = None
-        self._cron_delivery_cache: tuple[_DbSourceSignature, _CronDeliveryReadout] | None = None
+        # A None signature marks a read raced by a writer: never reused as a
+        # cache hit, but still the last-good base for projecting ages.
+        self._cron_delivery_cache: tuple[_DbSourceSignature | None, _CronDeliveryReadout] | None = (
+            None
+        )
         self._process_receipt_cache: ProcessReceiptCache = {}
         self._plugin_catalog_cache: (
             tuple[
@@ -3627,6 +3681,13 @@ class Collector:
         else:
             version, commit = _read_installed_git_identity(git_dir, timeout=1.0, revision=revision)
             self._installed_git_probe = (cache_key, now, (version, commit))
+            if version and commit:
+                self._installed_git_release = (commit, version)
+        if not version and commit and self._installed_git_release[0] == commit:
+            # A timed-out tag scan (busy repo) still proves the commit. Keep the
+            # release already resolved for it while the probe retries, instead
+            # of flipping the header to ``git.<sha>`` for a retry window.
+            version = self._installed_git_release[1]
         return version or (f"git.{commit[:8]}" if commit else ""), commit
 
     def _matching_source_check(
@@ -3660,7 +3721,9 @@ class Collector:
             ):
                 return no_match
             if identity.get("head") != installed_commit:
-                return no_match
+                # Evidence for this install at an older head is superseded, not
+                # missing: it must not fall through to the legacy cache file.
+                return "stale", {}
             status = _as_dict(raw.get("status"))
             observed_at = raw.get("ts")
             if (
@@ -3713,12 +3776,16 @@ class Collector:
         check_status, status = self._matching_source_check(
             launch_home or root, install, installed_commit
         )
-        if check_status == "unknown" and launch_home and launch_home != root:
-            check_status, status = self._matching_source_check(root, install, installed_commit)
+        if check_status != "current" and launch_home and launch_home != root:
+            # Current root evidence for the same install and HEAD outranks a
+            # missing, expired, failed, or superseded record in the launch home.
+            root_status, root_values = self._matching_source_check(root, install, installed_commit)
+            if root_status == "current" or check_status == "unknown":
+                check_status, status = root_status, root_values
         if check_status == "unknown":
             status = self._read_json_confined(self._paths.shared_path(".update_check"))
             if status:
-                check_status = "unavailable" if status.get("error") else "current"
+                check_status = _legacy_update_check_status(status, installed_commit, self._clock())
         if check_status != "current":
             status = {}
         raw_behind = status.get("behind")
@@ -4914,9 +4981,8 @@ class Collector:
         readout = _read_cron_delivery_readout(
             db_path, now=now, protected_home=self._paths.root_home
         )
-        self._cron_delivery_cache = (
-            (signature, readout) if _read_db_source_signature(db_path) == signature else None
-        )
+        stable = _read_db_source_signature(db_path) == signature
+        self._cron_delivery_cache = (signature if stable else None, readout)
         return readout.at(now)
 
     def _collect_cron_bot_chat(self) -> CronBotChatState:
@@ -5117,6 +5183,8 @@ class Collector:
     def _with_kanban_boards(self, state: KanbanState) -> KanbanState:
         boards = list(state.boards)
         archived_slugs: set[str] = set()
+        archive_slugs: set[str] = set()
+        archive_seen = False
         active_slugs: set[str] = set()
 
         boards_dir = self._paths.shared_path("kanban", "boards")
@@ -5130,11 +5198,24 @@ class Collector:
                 if not board_dir.is_dir() or board_dir.is_symlink():
                     continue
                 if board_dir.name == "_archived":
-                    with contextlib.suppress(OSError):
+                    archive_seen = True
+                    try:
                         for child in _bounded_directory_paths(board_dir, _BOUNDED_SCAN_LIMIT):
-                            if child.is_dir() and not child.is_symlink():
+                            if _is_directory_strict(child):
                                 archive = re.fullmatch(r"(.+)-[0-9]{9,}(?:-[0-9]+)?", child.name)
-                                archived_slugs.add(archive[1] if archive else child.name)
+                                archive_slugs.add(archive[1] if archive else child.name)
+                    except (FileNotFoundError, NotADirectoryError):
+                        # Removed mid-scan: confirmed absence, not a failure.
+                        archive_slugs.clear()
+                        self._kanban_archive_slugs = frozenset()
+                    except OSError as exc:
+                        # An unreadable archive is a failed read, not "no
+                        # archives": disclose it and keep the last-good set.
+                        self._kanban_board_errors.append(f"_archived: {_safe_exception_text(exc)}")
+                        archive_slugs |= self._kanban_archive_slugs
+                    else:
+                        self._kanban_archive_slugs = frozenset(archive_slugs)
+                    archived_slugs |= archive_slugs
                     continue
                 slug = board_dir.name
                 if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", slug) or slug == "default":
@@ -5178,6 +5259,9 @@ class Collector:
                     continue
                 self._kanban_board_cache[slug] = summary
                 boards.append(summary)
+        if not archive_seen:
+            # A removed archive must not be revived by a later read failure.
+            self._kanban_archive_slugs = frozenset()
         return state.model_copy(
             update={
                 "board_count": len(boards),
@@ -5513,9 +5597,18 @@ class Collector:
         ]
         if not traces:
             return operations.model_copy(update={"moa_trace_scan_status": scan_status})
-        # A trace deleted after the listing stats as mtime 0 rather than raising.
-        newest = max(traces, key=_safe_mtime)
-        latest_record = _moa_latest_record_summary(newest, self._log_tail_bytes)
+        # A trace deleted after the listing stats as mtime 0 rather than raising;
+        # one rotated away between selection and read yields to the next newest.
+        # Other read errors still fail the source to its last-good details.
+        while True:
+            newest = max(traces, key=_safe_mtime)
+            try:
+                latest_record = _moa_latest_record_summary(newest, self._log_tail_bytes)
+                break
+            except FileNotFoundError:
+                traces.remove(newest)
+                if not traces:
+                    return operations.model_copy(update={"moa_trace_scan_status": scan_status})
         return operations.model_copy(
             update={
                 "moa_trace_count": len(traces),
@@ -5937,9 +6030,9 @@ class Collector:
                 else frozenset(),
                 pending=_read_pending_room_handoffs(conn),
             )
-        self._hosted_rooms_shared_cache = (
-            readout if _read_db_source_signature(db_path) == signature else None
-        )
+        if _read_db_source_signature(db_path) != signature:
+            readout = replace(readout, signature=None)
+        self._hosted_rooms_shared_cache = readout
         return readout.at(now)
 
     def _read_imported_hosted_rooms(
@@ -6466,24 +6559,31 @@ class Collector:
         )
         paths: list[Path] = []
         incomplete = False
+        listings: dict[Path, list[Path]] = {}
         for directory, prefixes in locations:
             if not _path_resolves_under(directory, base):
                 continue
             try:
                 entries = _bounded_directory_paths(directory, _BOUNDED_SCAN_LIMIT)
                 incomplete |= len(entries) == _BOUNDED_SCAN_LIMIT
-                paths.extend(
+                listed = [
                     path
                     for path in entries
                     if path.name.startswith(prefixes)
                     and path.name.endswith(".json")
                     and _is_regular_file_strict(path)
                     and _path_resolves_under(path, base)
-                )
+                ]
             except (FileNotFoundError, NotADirectoryError):
                 continue
             except PermissionError:
+                # An unreadable directory hides its members, not their last-good
+                # rows: re-read the previous listing through the file cache.
                 incomplete = True
+                listed = self._pr_monitor_listings.get(directory, [])
+            listings[directory] = listed
+            paths.extend(listed)
+        self._pr_monitor_listings = listings
         # Collapse the same repo (seen across families) to its newest state;
         # files without a repo stay distinct, keyed by filename.
         deduped: dict[str, PRMonitorSummary] = {}
@@ -7380,6 +7480,7 @@ class Collector:
         ):
             self._checkpoint_v2_counts.clear()
             self._checkpoint_v2_refs_cache = None
+            self._checkpoint_v2_project_meta = {}
             return []
 
         prior_by_id = {
@@ -7400,6 +7501,7 @@ class Collector:
         else:
             self._checkpoint_v2_counts.clear()
             self._checkpoint_v2_refs_cache = None
+            self._checkpoint_v2_project_meta = {}
 
         # Legacy v1 per-workdir bare repos directly under checkpoints/<hash16>/
         for repo_dir in sorted(_bounded_directory_paths(checkpoints_dir, _BOUNDED_SCAN_LIMIT)):
@@ -7435,12 +7537,11 @@ class Collector:
             and projects_dir.is_dir()
             and _path_resolves_under(projects_dir, store_dir)
         ):
-            with contextlib.suppress(OSError):
+            try:
                 for entry in sorted(_bounded_directory_paths(projects_dir, _BOUNDED_SCAN_LIMIT)):
                     if (
                         entry.suffix != ".json"
-                        or entry.is_symlink()
-                        or not entry.is_file()
+                        or not _is_regular_file_strict(entry)
                         or not _is_safe_checkpoint_hash(entry.stem)
                         or not _path_resolves_under(entry, projects_dir)
                     ):
@@ -7448,6 +7549,20 @@ class Collector:
                     data = self._read_json_confined(entry, root=self._paths.profile_home)
                     if data:
                         project_meta[entry.stem] = data
+            except (FileNotFoundError, NotADirectoryError):
+                # Removed mid-scan: confirmed absence, not a failure.
+                project_meta = {}
+                self._checkpoint_v2_project_meta = {}
+            except OSError as exc:
+                # An unreadable metadata directory must not blank every workdir
+                # label while health stays green: disclose it, keep last-good.
+                self._checkpoint_errors.append(f"projects: {_safe_exception_text(exc)}")
+                project_meta = {**self._checkpoint_v2_project_meta, **project_meta}
+            else:
+                self._checkpoint_v2_project_meta = project_meta
+        else:
+            # A removed metadata directory must not be revived by a later failure.
+            self._checkpoint_v2_project_meta = {}
         signature = _confined_git_signature(store_dir)
         cached_refs = self._checkpoint_v2_refs_cache
         if not any(entry[0] == "HEAD" for entry in signature):
@@ -8079,7 +8194,7 @@ class Collector:
                 scope=scope,
                 size_bytes=size_bytes,
                 mtime=mtime,
-                lines=result if result else self._log_cache.get(key, []),
+                lines=result or self._log_cache.get(key, []),
             )
             self._log_stream_cache[key] = (sig, stream)
             return stream
@@ -8164,7 +8279,7 @@ class Collector:
         self._closing.set()
         with self._lock:
             self._closed = True
-            for _source, snapshot in self._kanban_snapshots.items():
+            for snapshot in self._kanban_snapshots.values():
                 if snapshot[2] is not None:
                     with contextlib.suppress(OSError):
                         snapshot[2].cleanup()

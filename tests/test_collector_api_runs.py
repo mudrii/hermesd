@@ -106,14 +106,13 @@ def insert_reservation(
         "created_at": created_at,
         "updated_at": updated_at,
     }
-    for name, value in (
-        ("owner_pid", owner_pid),
-        ("owner_started", owner_started),
-        ("retention_until", retention_until),
-        ("acknowledged_at", acknowledged_at),
-    ):
-        if name in columns:
-            row[name] = value
+    optional = {
+        "owner_pid": owner_pid,
+        "owner_started": owner_started,
+        "retention_until": retention_until,
+        "acknowledged_at": acknowledged_at,
+    }
+    row.update({name: value for name, value in optional.items() if name in columns})
     conn.execute(
         f"INSERT INTO run_idempotency ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
         tuple(row.values()),

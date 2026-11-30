@@ -78,8 +78,12 @@
           # The package build itself executes the pytest suite (checkPhase),
           # so `nix build .#hermesd` and `nix flake check` both prove that the
           # packaged code passes its tests — not merely that it evaluates.
+          # pytest-xdist's nixpkgs setup hook appends
+          # --numprocesses=$NIX_BUILD_CORES, so the suite runs in parallel
+          # across the builder's cores without a hard-coded -n flag.
           nativeCheckInputs = [
             python.pkgs.pytestCheckHook
+            python.pkgs.pytest-xdist
             python.pkgs.packaging
             pkgs.git
           ];

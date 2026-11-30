@@ -142,8 +142,16 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Compile check
         run: uv run python -m compileall hermesd
+      # Tests run in parallel (pytest-xdist). Coverage is measured once, on
+      # the minimum supported interpreter, where pytest-cov combines worker
+      # data and enforces fail_under from pyproject.toml; the other legs
+      # prove behavior without paying for tracing.
+      - name: Test with coverage gate
+        if: matrix.python-version == '3.11'
+        run: uv run pytest tests/ -n auto -q -ra --tb=short -W error::ResourceWarning --cov=hermesd --cov-report=term-missing --junitxml="$RUNNER_TEMP/pytest-results.xml"
       - name: Test
-        run: uv run pytest tests/ -q -ra --tb=short -W error::ResourceWarning --cov=hermesd --cov-report=term-missing --junitxml="$RUNNER_TEMP/pytest-results.xml"
+        if: matrix.python-version != '3.11'
+        run: uv run pytest tests/ -n auto -q -ra --tb=short -W error::ResourceWarning --junitxml="$RUNNER_TEMP/pytest-results.xml"
       - name: Upload test diagnostics
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
@@ -166,8 +174,11 @@ jobs:
       - uses: ./.github/actions/locked-env
         with:
           python-version: "3.14"
+      # macOS proves platform behavior (terminal, paths, git); the coverage
+      # gate is a property of code + suite and lives on Linux 3.11, so this
+      # slower, costlier runner skips tracing overhead.
       - name: Test on macOS
-        run: uv run pytest tests/ -q -ra --tb=short -W error::ResourceWarning --cov=hermesd --cov-report=term-missing --junitxml="$RUNNER_TEMP/pytest-results.xml"
+        run: uv run pytest tests/ -n auto -q -ra --tb=short -W error::ResourceWarning --junitxml="$RUNNER_TEMP/pytest-results.xml"
       - name: Upload test diagnostics
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
@@ -178,6 +189,46 @@ jobs:
             .coverage
           if-no-files-found: ignore
           retention-days: 7
+
+  # Early warning for the next interpreter. Non-blocking by construction:
+  # continue-on-error keeps the run green and the job is deliberately absent
+  # from the gate's needs, so it can never block a merge or a release.
+  python-canary:
+    name: Tests (Python 3.15 canary, non-blocking)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/locked-env
+        with:
+          python-version: "3.15"
+      - name: Test on the canary interpreter
+        # A step timeout fails the step (absorbed by continue-on-error) before
+        # the job timeout could cancel the job and change the run conclusion.
+        timeout-minutes: 15
+        run: uv run pytest tests/ -n auto -q -ra --tb=short -W error::ResourceWarning
+
+  # Workflow linting without third-party actions: exact PyPI-pinned tools
+  # run through uvx. actionlint runs shellcheck over every run: block;
+  # zizmor audits workflows, the composite action, and dependabot.yml.
+  workflow-lint:
+    name: Workflow lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/locked-env
+        with:
+          python-version: "3.11"
+      - name: Lint workflows (actionlint + shellcheck)
+        run: uvx --from actionlint-py==1.7.12.25 --with shellcheck-py==0.11.0.1 actionlint
+      - name: Audit workflows (zizmor)
+        run: uvx zizmor==1.33.1 --offline --config .github/zizmor.yml .
 
   package:
     name: Package
@@ -318,7 +369,7 @@ jobs:
   # jobs, and a failed changes job — as a failed gate (audit CI-14).
   gate:
     name: CI gate
-    needs: [changes, dependency-review, static, security, test, macos, package, docker, nix]
+    needs: [changes, dependency-review, static, security, test, macos, package, workflow-lint, docker, nix]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -333,6 +384,7 @@ jobs:
             test=${{ needs.test.result }}
             macos=${{ needs.macos.result }}
             package=${{ needs.package.result }}
+            workflow-lint=${{ needs.workflow-lint.result }}
             docker=${{ needs.docker.result }}
             nix=${{ needs.nix.result }}
           DOCKER_EXPECTED: ${{ needs.changes.outputs.docker == 'true' || github.event_name != 'pull_request' }}

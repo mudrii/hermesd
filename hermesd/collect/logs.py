@@ -125,7 +125,6 @@ class LogHealthSpec:
     stream: str
     counters: tuple[tuple[str, str], ...]
     parse: Callable[[IncrementalLogScanner, str], None]
-    top_label: str = ""
 
 
 class IncrementalLogScanner:
@@ -386,7 +385,6 @@ LOG_HEALTH_SPECS: tuple[tuple[str, LogHealthSpec], ...] = (
                 ("mcp_supervisor_arg_errors", "supervisor arg errors"),
             ),
             parse=_parse_mcp_stderr,
-            top_label="starts per server",
         ),
     ),
     (
@@ -395,7 +393,6 @@ LOG_HEALTH_SPECS: tuple[tuple[str, LogHealthSpec], ...] = (
             stream="gateway.error",
             counters=(("gateway_errors", "gateway errors"),),
             parse=_parse_gateway_error,
-            top_label="top error signatures",
         ),
     ),
     (

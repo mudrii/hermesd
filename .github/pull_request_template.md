@@ -11,8 +11,9 @@ Brief description of the change.
 - [ ] Full local gate passes:
       `uv run ruff check .`, `uv run ruff format --check .`, `uv run mypy hermesd scripts`,
       `uv run python -m compileall hermesd`,
-      `uv run pytest tests/ -q -ra --tb=short -W error::ResourceWarning --cov=hermesd --cov-report=term-missing`,
-      `uv run python scripts/pip_audit_gate.py`, `uv lock --check`, `uv build`,
+      `uv run pytest tests/ -n auto -q -ra --tb=short -W error::ResourceWarning --cov=hermesd --cov-report=term-missing`,
+      `uv run python scripts/pip_audit_gate.py`, workflow lint (`actionlint`, `zizmor`; see `AGENTS.md`),
+      `uv lock --check`, `uv build`,
       `uv run python scripts/check_wheel_pins.py`, wheel/sdist smoke install,
       `uv run twine check dist/*`
 - [ ] New tests added for new functionality

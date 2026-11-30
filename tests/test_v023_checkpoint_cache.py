@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+import hermesd.collector as collector_module
 from hermesd.collector import Collector
 
 _ALPHA = "aaaa1111bbbb2222"
@@ -222,3 +223,84 @@ def test_checkpoint_store_requires_local_git_artifacts(
         assert state.checkpoints == good.checkpoints
     finally:
         collector.close()
+
+
+@pytest.mark.parametrize("mode", [0, 0o444], ids=["unlistable", "unsearchable"])
+def test_unreadable_project_metadata_discloses_failure_and_keeps_workdirs(
+    hermes_home: Path, checkpoint_store: tuple[Path, str, str, str], mode: int
+) -> None:
+    """A permission-denied ``projects/`` scan must not blank every workdir label."""
+    store, *_ = checkpoint_store
+    projects = store / "projects"
+    projects.mkdir()
+    (projects / f"{_ALPHA}.json").write_text(json.dumps({"workdir": "/projects/alpha"}))
+
+    with closing(Collector(hermes_home)) as collector:
+        good = collector.collect()
+        assert {row.repo_id: row.workdir_name for row in good.checkpoints}[_ALPHA] == "alpha"
+        projects.chmod(mode)
+        try:
+            if os.access(projects, os.X_OK):
+                pytest.skip("permission bits are not enforced for this user")
+            degraded = collector.collect()
+        finally:
+            projects.chmod(0o755)
+        assert "checkpoints" in degraded.health.failed_sources
+        assert degraded.checkpoints == good.checkpoints
+
+        recovered = collector.collect()
+        assert "checkpoints" not in recovered.health.failed_sources
+        assert recovered.checkpoints == good.checkpoints
+
+
+def test_removed_project_metadata_is_not_revived_by_a_later_read_failure(
+    hermes_home: Path, checkpoint_store: tuple[Path, str, str, str]
+) -> None:
+    store, *_ = checkpoint_store
+    projects = store / "projects"
+    projects.mkdir()
+    gamma = "eeee5555ffff6666"
+    (projects / f"{gamma}.json").write_text(json.dumps({"workdir": "/projects/gamma"}))
+
+    with closing(Collector(hermes_home)) as collector:
+        assert gamma in {row.repo_id for row in collector.collect().checkpoints}
+        (projects / f"{gamma}.json").unlink()
+        projects.rmdir()
+        removed = collector.collect()
+        assert "checkpoints" not in removed.health.failed_sources
+        assert gamma not in {row.repo_id for row in removed.checkpoints}
+        projects.mkdir()
+        projects.chmod(0)
+        try:
+            if os.access(projects, os.X_OK):
+                pytest.skip("permission bits are not enforced for this user")
+            degraded = collector.collect()
+        finally:
+            projects.chmod(0o755)
+        assert "checkpoints" in degraded.health.failed_sources
+        assert gamma not in {row.repo_id for row in degraded.checkpoints}
+
+
+def test_project_metadata_removed_mid_scan_is_absence_not_failure(
+    hermes_home: Path,
+    checkpoint_store: tuple[Path, str, str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, *_ = checkpoint_store
+    projects = store / "projects"
+    projects.mkdir()
+    (projects / f"{_ALPHA}.json").write_text(json.dumps({"workdir": "/projects/alpha"}))
+    with closing(Collector(hermes_home)) as collector:
+        good = collector.collect()
+        assert {row.repo_id: row.workdir_name for row in good.checkpoints}[_ALPHA] == "alpha"
+        original = collector_module._bounded_directory_paths
+
+        def vanishing(path: Path, limit: int):
+            if path == projects:
+                raise FileNotFoundError(path)
+            return original(path, limit)
+
+        monkeypatch.setattr(collector_module, "_bounded_directory_paths", vanishing)
+        raced = collector.collect()
+    assert "checkpoints" not in raced.health.failed_sources
+    assert {row.repo_id: row.workdir_name for row in raced.checkpoints}[_ALPHA] == ""

@@ -1461,12 +1461,6 @@ class _CronDeliveryReadout:
         )
 
 
-def _read_cron_delivery_queue(
-    db_path: Path, *, now: float, protected_home: Path | None = None
-) -> CronDeliveryQueueState:
-    return _read_cron_delivery_readout(db_path, now=now, protected_home=protected_home).at(now)
-
-
 def _read_cron_delivery_readout(
     db_path: Path, *, now: float, protected_home: Path | None = None
 ) -> _CronDeliveryReadout:

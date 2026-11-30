@@ -317,7 +317,7 @@ def test_bdd_curator_json_lock_locked_skills_threshold_floor_and_prompt_v5(
     finally:
         c.close()
 
-    assert curator_collect._claim_pid(lock_file.read_text()) == 51515
+    assert curator_collect._claim_owner(lock_file.read_text())[0] == 51515
     assert state.curator.run_claim_present is True
     assert state.curator.run_claim_pid == 51515
     assert state.curator.run_claim_live is True

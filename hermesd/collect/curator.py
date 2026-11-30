@@ -121,11 +121,6 @@ def _claim_owner(text: str) -> tuple[int | None, dict[str, Any] | None]:
     return None, None
 
 
-def _claim_pid(text: str) -> int | None:
-    """The recorded PID in a modern or legacy curator run claim."""
-    return _claim_owner(text)[0]
-
-
 def _curator_machine() -> str:
     """Reproduce Agent's machine and boot identity without depending on psutil."""
     epoch = _current_instantiation_epoch()

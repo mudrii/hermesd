@@ -57,8 +57,14 @@ jobs:
         run: uv run mypy hermesd scripts
       - name: Compile check
         run: uv run python -m compileall hermesd
+      # Parallel suite on every interpreter; the coverage gate (fail_under
+      # from pyproject.toml) is enforced once, on the minimum interpreter.
+      - name: Test with coverage gate
+        if: matrix.python-version == '3.11'
+        run: uv run pytest tests/ -n auto -q -ra --tb=short -W error::ResourceWarning --cov=hermesd --cov-report=term-missing --junitxml="$RUNNER_TEMP/pytest-results.xml"
       - name: Test
-        run: uv run pytest tests/ -q -ra --tb=short -W error::ResourceWarning --cov=hermesd --cov-report=term-missing --junitxml="$RUNNER_TEMP/pytest-results.xml"
+        if: matrix.python-version != '3.11'
+        run: uv run pytest tests/ -n auto -q -ra --tb=short -W error::ResourceWarning --junitxml="$RUNNER_TEMP/pytest-results.xml"
       - name: Upload test diagnostics
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
@@ -233,3 +239,97 @@ jobs:
             "${EXPECTED_SDIST_SHA256}" "${expected_sdist}" | sha256sum -c -
       - name: Publish release distributions to PyPI
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+
+  # Post-publish verification: PyPI must serve exactly the bytes this
+  # workflow built. Polls the PyPI JSON API (bounded) until both files are
+  # visible, then checks the advertised and the downloaded sha256 of each
+  # against release-build's recorded digests. Stdlib only; no checkout.
+  verify-pypi:
+    name: Verify published distributions
+    runs-on: ubuntu-24.04
+    if: ${{ !github.event.release.prerelease }}
+    timeout-minutes: 15
+    needs: [release-build, pypi-publish]
+    permissions:
+      contents: read
+    steps:
+      - name: Verify PyPI serves the built files
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          EXPECTED_WHEEL_SHA256: ${{ needs.release-build.outputs.wheel-sha256 }}
+          EXPECTED_SDIST_SHA256: ${{ needs.release-build.outputs.sdist-sha256 }}
+        run: |
+          python3 -I - <<'PY'
+          import hashlib
+          import http.client
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          DEADLINE_SECONDS = 600
+          POLL_SECONDS = 20
+
+          version = os.environ["RELEASE_TAG"].removeprefix("v")
+          expected = {
+              f"hermesd-{version}-py3-none-any.whl": os.environ["EXPECTED_WHEEL_SHA256"],
+              f"hermesd-{version}.tar.gz": os.environ["EXPECTED_SDIST_SHA256"],
+          }
+          if not all(len(digest) == 64 for digest in expected.values()):
+              raise SystemExit("missing expected digests from release-build")
+          api_url = f"https://pypi.org/pypi/hermesd/{version}/json"
+
+
+          # Network failures during connect *or* body read (URLError, timeouts,
+          # resets, IncompleteRead) are transient: retry until the deadline.
+          TRANSIENT = (OSError, http.client.HTTPException)
+
+
+          def fetch(url: str) -> bytes:
+              request = urllib.request.Request(url, headers={"Cache-Control": "no-cache"})
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  return response.read()
+
+
+          def fetch_retrying(url: str) -> bytes:
+              while True:
+                  try:
+                      return fetch(url)
+                  except TRANSIENT as error:
+                      if time.monotonic() >= deadline:
+                          raise SystemExit(f"could not download {url}: {error}") from None
+                      print(f"retrying download of {url}: {error}")
+                      time.sleep(POLL_SECONDS)
+
+
+          deadline = time.monotonic() + DEADLINE_SECONDS
+          while True:
+              try:
+                  files = {item["filename"]: item for item in json.loads(fetch(api_url))["urls"]}
+              except (*TRANSIENT, ValueError, KeyError, TypeError) as error:
+                  files = {}
+                  print(f"PyPI metadata not available yet: {error}")
+              if expected.keys() <= files.keys():
+                  break
+              if time.monotonic() >= deadline:
+                  raise SystemExit(f"PyPI did not list {sorted(expected)} within {DEADLINE_SECONDS}s")
+              print(f"waiting for PyPI to list {sorted(expected.keys() - files.keys())}")
+              time.sleep(POLL_SECONDS)
+
+          unexpected = sorted(files.keys() - expected.keys())
+          if unexpected:
+              raise SystemExit(f"unexpected files published for {version}: {unexpected}")
+          for filename, digest in expected.items():
+              item = files[filename]
+              if item["digests"]["sha256"] != digest:
+                  raise SystemExit(f"{filename}: PyPI digest {item['digests']['sha256']} != built {digest}")
+              url = urllib.parse.urlsplit(item["url"])
+              if url.scheme != "https" or url.hostname != "files.pythonhosted.org":
+                  raise SystemExit(f"{filename}: unexpected download location {item['url']}")
+              served = hashlib.sha256(fetch_retrying(item["url"])).hexdigest()
+              if served != digest:
+                  raise SystemExit(f"{filename}: downloaded digest {served} != built {digest}")
+              print(f"verified {filename} sha256={digest}")
+          PY

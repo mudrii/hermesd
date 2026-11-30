@@ -4,7 +4,7 @@ A real-time TUI monitoring dashboard for [Hermes Agent](https://github.com/NousR
 
 ![hermesd overview](https://raw.githubusercontent.com/mudrii/hermesd/3231a0bbe8cc90dca0f3346a7880bee4cb869fb5/images/overview.png)
 
-This README describes the `2026.11.29` source tree. Screenshots use synthetic Hermes data and are pinned to the verified build's commit.
+This README describes the `2026.11.29` source tree. Screenshots use synthetic Hermes data and are pinned to the commit that generated them.
 
 [Latest GitHub release](https://github.com/mudrii/hermesd/releases/latest) · [Published PyPI versions](https://pypi.org/project/hermesd/#history)
 
@@ -546,13 +546,16 @@ source .venv/bin/activate
 uv sync --locked --all-extras --dev
 
 # Run the full local gate set for the active interpreter.
-# CI runs the same checks across Python 3.11, 3.12, 3.13, and 3.14.
+# CI runs the tests across Python 3.11, 3.12, 3.13, and 3.14 and measures
+# coverage (96% floor) on Python 3.11.
 uv run ruff check .
 uv run ruff format --check .
 uv run mypy hermesd scripts
 uv run python -m compileall hermesd
-uv run pytest tests/ -q -ra --tb=short -W error::ResourceWarning --cov=hermesd --cov-report=term-missing
+uv run pytest tests/ -n auto -q -ra --tb=short -W error::ResourceWarning --cov=hermesd --cov-report=term-missing
 uv run python scripts/pip_audit_gate.py
+uvx --from actionlint-py==1.7.12.25 --with shellcheck-py==0.11.0.1 actionlint
+uvx zizmor==1.33.1 --offline --config .github/zizmor.yml .
 uv lock --check
 uv build
 uv run python scripts/check_wheel_pins.py
@@ -582,7 +585,7 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full TDD-first contributor work
 
 The [2026.11.29 release notes](https://github.com/mudrii/hermesd/blob/main/docs/releases/2026.11.29.md) describe this source version, and [`CHANGELOG.md`](CHANGELOG.md) keeps the development history. Check [GitHub Releases](https://github.com/mudrii/hermesd/releases) and [PyPI](https://pypi.org/project/hermesd/#history) for published versions.
 
-Follow the canonical [release policy](docs/ci-release-policy.md#release-eligibility-ci-04) before publishing. Update `pyproject.toml`, refresh `uv.lock`, and prepare the matching changelog/release notes; Nix derives the version from the package manifest. The exact release commit must pass the required CI gate on protected `main`. GitHub Release publication then checks eligibility, reruns the Python matrix and fresh security audits, builds and smoke-tests the distributions, and publishes to PyPI through the restricted environment using OIDC. Release tags are protected against updates and deletion.
+Follow the canonical [release policy](docs/ci-release-policy.md#release-eligibility-ci-04) before publishing. Update `pyproject.toml`, refresh `uv.lock`, and prepare the matching changelog/release notes; Nix derives the version from the package manifest. The exact release commit must pass the required CI gate on protected `main`. GitHub Release publication then checks eligibility, reruns the Python matrix and fresh security audits, builds and smoke-tests the distributions, publishes to PyPI through the restricted environment using OIDC, and then verifies that PyPI serves exactly the built files and digests. Release tags are protected against updates and deletion.
 
 ### Project Structure
 

@@ -47,6 +47,7 @@ dev = [
     "pip>=26.2",
     "pytest>=9.0.0",
     "pytest-cov>=7.0.0",
+    "pytest-xdist>=3.8.0",
     "ruff>=0.6.0",
     "mypy>=1.11.0",
     "msgpack>=1.2.3",
@@ -104,9 +105,24 @@ select = [
     "RET",
     "N",
     "RUF",
+    "A",
+    "PIE",
+    "PGH",
+    "TID",
+    "SLOT",
+    "LOG",
+    "G",
+    "PLE",
+    "PYI",
+    "RSE",
+    "PERF",
+    "FURB",
 ]
 ignore = [
     "E501",
+    # Rewriting nested append loops into extend(generator) hurts readability
+    # in the collectors' multi-line model constructors.
+    "PERF401",
     "RET504",
     "SIM108",
     "B008",
@@ -115,17 +131,15 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["B011"]
+# Test doubles implement context managers loosely; stub-style return typing
+# (PYI034/PYI036) adds noise without catching defects there.
+"tests/*" = ["B011", "PYI034", "PYI036"]
 
 [tool.mypy]
 python_version = "3.11"
-warn_unused_ignores = true
-warn_redundant_casts = true
-warn_return_any = true
-disallow_untyped_defs = true
-check_untyped_defs = true
-no_implicit_optional = true
-strict_equality = true
+# Full strict mode: hermesd and scripts are clean under it, so any new
+# untyped def, bare generic, or Any leak fails the static gate.
+strict = true
 
 [[tool.mypy.overrides]]
 module = "tests.*"
@@ -152,3 +166,19 @@ include = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["hermesd"]
+
+[tool.uv]
+# `uv build` (CI package job and the release build) resolves the build
+# backend from this exact set instead of fresh within [build-system]
+# requires. The range above stays for other frontends and Nix, which supplies
+# its own hatchling. uv records these pins in uv.lock's manifest, so the
+# locked-env `uv lock --check` fails if they drift. Dependabot is not relied
+# on to bump them; see .github/dependabot.yml for the manual procedure.
+build-constraint-dependencies = [
+    "hatchling==1.33.0",
+    "packaging==26.4",
+    "pathspec==1.1.1",
+    "pluggy==1.7.0",
+    "tomlkit==0.15.3",
+    "trove-classifiers==2026.9.21.13",
+]

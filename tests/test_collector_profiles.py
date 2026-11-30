@@ -1614,7 +1614,7 @@ def _defined_test_names() -> set[str]:
     names: set[str] = set()
     for path in root.glob("test_*.py"):
         names.update(
-            re.findall(r"^def (test_[A-Za-z0-9_]+)", path.read_text(encoding="utf-8"), re.M)
+            re.findall(r"^def (test_[A-Za-z0-9_]+)", path.read_text(encoding="utf-8"), re.MULTILINE)
         )
     return names
 

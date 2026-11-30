@@ -15,7 +15,7 @@ cd hermesd
 uv venv .venv --python 3.11
 source .venv/bin/activate
 uv sync --locked --all-extras --dev
-uv run pytest tests/ -q -ra --tb=short -W error::ResourceWarning --cov=hermesd --cov-report=term-missing
+uv run pytest tests/ -n auto -q -ra --tb=short -W error::ResourceWarning --cov=hermesd --cov-report=term-missing
 ```
 
 ## Development Workflow
@@ -26,8 +26,8 @@ This project uses **TDD/ATDD** — write the failing test first, then the smalle
 2. **Write the failing test first** — acceptance-level if user-visible, unit-level otherwise
 3. **Implement the minimum change** that makes the test pass
 4. **Refactor while green** — improve naming/cohesion without changing behavior
-5. **Run the full suite** — `uv run pytest tests/ -q -ra --tb=short -W error::ResourceWarning --cov=hermesd --cov-report=term-missing`
-6. **Run lint + type + audit + lock + build + package smoke**:
+5. **Run the full suite** — `uv run pytest tests/ -n auto -q -ra --tb=short -W error::ResourceWarning --cov=hermesd --cov-report=term-missing`
+6. **Run lint + type + audit + workflow lint + lock + build + package smoke**:
 
    ```bash
    uv run ruff check .
@@ -35,6 +35,8 @@ This project uses **TDD/ATDD** — write the failing test first, then the smalle
    uv run mypy hermesd scripts
    uv run python -m compileall hermesd
    uv run python scripts/pip_audit_gate.py
+   uvx --from actionlint-py==1.7.12.25 --with shellcheck-py==0.11.0.1 actionlint
+   uvx zizmor==1.33.1 --offline --config .github/zizmor.yml .
    uv lock --check
    uv build
    uv run python scripts/check_wheel_pins.py
@@ -102,7 +104,7 @@ This project uses **TDD/ATDD** — write the failing test first, then the smalle
 
 ```bash
 # Full suite
-uv run pytest tests/ -q -ra --tb=short -W error::ResourceWarning --cov=hermesd --cov-report=term-missing
+uv run pytest tests/ -n auto -q -ra --tb=short -W error::ResourceWarning --cov=hermesd --cov-report=term-missing
 
 # Single file
 uv run pytest tests/test_collector.py -v

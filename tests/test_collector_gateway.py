@@ -735,7 +735,7 @@ def test_gateway_shows_version(hermes_home: Path):
     agent_dir = hermes_home / "hermes-agent"
     agent_dir.mkdir()
     (agent_dir / "pyproject.toml").write_text('[project]\nversion = "0.8.0"\n')
-    (hermes_home / ".update_check").write_text(json.dumps({"behind": 5}))
+    (hermes_home / ".update_check").write_text(json.dumps({"behind": 5, "ts": time.time()}))
 
     c = Collector(hermes_home, pid_exists=lambda pid: pid == live_pid)
     state = c.collect()
@@ -2753,10 +2753,11 @@ def _short_socket_dir() -> Iterator[Path]:
     for parent in (None, "/tmp"):
         path = Path(tempfile.mkdtemp(prefix="hermesd-lt-", dir=parent))
         try:
-            probe = path / "probe.sock"
-            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            listener.bind(str(probe))
-            listener.close()
+            # As long as the tests' real node name (state/gateway.loop-tick.<pid>.sock),
+            # so a passing probe means the real bind fits too.
+            probe = path / ("p" * len("state/gateway.loop-tick.4242.sock"))
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                listener.bind(str(probe))
             probe.unlink(missing_ok=True)
             return path
         except OSError:
@@ -2789,6 +2790,7 @@ def test_default_loop_tick_probe_answers_from_a_real_witness(hermes_home: Path, 
         watcher.start()
         assert _default_loop_tick_probe(4242, tcp_port, home) is True
         watcher.join(timeout=5)
+        assert not watcher.is_alive()
         # No node / invalid port / silent witness are all "no evidence" or "silent".
         assert _default_loop_tick_probe(999999, None, home) is None
         assert _default_loop_tick_probe(4242, 0, home) is None
@@ -2811,7 +2813,8 @@ def test_default_loop_tick_probe_silent_witness_is_false(hermes_home: Path):
     port = listener.getsockname()[1]
     try:
         # A listening witness that never answers reads as silent, not absent.
-        assert _default_loop_tick_probe(4242, port, hermes_home) is False
+        # The short timeout keeps the test fast; any expiry is "silent".
+        assert _default_loop_tick_probe(4242, port, hermes_home, timeout=0.05) is False
     finally:
         listener.close()
 
@@ -3463,6 +3466,7 @@ def test_loop_tick_probe_uses_only_the_first_byte(hermes_home: Path):
     try:
         assert _default_loop_tick_probe(4242, None, home) is True
         watcher.join(timeout=5)
+        assert not watcher.is_alive()
     finally:
         listener.close()
         shutil.rmtree(home, ignore_errors=True)

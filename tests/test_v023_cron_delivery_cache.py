@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+import hermesd.collector as collector_module
 from hermesd.collect import cron as cron_module
 from hermesd.collector import Collector
 
@@ -149,6 +150,39 @@ def test_degraded_delivery_queue_advances_only_covered_clock_fields(
     assert queue.oldest_pending_age_seconds == 12
     assert queue.recent_failures[0].finished_age_seconds == _DAY + 2
     assert queue.failed_24h == (0 if failure_count == 1 else failure_count)
+
+
+def test_raced_delivery_read_still_advances_ages_during_a_later_failure(
+    hermes_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read raced by a writer is not reusable, but it is still the last-good queue."""
+    path = hermes_home / "cron" / "deliveries.db"
+    with closing(sqlite3.connect(path)) as db, db:
+        _create_queue(db)
+        db.execute(_INSERT, ("pending", "pending", _iso(_NOW - 10), None, None))
+    real = collector_module._read_db_source_signature
+    calls = 0
+
+    def raced(target: Path) -> object:
+        nonlocal calls
+        signature = real(target)
+        if target == path:
+            calls += 1
+            if calls == 2:
+                return (signature, "written during the read")
+        return signature
+
+    monkeypatch.setattr(collector_module, "_read_db_source_signature", raced)
+    now = _NOW
+    with closing(Collector(hermes_home, clock=lambda: now)) as collector:
+        assert collector.collect().cron_deliveries.oldest_pending_age_seconds == 10
+        path.write_bytes(b"unreadable SQLite fixture")
+        now += 600
+        stale = collector.collect()
+
+    assert "cron_deliveries" in stale.health.failed_sources
+    assert stale.cron_deliveries.pending_count == 1
+    assert stale.cron_deliveries.oldest_pending_age_seconds == 610
 
 
 def test_historical_tombstones_do_not_prevent_cron_delivery_cache_reuse(

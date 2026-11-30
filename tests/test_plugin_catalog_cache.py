@@ -13,15 +13,23 @@ from pathlib import Path
 
 from hermesd.collect.plugins import (
     RemovedCatalogEntry,
+    RemovedCatalogIndex,
     normalize_repo,
     parse_catalog_cache,
-    removed_catalog_match,
 )
 from hermesd.collector import Collector
 from hermesd.models import PluginInfo
 from hermesd.panels import render_panel
 from hermesd.theme import Theme
 from tests.conftest import render_to_str
+
+
+def removed_catalog_match(
+    *candidates: str, removed: list[RemovedCatalogEntry]
+) -> RemovedCatalogEntry | None:
+    """Kill-list lookup the way the collector builds and queries the index."""
+    return RemovedCatalogIndex.from_rows(removed).match(*candidates)
+
 
 _SHA_NEW = "a" * 40
 _SHA_OLD = "b" * 40

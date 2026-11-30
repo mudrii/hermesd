@@ -666,7 +666,7 @@ def test_collect_marks_session_derived_sources_failed_when_session_read_fails(
         raise RuntimeError("sessions unavailable")
 
     monkeypatch.setattr(c._db, "read_sessions", boom)
-    monkeypatch.setattr(c._db, "read_tool_stats", lambda: [])
+    monkeypatch.setattr(c._db, "read_tool_stats", list)
 
     state2 = c.collect()
 
@@ -695,7 +695,7 @@ def test_collect_marks_session_derived_sources_failed_when_db_returns_stale_cach
 
     monkeypatch.setattr(c._db, "_current_version", lambda: 999)
     monkeypatch.setattr(c._db, "_read_all_sessions", fail_read)
-    monkeypatch.setattr(c._db, "read_tool_stats", lambda: [])
+    monkeypatch.setattr(c._db, "read_tool_stats", list)
 
     state2 = c.collect()
 
@@ -888,6 +888,7 @@ def test_search_session_ids_does_not_block_during_slow_collect(
         release.set()
         collect_thread.join(timeout=10)
     c.close()
+    assert not collect_thread.is_alive()
 
 
 def test_search_session_ids_raises_when_db_returns_stale_cache(hermes_home: Path):
@@ -1664,6 +1665,8 @@ def test_close_returns_promptly_and_skips_remaining_sources(hermes_home: Path, s
         collector_thread.join(10)
         closer.join(10)
 
+    assert not collector_thread.is_alive()
+    assert not closer.is_alive()
     assert collect_errors == []
     assert elapsed < 1.0
     assert later_source_calls == []
