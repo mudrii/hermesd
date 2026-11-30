@@ -12,13 +12,15 @@
 uv venv .venv --python 3.11
 source .venv/bin/activate
 uv sync --locked --all-extras --dev
-uv run pytest tests/ -q -ra --tb=short -W error::ResourceWarning --cov=hermesd --cov-report=term-missing  # full suite
-uv run pytest tests/ -q --cov=hermesd --cov-report=term-missing  # coverage (CI gate: 96%)
+uv run pytest tests/ -n auto -q -ra --tb=short -W error::ResourceWarning --cov=hermesd --cov-report=term-missing  # full suite
+uv run pytest tests/ -n auto -q --cov=hermesd --cov-report=term-missing  # coverage (CI gate: 96%)
 uv run ruff check .                 # lint
 uv run ruff format --check .        # format check
 uv run mypy hermesd scripts         # type check
 uv run python -m compileall hermesd # compile check
 uv run python scripts/pip_audit_gate.py  # dependency audit (classified gate)
+uvx --from actionlint-py==1.7.12.25 --with shellcheck-py==0.11.0.1 actionlint  # workflow lint
+uvx zizmor==1.33.1 --offline --config .github/zizmor.yml .  # workflow security lint
 uv lock --check                     # lockfile freshness
 uv build                            # package build
 uv run python scripts/check_wheel_pins.py  # exact-pin wheel check
