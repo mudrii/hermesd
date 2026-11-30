@@ -48,6 +48,22 @@ def _wait_for_output(output: bytearray, needle: bytes, proc: subprocess.Popen, t
     return False
 
 
+def _wait_for_cbreak(slave: int, proc: subprocess.Popen, timeout: float) -> bool:
+    """Wait until the app has left canonical mode on its terminal.
+
+    ``tty.setcbreak`` applies with TCSAFLUSH, which discards input queued
+    before it runs; a key written earlier would be lost under load.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not termios.tcgetattr(slave)[3] & termios.ICANON:
+            return True
+        if proc.poll() is not None:
+            return False
+        time.sleep(0.05)
+    return False
+
+
 @pytest.mark.parametrize("color_args", [(), ("--no-color",)], ids=["default", "no-color"])
 def test_tui_pty_session_quits_cleanly_and_never_writes_to_hermes_home(
     tmp_path: Path, color_args: tuple[str, ...]
@@ -105,17 +121,20 @@ def test_tui_pty_session_quits_cleanly_and_never_writes_to_hermes_home(
 
     try:
         # First full render shows the overview with the gateway panel.
-        assert _wait_for_output(output, b"Gateway", proc, timeout=30), (
+        # Generous bounds: each wait returns as soon as its condition holds,
+        # and parallel test runs on shared CI runners can be slow.
+        assert _wait_for_output(output, b"Gateway", proc, timeout=60), (
             f"TUI never rendered the overview; output so far: {bytes(output)[-500:]!r}"
         )
+        assert _wait_for_cbreak(slave, proc, timeout=60), "TUI never entered cbreak mode"
         # "3" opens the Tokens detail view ("Recent Windows" only renders in
         # the detail layout, so this proves the keypress was handled).
         os.write(master, b"3")
-        assert _wait_for_output(output, b"Recent Windows", proc, timeout=15), (
+        assert _wait_for_output(output, b"Recent Windows", proc, timeout=60), (
             "detail view for panel 3 never rendered"
         )
         os.write(master, b"q")
-        proc.wait(timeout=15)
+        proc.wait(timeout=60)
     finally:
         if proc.poll() is None:
             proc.kill()

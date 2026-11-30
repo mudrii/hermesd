@@ -347,7 +347,7 @@ docker run -it -v ~/.hermes:/home/hermesd/.hermes:ro hermesd
 
 ### Nix Flake
 
-CI builds and tests Linux/macOS packages on x86_64 and ARM64. The commands below follow `main`; the [release policy](docs/ci-release-policy.md#dependency-policy-ci-06070813) explains the independently validated Nix dependency set and Intel macOS support window.
+CI builds and tests the flake on Linux (x86_64 and ARM64) and Apple silicon macOS. Intel Macs are not a flake target; install from PyPI there. The commands below follow `main`; the [release policy](docs/ci-release-policy.md#dependency-policy-ci-06070813) explains the independently validated Nix dependency set.
 
 ```bash
 # Run directly
