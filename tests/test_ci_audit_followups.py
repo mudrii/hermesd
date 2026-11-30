@@ -312,7 +312,6 @@ def test_nix_ci_exercises_every_advertised_flake_system() -> None:
     assert ci["jobs"]["nix"]["strategy"]["matrix"]["include"] == [
         {"runner": "ubuntu-24.04", "system": "x86_64-linux"},
         {"runner": "ubuntu-24.04-arm", "system": "aarch64-linux"},
-        {"runner": "macos-15-intel", "system": "x86_64-darwin"},
         {"runner": "macos-15", "system": "aarch64-darwin"},
     ]
     assert ci["jobs"]["nix"]["runs-on"] == "${{ matrix.runner }}"

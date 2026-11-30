@@ -7,6 +7,10 @@ and this project uses date-based versions in `YYYY.M.D` form.
 
 ## [Unreleased]
 
+### Removed
+
+- **Intel macOS Nix flake target:** `x86_64-darwin` is no longer a flake system or CI job. Its last supported Nixpkgs release (26.05) reaches end of security support on 2026-12-31 and no later release supports it (AUD-015). Intel Mac users can install hermesd from PyPI with pip or uv.
+
 ## [2026.11.29] - 2026-11-29
 
 [Release notes and verification](docs/releases/2026.11.29.md)
