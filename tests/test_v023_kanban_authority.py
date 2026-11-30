@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+import pytest
+
+import hermesd.collector as collector_module
 from hermesd.collector import Collector
 from hermesd.panels import render_panel
 from hermesd.panels.sessions import render_sessions
@@ -122,3 +126,76 @@ def test_authority_counts_all_eligible_expiries_and_only_active_owners(
     assert "completed:1" in panel
     assert "Subagent States" in panel
     assert "2 claimed · 501 completed" in panel
+
+
+# 0: the listing itself fails. 0o444: the listing succeeds but every child
+# stat fails, which Python 3.14's Path.is_dir() reports as False, not an error.
+@pytest.mark.parametrize("mode", [0, 0o444], ids=["unlistable", "unsearchable"])
+def test_unreadable_kanban_archive_discloses_failure_and_keeps_archived_count(
+    hermes_home: Path, mode: int
+) -> None:
+    """A permission-denied ``_archived`` scan is a failed read, not "no archives"."""
+    archive = hermes_home / "kanban" / "boards" / "_archived"
+    for name in ("old-board-1800000000", "legacy-1800000000"):
+        (archive / name).mkdir(parents=True)
+    with closing(Collector(hermes_home)) as collector:
+        good = collector.collect()
+        assert good.kanban.archived_board_count == 2
+        archive.chmod(mode)
+        try:
+            if os.access(archive, os.X_OK):
+                pytest.skip("permission bits are not enforced for this user")
+            degraded = collector.collect()
+        finally:
+            archive.chmod(0o755)
+        assert "kanban" in degraded.health.failed_sources
+        assert degraded.kanban.archived_board_count == 2
+
+        recovered = collector.collect()
+        assert "kanban" not in recovered.health.failed_sources
+        assert recovered.kanban.archived_board_count == 2
+
+
+def test_removed_kanban_archive_is_not_revived_by_a_later_read_failure(
+    hermes_home: Path,
+) -> None:
+    archive = hermes_home / "kanban" / "boards" / "_archived"
+    (archive / "old-board-1800000000").mkdir(parents=True)
+    with closing(Collector(hermes_home)) as collector:
+        assert collector.collect().kanban.archived_board_count == 1
+        (archive / "old-board-1800000000").rmdir()
+        archive.rmdir()
+        removed = collector.collect()
+        assert "kanban" not in removed.health.failed_sources
+        assert removed.kanban.archived_board_count == 0
+        archive.mkdir()
+        archive.chmod(0)
+        try:
+            if os.access(archive, os.X_OK):
+                pytest.skip("permission bits are not enforced for this user")
+            degraded = collector.collect()
+        finally:
+            archive.chmod(0o755)
+        assert "kanban" in degraded.health.failed_sources
+        assert degraded.kanban.archived_board_count == 0
+
+
+def test_kanban_archive_removed_mid_scan_is_absence_not_failure(
+    hermes_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = hermes_home / "kanban" / "boards" / "_archived"
+    (archive / "old-board-1800000000").mkdir(parents=True)
+    (archive / "stray-file").write_text("not a board", encoding="utf-8")
+    with closing(Collector(hermes_home)) as collector:
+        assert collector.collect().kanban.archived_board_count == 1
+        original = collector_module._bounded_directory_paths
+
+        def vanishing(path: Path, limit: int):
+            if path == archive:
+                raise FileNotFoundError(path)
+            return original(path, limit)
+
+        monkeypatch.setattr(collector_module, "_bounded_directory_paths", vanishing)
+        raced = collector.collect()
+    assert "kanban" not in raced.health.failed_sources
+    assert raced.kanban.archived_board_count == 0

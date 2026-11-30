@@ -113,6 +113,45 @@ def test_degraded_shared_rooms_advances_only_covered_clock_fields(
     assert rooms.live_peer_reservation_count == (2 if exact_peer_counts else 0)
 
 
+def test_raced_shared_rooms_read_still_advances_ages_during_a_later_failure(
+    hermes_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shared = hermes_home / "shared-state.db"
+    _seed_room(shared, "standalone", initialize=True)
+    with closing(sqlite3.connect(shared)) as db, db:
+        db.execute(
+            "CREATE TABLE hosted_room_driver_leases "
+            "(room_id TEXT PRIMARY KEY, expires_at REAL, released_at REAL)"
+        )
+        db.execute(
+            "INSERT INTO hosted_room_driver_leases VALUES ('standalone', ?, NULL)", (_NOW + 5,)
+        )
+    real = collector_module._read_db_source_signature
+    calls = 0
+
+    def raced(target: Path) -> object:
+        nonlocal calls
+        signature = real(target)
+        if target == shared:
+            calls += 1
+            if calls == 2:
+                return (signature, "written during the read")
+        return signature
+
+    monkeypatch.setattr(collector_module, "_read_db_source_signature", raced)
+    now = _NOW
+    with closing(Collector(hermes_home, clock=lambda: now)) as collector:
+        assert collector.collect().operations.hosted_rooms.driver_active_lease_count == 1
+        shared.write_bytes(b"unreadable SQLite fixture")
+        now += 5
+        stale = collector.collect()
+
+    assert "hosted_rooms" in stale.health.failed_sources
+    rooms = stale.operations.hosted_rooms
+    assert rooms.active_room_count == 1
+    assert rooms.driver_active_lease_count == 0
+
+
 def test_a_new_handoff_cannot_double_count_a_stale_standalone_room(hermes_home: Path) -> None:
     shared = hermes_home / "shared-state.db"
     primary = hermes_home / "state.db"

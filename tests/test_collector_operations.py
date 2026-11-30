@@ -449,6 +449,117 @@ def test_pr_monitor_file_read_failure_preserves_rows_and_discloses_incomplete_sc
         assert [monitor.repo for monitor in recovered.operations.pr_monitors] == ["acme/recovered"]
 
 
+@pytest.mark.parametrize("mode", [0, 0o600])
+def test_pr_monitor_directory_read_failure_preserves_rows_and_discloses_incomplete_scan(
+    hermes_home: Path, mode: int
+) -> None:
+    monitors = hermes_home / "pr-monitor"
+    monitors.mkdir()
+    (monitors / "a.json").write_text('{"repo": "acme/a"}')
+    (monitors / "b.json").write_text('{"repo": "acme/b"}')
+    (hermes_home / "pr-monitor-root.json").write_text('{"repo": "acme/root"}')
+    with closing(Collector(hermes_home)) as collector:
+        first = collector.collect()
+        assert [m.repo for m in first.operations.pr_monitors] == ["acme/a", "acme/b", "acme/root"]
+        assert not first.operations.pr_monitor_scan_incomplete
+
+        monitors.chmod(mode)
+        try:
+            if not _unreadable(monitors / "a.json"):
+                pytest.skip("cannot enforce directory permissions")
+            degraded = collector.collect()
+            with closing(Collector(hermes_home)) as cold:
+                cold_state = cold.collect()
+        finally:
+            monitors.chmod(0o700)
+
+        assert degraded.operations.pr_monitor_scan_incomplete
+        assert degraded.operations.pr_monitors == first.operations.pr_monitors
+        assert "operations" not in degraded.health.failed_sources
+        assert cold_state.operations.pr_monitor_scan_incomplete
+        assert [m.repo for m in cold_state.operations.pr_monitors] == ["acme/root"]
+
+        (monitors / "b.json").unlink()
+        recovered = collector.collect()
+        assert not recovered.operations.pr_monitor_scan_incomplete
+        assert [m.repo for m in recovered.operations.pr_monitors] == ["acme/a", "acme/root"]
+
+        shutil.rmtree(monitors)
+        removed = collector.collect()
+        assert not removed.operations.pr_monitor_scan_incomplete
+        assert [m.repo for m in removed.operations.pr_monitors] == ["acme/root"]
+
+        # A removed directory's rows must not be revived by a later failure.
+        monitors.mkdir()
+        (monitors / "c.json").write_text('{"repo": "acme/c"}')
+        monitors.chmod(mode)
+        try:
+            revived = collector.collect()
+        finally:
+            monitors.chmod(0o700)
+        assert revived.operations.pr_monitor_scan_incomplete
+        assert [m.repo for m in revived.operations.pr_monitors] == ["acme/root"]
+
+
+def test_moa_trace_rotated_after_listing_uses_the_next_newest_trace(
+    hermes_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace_dir = hermes_home / "moa-traces"
+    trace_dir.mkdir()
+    older = trace_dir / "older.jsonl"
+    older.write_text('{"status": "older"}\n')
+    os.utime(older, (1_000, 1_000))
+    newer = trace_dir / "newer.jsonl"
+    newer.write_text('{"status": "newer"}\n')
+    real_mtime = collector_module._safe_mtime
+
+    def rotate_after_selection(path: Path) -> float:
+        value = real_mtime(path)
+        if path == newer and path.exists():
+            path.unlink()
+        return value
+
+    with closing(Collector(hermes_home)) as collector:
+        monkeypatch.setattr(collector_module, "_safe_mtime", rotate_after_selection)
+        state = collector.collect()
+
+    assert "moa_traces" not in state.health.failed_sources
+    assert state.operations.moa_trace_scan_status == "complete"
+    assert state.operations.moa_trace_count == 1
+    assert state.operations.moa_trace_newest_session_id == "older"
+    assert state.operations.moa_trace_latest_record_summary == "older"
+
+
+def test_moa_traces_all_rotated_after_listing_report_only_the_scan_status(
+    hermes_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace_dir = hermes_home / "moa-traces"
+    trace_dir.mkdir()
+    older = trace_dir / "older.jsonl"
+    older.write_text('{"status": "older"}\n')
+    os.utime(older, (1_000, 1_000))
+    newer = trace_dir / "newer.jsonl"
+    newer.write_text('{"status": "newer"}\n')
+    real_mtime = collector_module._safe_mtime
+
+    def rotate_everything_after_selection(path: Path) -> float:
+        value = real_mtime(path)
+        if path.parent == trace_dir:
+            path.unlink(missing_ok=True)
+        return value
+
+    with closing(Collector(hermes_home)) as collector:
+        monkeypatch.setattr(collector_module, "_safe_mtime", rotate_everything_after_selection)
+        state = collector.collect()
+
+    assert not older.exists() and not newer.exists()
+    assert "moa_traces" not in state.health.failed_sources
+    assert state.operations.moa_trace_scan_status == "complete"
+    assert state.operations.moa_trace_count == 0
+    assert state.operations.moa_trace_newest_session_id == ""
+    assert state.operations.moa_trace_latest_record_summary == ""
+
+
 def test_moa_latest_trace_read_failure_preserves_last_good_details(hermes_home: Path) -> None:
     trace_dir = hermes_home / "moa-traces"
     trace_dir.mkdir()
@@ -627,7 +738,7 @@ def test_operations_discloses_unreadable_metadata_in_listable_directories(
         assert degraded.operations.moa_trace_latest_record_summary == "ok"
         assert degraded.operations.moa_trace_scan_status == "unreadable"
         assert degraded.operations.pr_monitor_scan_incomplete
-        assert [monitor.repo for monitor in degraded.operations.pr_monitors] == ["acme/root"]
+        assert degraded.operations.pr_monitors == first.operations.pr_monitors
         assert "moa_traces" in degraded.health.failed_sources
         assert "operations" not in degraded.health.failed_sources
 

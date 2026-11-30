@@ -1422,12 +1422,15 @@ def test_interrupt_does_not_wait_for_message_search_lock(tmp_path, monkeypatch):
     )
     interrupt_thread.start()
     try:
-        assert interrupt_returned.wait(timeout=0.5)
+        # Below the search's 5 s hold, so a lock-blocked interrupt still fails.
+        assert interrupt_returned.wait(timeout=3)
     finally:
         release_search.set()
         search_thread.join(timeout=5)
         interrupt_thread.join(timeout=5)
         db.close()
+    assert not search_thread.is_alive()
+    assert not interrupt_thread.is_alive()
 
 
 def test_interrupt_after_close_is_noop(tmp_path):
@@ -2030,7 +2033,7 @@ def test_wal_snapshot_cleans_up_temp_dir_on_keyboard_interrupt(
         return directory
 
     def interrupting_copy(src: Path, dst: Path) -> None:
-        raise KeyboardInterrupt()
+        raise KeyboardInterrupt
 
     monkeypatch.setattr(db_module.tempfile, "TemporaryDirectory", tracking_temporary_directory)
     monkeypatch.setattr(db_module, "_copy_regular_file", interrupting_copy)

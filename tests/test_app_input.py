@@ -7,6 +7,8 @@ import select
 import termios
 from pathlib import Path
 
+import pytest
+
 from hermesd.app import (
     _MAX_CONSECUTIVE_INPUT_FAILURES,
     DashboardApp,
@@ -306,4 +308,54 @@ def test_input_loop_flushes_partial_ss3_after_continuation_timeout(
 
     assert keys_seen == ["\x1bO", "q"]
     assert app._view.mode == "detail"
+    app.close()
+
+
+@pytest.mark.parametrize(
+    ("error_at_idle", "expected_error"),
+    [
+        (None, None),
+        ("message search error: RuntimeError", "message search error: RuntimeError"),
+    ],
+)
+def test_input_loop_idle_poll_after_recovery_clears_only_input_errors(
+    populated_hermes_home: Path,
+    fake_terminal,
+    monkeypatch,
+    error_at_idle: str | None,
+    expected_error: str | None,
+):
+    """A quiet poll after a recovered read error clears the stale input error.
+
+    Errors owned by other subsystems (message search) survive the reset.
+    """
+    app = DashboardApp(populated_hermes_home, refresh_rate=5)
+    app._running.set()
+    readiness = iter([([123], [], []), ([], [], []), ([123], [], [])])
+    seen_at_idle: list[str | None] = []
+
+    def scripted_select(*args):
+        result = next(readiness)
+        if not result[0]:
+            seen_at_idle.append(app._input_error)
+            if error_at_idle is not None:
+                app._input_error = error_at_idle
+        return result
+
+    reads = iter([OSError("transient glitch"), b"q"])
+
+    def scripted_read(fd: int, size: int) -> bytes:
+        item = next(reads)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(select, "select", scripted_select)
+    monkeypatch.setattr(os, "read", scripted_read)
+
+    app._input_loop()
+
+    assert seen_at_idle == ["input error: transient glitch"]
+    assert app._input_error == expected_error
+    assert app._running.is_set() is False
     app.close()

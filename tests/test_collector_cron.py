@@ -69,6 +69,12 @@ def test_delivery_target_label_branches():
         ({"HERMES_CRON_TIMEOUT": "600"}, 3600, "HERMES_CRON_TIMEOUT=0", 0),
         ({}, 3600, 'export HERMES_CRON_TIMEOUT="0" # disabled', 0),
         ({}, 3600, "HERMES_CRON_TIMEOUT='0'", 0),
+        # Rejected or unreadable files also read as 0, so these rows prove each
+        # syntax parses: a root value has to re-enable the disabled diagnosis.
+        ({"HERMES_CRON_TIMEOUT": "0"}, 3600, "HERMES_CRON_TIMEOUT=600", 1),
+        ({"HERMES_CRON_TIMEOUT": "0"}, 3600, 'export HERMES_CRON_TIMEOUT="600" # x', 1),
+        ({"HERMES_CRON_TIMEOUT": "0"}, 3600, "HERMES_CRON_TIMEOUT='600'", 1),
+        ({}, 12600, 'HERMES_CRON_SCRIPT_TIMEOUT="7200"', 1),
         ({}, 3600, "HERMES_CRON_TIMEOUT=0\nHERMES_CRON_TIMEOUT=600", 1),
         ({}, 3600, 'HERMES_CRON_SCRIPT_TIMEOUT="12600"', 0),
         ({}, 3600, 'IGNORED="benign-prefix\nHERMES_CRON_TIMEOUT=0\nbenign-suffix"', 1),

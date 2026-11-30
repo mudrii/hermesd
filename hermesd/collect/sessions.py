@@ -558,7 +558,7 @@ class _SessionCoordinationRows:
 
 
 def _read_session_coordination_rows(
-    conn: Any, errors: dict[str, sqlite3.Error]
+    conn: sqlite3.Connection, errors: dict[str, sqlite3.Error]
 ) -> _SessionCoordinationRows:
     """Every coordination table hermesd reads from state.db, absent-tolerant.
 
@@ -588,7 +588,7 @@ def _read_session_coordination_rows(
     return _SessionCoordinationRows(**fields)
 
 
-def _read_lease_rows(conn: Any) -> dict[str, Any]:
+def _read_lease_rows(conn: sqlite3.Connection) -> dict[str, Any]:
     lease_rows: tuple[dict[str, Any], ...] = ()
     lock_rows: tuple[dict[str, Any], ...] = ()
     lease_total = 0
@@ -614,7 +614,7 @@ def _read_lease_rows(conn: Any) -> dict[str, Any]:
     return {"lease_rows": lease_rows, "lock_rows": lock_rows, "lease_total": lease_total}
 
 
-def _read_hygiene_rows(conn: Any) -> dict[str, Any]:
+def _read_hygiene_rows(conn: sqlite3.Connection) -> dict[str, Any]:
     if not _table_exists(conn, "gateway_hygiene_state"):
         return {}
     # A 0-streak row is cleared state upstream keeps only transiently; it is
@@ -640,7 +640,9 @@ def _read_hygiene_rows(conn: Any) -> dict[str, Any]:
     }
 
 
-def _read_hygiene_errors(conn: Any, hygiene_rows: tuple[dict[str, Any], ...]) -> dict[str, str]:
+def _read_hygiene_errors(
+    conn: sqlite3.Connection, hygiene_rows: tuple[dict[str, Any], ...]
+) -> dict[str, str]:
     """Recorded compression failure per hygiene ``session_key``, newest first.
 
     Read from the *unfiltered* sessions table: canonical bot chats are born
@@ -673,7 +675,7 @@ def _read_hygiene_errors(conn: Any, hygiene_rows: tuple[dict[str, Any], ...]) ->
     return errors
 
 
-def _read_routing_rows(conn: Any) -> dict[str, Any]:
+def _read_routing_rows(conn: sqlite3.Connection) -> dict[str, Any]:
     fields: dict[str, Any] = {}
     routing_rows: tuple[dict[str, Any], ...] = ()
     if _table_exists(conn, "gateway_routing"):
@@ -714,7 +716,7 @@ def _read_routing_rows(conn: Any) -> dict[str, Any]:
     return fields
 
 
-def _read_generation_rows(conn: Any) -> dict[str, Any]:
+def _read_generation_rows(conn: sqlite3.Connection) -> dict[str, Any]:
     if not _table_exists(conn, "conversation_generations"):
         return {}
     return {
@@ -882,7 +884,9 @@ def _read_authority_rows(conn: sqlite3.Connection) -> dict[str, Any]:
 
 
 # Each coordination table group, keyed by the collector source that owns it.
-_COORDINATION_GROUP_READERS: tuple[tuple[str, Callable[[Any], dict[str, Any]]], ...] = (
+_COORDINATION_GROUP_READERS: tuple[
+    tuple[str, Callable[[sqlite3.Connection], dict[str, Any]]], ...
+] = (
     ("session_leases", _read_lease_rows),
     ("gateway_hygiene", _read_hygiene_rows),
     ("gateway_routes", _read_routing_rows),

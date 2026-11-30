@@ -23,7 +23,6 @@ from hermesd.collect.migration import (
     _MANIFEST_SECONDARY_LIMIT,
     _explicit_multiplex_flag,
     _migration_state,
-    _multiplex_flag_on,
 )
 from hermesd.collector import Collector
 from hermesd.models import GatewayState, MigrationState, MigrationVerificationGap
@@ -253,7 +252,6 @@ def test_an_unset_flag_is_neither_on_nor_retired(hermes_home: Path):
 )
 def test_the_flag_is_read_the_way_upstream_reads_it(cfg: dict[str, object], expected: bool | None):
     assert _explicit_multiplex_flag(cfg) is expected
-    assert _multiplex_flag_on(cfg) is (expected is True)
 
 
 def test_a_dead_default_gateway_is_not_verified(hermes_home: Path):

@@ -1387,3 +1387,99 @@ def test_write_snapshot_file_always_uses_utf8(tmp_path: Path):
     target = tmp_path / "utf8.txt"
     _write_snapshot_file(target, "caduceus \u2695 status")
     assert target.read_text(encoding="utf-8") == "caduceus \u2695 status"
+
+
+def _open_fd_count() -> int:
+    return len(os.listdir("/dev/fd"))
+
+
+def test_open_snapshot_parent_rejects_parent_resolving_under_protected_home(
+    populated_hermes_home: Path, tmp_path: Path
+):
+    """A parent that reaches hermes home through a symlink is refused after resolution."""
+    from hermesd.__main__ import _open_snapshot_parent
+
+    tunnel = tmp_path / "tunnel"
+    tunnel.symlink_to(populated_hermes_home, target_is_directory=True)
+
+    with pytest.raises(PermissionError, match="must not write under hermes home"):
+        _open_snapshot_parent(tunnel / "nested", (populated_hermes_home,))
+
+    assert not (populated_hermes_home / "nested").exists()
+
+
+def test_open_snapshot_parent_rejects_walk_landing_on_protected_inode(
+    populated_hermes_home: Path, tmp_path: Path, monkeypatch
+):
+    """The fd walk's inode check catches a spelling the path-prefix check cannot see."""
+    from hermesd.__main__ import _open_snapshot_parent
+
+    root = tmp_path.resolve()
+    home = populated_hermes_home.resolve()
+    (root / "sibling").mkdir()
+    # Leave the path unresolved so `sibling/..` survives to the fd walk.
+    monkeypatch.setattr("hermesd.collect.common._resolve_path_or_oserror", lambda path: path)
+    sneaky = root / "sibling" / ".." / home.name
+    assert not sneaky.is_relative_to(home)
+    before = _open_fd_count()
+
+    with pytest.raises(PermissionError, match="must not write under hermes home"):
+        _open_snapshot_parent(sneaky, (home,))
+
+    assert _open_fd_count() == before
+
+
+def test_write_snapshot_file_refuses_symlinked_output(tmp_path: Path):
+    from hermesd.__main__ import _write_snapshot_file
+
+    target = tmp_path / "target.txt"
+    target.write_text("original")
+    output_path = tmp_path / "snapshot.txt"
+    output_path.symlink_to(target)
+
+    with pytest.raises(OSError, match="must not be a symlink"):
+        _write_snapshot_file(output_path, "snapshot")
+
+    assert target.read_text() == "original"
+    assert output_path.is_symlink()
+    assert not list(tmp_path.glob(".hermesd-snapshot-*"))
+
+
+def test_main_refuses_snapshot_file_that_becomes_a_symlink_during_render(
+    populated_hermes_home: Path, tmp_path: Path, monkeypatch, capsys
+):
+    """The output path is re-checked after the (slow) render, before writing."""
+    target = tmp_path / "target.txt"
+    target.write_text("original")
+    output_path = tmp_path / "snapshot.txt"
+    closed = False
+
+    class FakeApp:
+        def __init__(self, **kwargs):
+            self.root_home = kwargs["hermes_home"].resolve()
+
+        def render_snapshot_text(self, panel_num=None):
+            output_path.symlink_to(target)
+            return "snapshot"
+
+        def close(self):
+            nonlocal closed
+            closed = True
+
+    monkeypatch.setattr("hermesd.app.DashboardApp", FakeApp)
+
+    with pytest.raises(SystemExit) as exc:
+        main(
+            [
+                "--hermes-home",
+                str(populated_hermes_home),
+                "--snapshot-file",
+                str(output_path),
+                "--no-color",
+            ]
+        )
+
+    assert exc.value.code == 1
+    assert "--snapshot-file must not be a symlink" in capsys.readouterr().err
+    assert target.read_text() == "original"
+    assert closed is True

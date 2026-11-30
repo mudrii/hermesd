@@ -177,6 +177,198 @@ def test_invalid_source_check_timestamp_does_not_show_an_update(
     assert "up to date" not in rendered
 
 
+_LEGACY_HEAD = "a" * 40
+
+
+@pytest.mark.parametrize(
+    ("record", "status", "behind", "banner"),
+    [
+        ({"ts": _NOW - 60, "behind": 3}, "current", 3, "3 commits behind"),
+        (
+            {"ts": _NOW - 60, "behind": 3, "error": "network unreachable"},
+            "unavailable",
+            0,
+            "update check unavailable",
+        ),
+        ({"ts": _NOW - 60, "behind": 0, "head": _LEGACY_HEAD}, "current", 0, "up to date"),
+        ({"ts": _NOW - 60, "behind": 3, "head": "b" * 40}, "stale", 0, "update check stale"),
+        ({"ts": _NOW - 24 * 3600, "behind": 3}, "stale", 0, "update check stale"),
+        ({"ts": _NOW - 400 * 86400, "behind": 0}, "stale", 0, "update check stale"),
+        ({"ts": _NOW - 60, "behind": None}, "unavailable", 0, "update check unavailable"),
+        ({"ts": _NOW - 3600, "behind": None}, "stale", 0, "update check stale"),
+        ({"behind": 3}, "unavailable", 0, "update check unavailable"),
+        ({"ts": _NOW + 60, "behind": 3}, "unavailable", 0, "update check unavailable"),
+        ({"ts": float("nan"), "behind": 3}, "unavailable", 0, "update check unavailable"),
+        ({"ts": "1800000000", "behind": 3}, "unavailable", 0, "update check unavailable"),
+        ({"ts": 10**400, "behind": 3}, "unavailable", 0, "update check unavailable"),
+        ({"ts": True, "behind": 3}, "unavailable", 0, "update check unavailable"),
+        ({"ts": -1, "behind": 3}, "unavailable", 0, "update check unavailable"),
+    ],
+)
+def test_legacy_update_check_requires_current_matching_evidence(
+    hermes_home: Path, record: dict[str, object], status: str, behind: int, banner: str
+) -> None:
+    """The legacy reader's own validity rules gate the pre-v0.23 cache file."""
+    installed = hermes_home / "hermes-agent"
+    _json(installed / "install-stamp.json", commit=_LEGACY_HEAD, displayVersion="0.23.4")
+    _json(hermes_home / ".update_check", **record)
+
+    with closing(Collector(hermes_home, clock=lambda: _NOW)) as collector:
+        state = collector.collect()
+
+    assert not {"gateway", "version_check"} & set(state.health.failed_sources)
+    assert state.gateway.update_check_status == status
+    assert state.version_behind == behind
+    assert state.update_available is (behind > 0)
+    rendered = render_to_str(render_gateway(state, Theme(), detail=True), width=160)
+    assert banner in rendered
+    if status != "current":
+        assert "up to date" not in rendered
+        assert "behind" not in rendered
+
+
+def test_superseded_source_check_does_not_revive_legacy_update_check(
+    hermes_home: Path,
+) -> None:
+    """A modern record for an older head is stale evidence, not missing evidence."""
+    installed = hermes_home / "hermes-agent"
+    _json(installed / "install-stamp.json", commit=_LEGACY_HEAD, displayVersion="0.23.5")
+    _json(
+        hermes_home / "source-checks" / "previous.json",
+        identity={
+            "root": str(installed.resolve()),
+            "home": str(hermes_home.resolve()),
+            "head": "b" * 40,
+        },
+        ts=_NOW - 60,
+        status={"supported": True, "behind": 4, "updateAvailable": True},
+    )
+    _json(hermes_home / ".update_check", ts=_NOW - 60, behind=0)
+
+    with closing(Collector(hermes_home, clock=lambda: _NOW)) as collector:
+        state = collector.collect()
+
+    assert state.gateway.update_check_status == "stale"
+    assert not state.update_available
+    rendered = render_to_str(render_gateway(state, Theme(), detail=True), width=160)
+    assert "update check stale" in rendered
+    assert "up to date" not in rendered
+
+
+@pytest.mark.parametrize(
+    ("profile_head", "profile_age", "root_age", "expected"),
+    [
+        ("b" * 40, 60, 60, "current"),
+        (_LEGACY_HEAD, 24 * 3600, 60, "current"),
+        ("b" * 40, 60, 24 * 3600, "stale"),
+        (None, 0, 60, "current"),
+    ],
+    ids=["superseded-profile", "expired-profile", "both-unusable", "profile-absent"],
+)
+def test_launch_home_source_check_yields_to_current_root_evidence(
+    hermes_home: Path,
+    profile_head: str | None,
+    profile_age: int,
+    root_age: int,
+    expected: str,
+) -> None:
+    """Current root evidence for the same install outranks unusable profile evidence."""
+    installed = hermes_home / "hermes-agent"
+    installed.mkdir()
+    root_id = str(installed.resolve())
+    install_id = hashlib.sha256(root_id.encode()).hexdigest()[:16]
+    profile = hermes_home / "profiles" / "coding"
+    profile.mkdir(parents=True)
+    if profile_head is not None:
+        _json(
+            profile / "source-checks" / f"{install_id}.json",
+            identity={"root": root_id, "home": str(profile.resolve()), "head": profile_head},
+            ts=_NOW - profile_age,
+            status={"supported": True, "behind": 4, "updateAvailable": True},
+        )
+    _json(
+        hermes_home / "source-checks" / f"{install_id}.json",
+        identity={"root": root_id, "home": str(hermes_home.resolve()), "head": _LEGACY_HEAD},
+        ts=_NOW - root_age,
+        status={"supported": True, "behind": 2, "updateAvailable": True},
+    )
+
+    with closing(Collector(hermes_home, clock=lambda: _NOW)) as collector:
+        info = collector._read_source_check_info(
+            launch_home=profile.resolve(), installed_commit=_LEGACY_HEAD
+        )
+
+    assert info["update_check_status"] == expected
+    assert info["updates_behind"] == (2 if expected == "current" else 0)
+
+
+def test_expired_root_evidence_does_not_let_a_legacy_file_win_for_a_profile_launch(
+    hermes_home: Path,
+) -> None:
+    """No profile record plus an expired root record is stale evidence; the
+    leftover legacy file must not turn that into a current badge."""
+    installed = hermes_home / "hermes-agent"
+    installed.mkdir()
+    root_id = str(installed.resolve())
+    install_id = hashlib.sha256(root_id.encode()).hexdigest()[:16]
+    profile = hermes_home / "profiles" / "coding"
+    profile.mkdir(parents=True)
+    _json(
+        hermes_home / "source-checks" / f"{install_id}.json",
+        identity={"root": root_id, "home": str(hermes_home.resolve()), "head": _LEGACY_HEAD},
+        ts=_NOW - 24 * 3600,
+        status={"supported": True, "behind": 2, "updateAvailable": True},
+    )
+    _json(hermes_home / ".update_check", ts=_NOW - 60, behind=0, head=_LEGACY_HEAD)
+
+    with closing(Collector(hermes_home, clock=lambda: _NOW)) as collector:
+        info = collector._read_source_check_info(
+            launch_home=profile.resolve(), installed_commit=_LEGACY_HEAD
+        )
+
+    assert (info["update_check_status"], info["updates_behind"]) == ("stale", 0)
+
+
+def test_failed_launch_home_check_yields_to_current_root_evidence(hermes_home: Path) -> None:
+    """A recent failed profile check proves nothing about the install; an
+    in-window successful root check for the same install and HEAD still does."""
+    installed = hermes_home / "hermes-agent"
+    installed.mkdir()
+    root_id = str(installed.resolve())
+    install_id = hashlib.sha256(root_id.encode()).hexdigest()[:16]
+    profile = hermes_home / "profiles" / "coding"
+    profile.mkdir(parents=True)
+    _json(
+        profile / "source-checks" / f"{install_id}.json",
+        identity={"root": root_id, "home": str(profile.resolve()), "head": _LEGACY_HEAD},
+        ts=_NOW - 300,
+        status={"supported": True, "error": "network unreachable"},
+    )
+    root_check = hermes_home / "source-checks" / f"{install_id}.json"
+    _json(
+        root_check,
+        identity={"root": root_id, "home": str(hermes_home.resolve()), "head": _LEGACY_HEAD},
+        ts=_NOW - 20 * 3600,
+        status={"supported": True, "behind": 2, "updateAvailable": True},
+    )
+
+    with closing(Collector(hermes_home, clock=lambda: _NOW)) as collector:
+        assert (
+            collector._matching_source_check(profile.resolve(), installed, _LEGACY_HEAD)[0]
+            == "unavailable"
+        )
+        info = collector._read_source_check_info(
+            launch_home=profile.resolve(), installed_commit=_LEGACY_HEAD
+        )
+        assert (info["update_check_status"], info["updates_behind"]) == ("current", 2)
+
+        root_check.unlink()
+        info = collector._read_source_check_info(
+            launch_home=profile.resolve(), installed_commit=_LEGACY_HEAD
+        )
+        assert info["update_check_status"] == "unavailable"
+
+
 def test_source_check_prefers_fresh_alternative_to_expired_canonical_record(
     hermes_home: Path,
 ) -> None:

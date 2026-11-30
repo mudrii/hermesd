@@ -54,6 +54,13 @@ from hermesd.theme import Theme, load_theme
 from tests.conftest import render_to_str
 
 
+def _join_finished(thread: threading.Thread | None, timeout: float = 5.0) -> None:
+    """Join a background worker and fail loudly if it is still running."""
+    assert thread is not None
+    thread.join(timeout=timeout)
+    assert not thread.is_alive(), "background thread did not finish in time"
+
+
 def test_panel_name_constants_resolve():
     assert PANEL_NAMES[_LOG_PANEL_NUM] == "Logs"
     assert PANEL_NAMES[_SESSIONS_PANEL_NUM] == "Sessions"
@@ -770,7 +777,7 @@ def test_build_detail_layout_uses_session_message_search(populated_hermes_home: 
     monkeypatch.setattr(app._collector, "search_session_ids_by_message", fake_search)
     layout = app._build_layout()
     assert "[2] Sessions" in render_to_str(layout["body"].renderable)
-    app._message_search_thread.join(timeout=1)
+    _join_finished(app._message_search_thread)
     assert called["query"] == "response"
     assert app._state.session_message_match_query == "response"
     assert app._state.session_message_match_ids == {"sess_001"}
@@ -793,7 +800,7 @@ def test_build_detail_layout_does_not_block_on_session_message_search(
     layout = app._build_layout()
 
     assert "[2] Sessions" in render_to_str(layout["body"].renderable)
-    app._message_search_thread.join(timeout=1)
+    _join_finished(app._message_search_thread)
     app.close()
 
 
@@ -811,7 +818,7 @@ def test_session_message_search_error_is_distinct_from_no_matches(
 
     monkeypatch.setattr(app._collector, "search_session_ids_by_message", fail_search)
     app._build_layout()
-    app._message_search_thread.join(timeout=1)
+    _join_finished(app._message_search_thread)
 
     assert app._input_error == "message search error: RuntimeError"
     assert app._state.session_message_match_query == "response"
@@ -843,7 +850,7 @@ def test_close_cancels_inflight_message_search_without_state_write(
     close_thread.start()
     assert app._closed.wait(timeout=1)
     release.set()
-    close_thread.join(timeout=1)
+    close_thread.join(timeout=5)
 
     assert not close_thread.is_alive()
     assert app._state.session_message_match_query == ""
@@ -1617,6 +1624,7 @@ def test_collector_loop_updates_state_on_successful_collect(populated_hermes_hom
     thread.start()
     assert collect_called.wait(timeout=5), "collector loop never invoked collect"
     thread.join(timeout=5)
+    assert not thread.is_alive()
 
     assert app._state.health.total_sources == 1
     assert app._state.health.ok_sources == 1
@@ -1694,7 +1702,7 @@ def test_set_state_preserves_message_search_results_across_refresh(
     app._view.filter_query = "message:response"
     monkeypatch.setattr(app._collector, "search_session_ids_by_message", lambda query: {"sess_001"})
     app._build_layout()
-    app._message_search_thread.join(timeout=1)
+    _join_finished(app._message_search_thread)
     assert app._state.session_message_match_query == "response"
 
     app._set_state(app._collector.collect())  # fresh state has no search results
@@ -1720,7 +1728,7 @@ def test_completed_message_search_is_not_rerun_on_next_render(
 
     monkeypatch.setattr(app._collector, "search_session_ids_by_message", counting_search)
     app._build_layout()
-    app._message_search_thread.join(timeout=1)
+    _join_finished(app._message_search_thread)
 
     app._build_layout()  # results now available; no new search should start
 
@@ -1747,12 +1755,12 @@ def test_message_search_reruns_after_refresh_with_unchanged_query(
 
     monkeypatch.setattr(app._collector, "search_session_ids_by_message", search)
     app._build_layout()
-    app._message_search_thread.join(timeout=1)
+    _join_finished(app._message_search_thread)
     assert app._state.session_message_match_ids == {"sess_001"}
 
     app._set_state(app._collector.collect())  # data refresh, query unchanged
     app._build_layout()
-    app._message_search_thread.join(timeout=1)
+    _join_finished(app._message_search_thread)
 
     assert calls == ["response", "response"]
     assert app._state.session_message_match_query == "response"
@@ -1776,12 +1784,12 @@ def test_message_search_refresh_drops_removed_matches(
 
     monkeypatch.setattr(app._collector, "search_session_ids_by_message", search)
     app._build_layout()
-    app._message_search_thread.join(timeout=1)
+    _join_finished(app._message_search_thread)
     assert app._state.session_message_match_ids == {"sess_001", "sess_002"}
 
     app._set_state(app._collector.collect())
     app._build_layout()
-    app._message_search_thread.join(timeout=1)
+    _join_finished(app._message_search_thread)
 
     assert app._state.session_message_match_query == "response"
     assert app._state.session_message_match_ids == set()
@@ -1809,13 +1817,13 @@ def test_failed_message_search_retries_on_next_refresh(
 
     monkeypatch.setattr(app._collector, "search_session_ids_by_message", search)
     app._build_layout()
-    app._message_search_thread.join(timeout=1)
+    _join_finished(app._message_search_thread)
     assert app._input_error == "message search error: RuntimeError"
     assert app._state.session_message_match_ids == set()
 
     app._set_state(app._collector.collect())
     app._build_layout()
-    app._message_search_thread.join(timeout=1)
+    _join_finished(app._message_search_thread)
 
     assert calls == ["response", "response"]
     assert app._input_error is None
@@ -1841,7 +1849,7 @@ def test_failed_message_search_does_not_retry_without_refresh(
 
     monkeypatch.setattr(app._collector, "search_session_ids_by_message", fail_search)
     app._build_layout()
-    app._message_search_thread.join(timeout=1)
+    _join_finished(app._message_search_thread)
 
     app._build_layout()
     app._build_layout()
@@ -1905,7 +1913,7 @@ def test_message_search_worker_applies_latest_query_after_requery(
     app._view.filter_query = "message:second"
     app._build_layout()
     release.set()
-    app._message_search_thread.join(timeout=2)
+    _join_finished(app._message_search_thread)
 
     assert app._message_search_thread is first_thread
     assert calls == ["first", "second"]
@@ -1930,12 +1938,12 @@ def test_later_successful_search_clears_previous_search_error(
     monkeypatch.setattr(app._collector, "search_session_ids_by_message", search)
     app._view.filter_query = "message:bad"
     app._build_layout()
-    app._message_search_thread.join(timeout=1)
+    _join_finished(app._message_search_thread)
     assert app._input_error == "message search error: RuntimeError"
 
     app._view.filter_query = "message:good"
     app._build_layout()
-    app._message_search_thread.join(timeout=1)
+    _join_finished(app._message_search_thread)
 
     assert app._input_error is None
     assert app._state.session_message_match_query == "good"
@@ -2233,11 +2241,12 @@ def test_ensure_search_runs_query_queued_while_old_thread_lingers(
     try:
         app._ensure_session_message_search("second")
         assert app._message_search_thread is not stale_thread
-        app._message_search_thread.join(timeout=2)
+        _join_finished(app._message_search_thread)
     finally:
         linger.set()
-        stale_thread.join(timeout=2)
+        stale_thread.join(timeout=5)
 
+    assert not stale_thread.is_alive()
     assert calls == ["second"]
     assert app._state.session_message_match_query == "second"
     app.close()
@@ -2258,12 +2267,12 @@ def test_message_search_worker_releases_slot_when_it_exits(
     monkeypatch.setattr(app._collector, "search_session_ids_by_message", recording_search)
 
     app._ensure_session_message_search("first")
-    app._message_search_thread.join(timeout=2)
+    _join_finished(app._message_search_thread)
     first_thread = app._message_search_thread
     assert first_thread.is_alive() is False
 
     app._ensure_session_message_search("second")
-    app._message_search_thread.join(timeout=2)
+    _join_finished(app._message_search_thread)
 
     assert calls == ["first", "second"]
     assert app._state.session_message_match_query == "second"

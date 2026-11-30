@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from hermesd.collect.api_runs import _read_api_runs
+from hermesd.collect.api_runs import _read_api_run_readout
 from hermesd.collect.common import _coerce_bool, _coerce_finite_float_or_none, _coerce_pid
 from hermesd.collect.config import (
     _absolute_timestamp,
@@ -20,9 +20,9 @@ from hermesd.collect.config import (
 from hermesd.collect.cron import (
     _claim_owner_pid,
     _read_cron_bot_chat,
-    _read_cron_delivery_queue,
+    _read_cron_delivery_readout,
 )
-from hermesd.collect.curator import _claim_pid, _days_remaining, _duration_or_none
+from hermesd.collect.curator import _claim_owner, _days_remaining, _duration_or_none
 from hermesd.collect.gateway import (
     _dead_target_marked_at,
     _loop_tick_probe_plan,
@@ -52,7 +52,7 @@ from hermesd.collect.recovery import _read_db_recovery
 from hermesd.collect.sessions import _holder_pid, _url_origin
 from hermesd.collect.skills import _assess_mcp_cache_entry
 from hermesd.collect.sqlite_util import _count_by
-from hermesd.collect.system import _fingerprint_start_epoch
+from hermesd.collect.system import _fingerprint_start_epoch, _observed_process_start_times
 from hermesd.collector import Collector
 from hermesd.db import HermesDB
 from hermesd.file_cache import _MAX_CACHED_PATHS, LastGoodFileCache
@@ -280,8 +280,8 @@ def test_sql_and_aggregation_edge_cases(tmp_path: Path) -> None:
         conn.execute("INSERT INTO run_idempotency VALUES ('s', 'r0', 0, 1000.0)")
         conn.execute("INSERT INTO run_idempotency VALUES ('s', 'r1', 900.0, 1000.0)")
         conn.commit()
-        res = _read_api_runs(
-            conn, now=1100.0, db_size_bytes=api_db.stat().st_size, pid_exists=lambda _p: False
+        res = _read_api_run_readout(conn, now=1100.0, db_size_bytes=api_db.stat().st_size).at(
+            1100.0, lambda _p: False, _observed_process_start_times
         )
     finally:
         conn.close()
@@ -324,7 +324,7 @@ def test_cron_delivery_and_bot_chat_counts_independent_of_8_key_cap(tmp_path: Pa
         conn.commit()
     finally:
         conn.close()
-    summary = _read_cron_delivery_queue(db_path, now=1_795_824_100.0)
+    summary = _read_cron_delivery_readout(db_path, now=1_795_824_100.0).at(1_795_824_100.0)
     assert len(summary.status_counts) == 8
     assert summary.pending_count == 1
 
@@ -390,7 +390,7 @@ def test_misc_phase4_fixes(tmp_path: Path) -> None:
     assert _holder_pid("pid=" + "9" * 5000) == 0
     assert _claim_owner_pid({"host": "h", "pid": "0"}, "h") is None
     assert _claim_owner_pid({"host": "h", "pid": "9" * 5000}, "h") is None
-    assert _claim_pid("9" * 5000) is None
+    assert _claim_owner("9" * 5000)[0] is None
 
     # AUD-028: recovery finds exact ledger/locks even with >200 sibling files
     rec_home = tmp_path / "rec_home"

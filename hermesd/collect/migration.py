@@ -94,12 +94,6 @@ def _explicit_multiplex_flag(cfg: JsonMapping) -> bool | None:
     return bool(value)
 
 
-def _multiplex_flag_on(cfg: JsonMapping) -> bool:
-    """The explicit opt-in only, as upstream's ``_read_multiplex_flag`` reads it
-    (``gateway_migrate.py:335-340``)."""
-    return _explicit_multiplex_flag(cfg) is True
-
-
 def _recorded_home(value: object) -> str:
     """A recorded path, whitespace-collapsed, redacted, and length-capped — never resolved."""
     return _excerpt(value or "", _RECORDED_HOME_CHARS)

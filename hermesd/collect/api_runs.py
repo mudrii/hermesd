@@ -54,7 +54,6 @@ from hermesd.collect.sqlite_util import (
 )
 from hermesd.collect.system import (
     _fingerprint_start_epoch,
-    _observed_process_start_times,
     _worker_identity,
 )
 from hermesd.models import ApiRunReservation, ApiRunReservationsState, ApiRunStatus, WorkerIdentity
@@ -160,18 +159,6 @@ class _ApiRunReadout:
                 "oldest_age_seconds": _age_seconds(self.oldest_epoch, now),
             }
         )
-
-
-def _read_api_runs(
-    conn: sqlite3.Connection,
-    *,
-    now: float,
-    db_size_bytes: int,
-    pid_exists: Callable[[int], bool],
-) -> ApiRunReservationsState:
-    return _read_api_run_readout(conn, now=now, db_size_bytes=db_size_bytes).at(
-        now, pid_exists, _observed_process_start_times
-    )
 
 
 def _read_api_run_readout(

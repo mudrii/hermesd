@@ -245,7 +245,6 @@ class DashboardApp:
         if log_tail_bytes <= 0:
             raise ValueError("log_tail_bytes must be positive")
         self._refresh_rate = refresh_rate
-        self._no_color = no_color
         self._collector = Collector(
             hermes_home,
             profile_name=profile_name,

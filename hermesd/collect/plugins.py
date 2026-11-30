@@ -482,20 +482,6 @@ class RemovedCatalogIndex:
         return None
 
 
-def removed_catalog_match(
-    *candidates: str,
-    removed: list[RemovedCatalogEntry],
-) -> RemovedCatalogEntry | None:
-    """The first kill-list row matching any candidate name or repo.
-
-    Mirrors ``find_removed`` (``plugin_catalog.py:198-211``) via
-    ``removed_annotation`` (``plugins_cmd_catalog.py:96-103``): a candidate
-    matches a row by exact name or by normalized repo; a row without a repo
-    matches by name only.
-    """
-    return RemovedCatalogIndex.from_rows(removed).match(*candidates)
-
-
 def catalog_update_available(
     catalog_sha: str, catalog_pin: str | None, cache_entry: CatalogCacheEntry | None
 ) -> bool:

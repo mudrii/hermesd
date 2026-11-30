@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+import time
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -91,6 +92,53 @@ def test_installed_version_keeps_valid_stamp_when_git_is_unavailable(
     with closing(Collector(hermes_home)) as collector:
         monkeypatch.setattr(collector, "_read_installed_git_version", lambda _install: ("", ""))
         assert collector.collect().gateway.hermes_version == "0.23.5"
+
+
+def test_installed_git_version_survives_a_timed_out_tag_scan_for_the_same_commit(
+    hermes_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A slow ``git for-each-ref`` (busy repo, thousands of packs) yields only the
+    commit. For the commit already resolved to a release, the header must keep
+    that release name instead of flipping to ``git.<sha>`` until the retry."""
+    install = hermes_home / "hermes-agent"
+    git_dir = install / ".git"
+    git_dir.mkdir(parents=True)
+    (git_dir / "HEAD").write_text(f"{_COMMIT}\n", encoding="utf-8")
+    other = "b" * 40
+    probes = iter(
+        [
+            ("0.23.5+2", _COMMIT),
+            ("", _COMMIT),
+            ("", other),
+            ("0.23.6", _COMMIT),
+            ("0.24.0", other),
+            ("", other),
+        ]
+    )
+    monkeypatch.setattr(
+        collector_module,
+        "_read_installed_git_identity",
+        lambda *_args, **_kwargs: next(probes),
+    )
+    now = [_NOW]
+    with closing(Collector(hermes_home, clock=lambda: now[0])) as collector:
+        assert collector.collect().gateway.hermes_version == "0.23.5+2"
+        # A fetch rewrites packed-refs: the signature changes and git re-runs,
+        # but the tag scan times out and only the unchanged commit comes back.
+        (git_dir / "packed-refs").write_text("# pack-refs\n", encoding="utf-8")
+        assert collector.collect().gateway.hermes_version == "0.23.5+2"
+        # A different commit has no resolved release to fall back to.
+        now[0] += 60
+        assert collector.collect().gateway.hermes_version == f"git.{other[:8]}"
+        # Once the scan succeeds again the fresh release name wins.
+        now[0] += 60
+        assert collector.collect().gateway.hermes_version == "0.23.6"
+        # The retained name follows the newest resolved commit, not the first.
+        (git_dir / "packed-refs").write_text("# pack-refs with: peeled\n", encoding="utf-8")
+        assert collector.collect().gateway.hermes_version == "0.24.0"
+        (git_dir / "packed-refs").write_text("# pack-refs with: peeled sorted\n", encoding="utf-8")
+        assert collector.collect().gateway.hermes_version == "0.24.0"
 
 
 def test_installed_git_checks_metadata_before_starting_git(
@@ -291,13 +339,20 @@ def test_fresh_version_evidence_reaches_gateway_after_runtime_read_failure(
     install.mkdir()
     (install / "pyproject.toml").write_text('[project]\nversion = "0.23.4"\n', encoding="utf-8")
     _write_json(runtime, gateway_state="stopped")
-    _write_json(cache, behind=previous_behind, channel="previous", sourceVersion="0.23.4")
+    _write_json(
+        cache,
+        ts=time.time(),
+        behind=previous_behind,
+        channel="previous",
+        sourceVersion="0.23.4",
+    )
 
     with closing(Collector(hermes_home)) as collector:
         assert collector.collect().version_behind == previous_behind
         runtime.write_text("{", encoding="utf-8")
         _write_json(
             cache,
+            ts=time.time(),
             behind=current_behind,
             updateAvailable=current_behind == -1,
             channel="stable",

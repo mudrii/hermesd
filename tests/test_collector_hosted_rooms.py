@@ -761,6 +761,47 @@ def test_primary_peer_counts_treat_nonfinite_expiries_as_expired(
         assert refreshed.peer_reservation_count == fillers + 7
 
 
+@pytest.mark.parametrize(
+    ("moving_expiry", "leases_before"),
+    [(float("inf"), 1), (float("-inf"), 1), (_NOW - 60, 1), (_NOW + 60, 2)],
+)
+def test_pending_handoff_leases_treat_nonfinite_expiries_as_expired(
+    hermes_home: Path, moving_expiry: float, leases_before: int
+) -> None:
+    """A fenced room's lease is hidden only when standalone counted it live."""
+    shared = hermes_home / "shared-state.db"
+    with closing(sqlite3.connect(shared)) as conn, conn:
+        create_shared_state_db(conn)
+        for room_id in ("moving", "other"):
+            insert_hosted_room(conn, room_id)
+            insert_hosted_room_event(conn, room_id, 1, "room.created")
+        conn.execute(
+            "CREATE TABLE hosted_room_driver_leases "
+            "(room_id TEXT PRIMARY KEY, expires_at REAL, released_at REAL)"
+        )
+        conn.executemany(
+            "INSERT INTO hosted_room_driver_leases VALUES (?, ?, NULL)",
+            [("moving", moving_expiry), ("other", _NOW + 60)],
+        )
+
+    with closing(Collector(hermes_home, clock=lambda: _NOW)) as collector:
+        before = collector.collect().operations.hosted_rooms
+        with closing(sqlite3.connect(shared)) as conn, conn:
+            conn.execute(
+                "UPDATE hosted_rooms SET authority_gateway_id = 'install:gateway-store' "
+                "WHERE room_id = 'moving'"
+            )
+            conn.execute(
+                "CREATE TABLE hosted_room_gateway_handoffs "
+                "(room_id TEXT PRIMARY KEY, handed_at REAL NOT NULL)"
+            )
+        after = collector.collect().operations.hosted_rooms
+
+    assert before.driver_active_lease_count == leases_before
+    assert after.pending_handoff_count == 1
+    assert after.driver_active_lease_count == 1
+
+
 def test_hosted_rooms_tolerates_a_legacy_schema_without_event_bytes(hermes_home: Path):
     conn = sqlite3.connect(str(hermes_home / "shared-state.db"))
     try:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -148,7 +149,7 @@ def test_collect_logs_discovers_mcp_and_workspace_streams(hermes_home: Path):
     state = c.collect()
 
     streams = {stream.name: stream for stream in state.logs.streams}
-    for _, (stream_name, message) in extra_logs.items():
+    for stream_name, message in extra_logs.values():
         assert stream_name in streams
         assert streams[stream_name].lines[0].message == message
     c.close()
@@ -380,14 +381,31 @@ def test_latest_log_mtime_skips_nonfiles_and_empty(tmp_path: Path):
     assert _latest_log_mtime(empty) is None
 
 
-def test_log_line_pattern_matches_pathological_line_quickly():
+def test_log_line_pattern_quantifiers_are_bounded():
+    """Only the trailing message group may repeat without bound.
+
+    Every other quantifier has a finite maximum, so the amount of backtracking
+    is capped by the pattern itself rather than by the length of the line; the
+    old `\\s*-\\s*([^-]+?)\\s*-\\s*` form backtracked cubically on spaces.
+    """
+    source = _LOG_LINE_PATTERN.pattern
+    assert source.endswith("(.*)")
+    head = source.removesuffix("(.*)")
+    assert "*" not in head
+    assert "+" not in head
+    assert re.search(r"\{\d*,\}", head) is None
+
+
+def test_log_line_pattern_rejects_pathological_line():
     line = "2024-01-01 00:00:00 - " + " " * 20000
 
     start = time.perf_counter()
-    _LOG_LINE_PATTERN.match(line)
+    match = _LOG_LINE_PATTERN.match(line)
     elapsed = time.perf_counter() - start
 
-    assert elapsed < 0.05
+    assert match is None
+    # Generous ceiling: the cubic form took minutes; the bounded form is linear.
+    assert elapsed < 2.0
 
 
 @pytest.mark.parametrize(
