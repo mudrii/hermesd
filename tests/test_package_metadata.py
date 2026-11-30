@@ -120,18 +120,20 @@ def test_flake_version_matches_project_version() -> None:
             re.MULTILINE,
         )
     )
-    assert {"nixpkgs", "nixpkgsIntelDarwin"} <= input_urls.keys()
+    assert input_urls.keys() == {"nixpkgs"}
     assert all(re.fullmatch(r"NixOS/nixpkgs/[0-9a-f]{40}", url) for url in input_urls.values())
 
-    # Intel Darwin retains its supported package set without holding the other
-    # three systems back from the primary nixpkgs input.
-    assert re.search(
-        r'if system == "x86_64-darwin"\s*'
-        r"then import nixpkgsIntelDarwin .*?"
-        r"else nixpkgs\.legacyPackages\.\$\{system\}",
-        flake_text,
-        re.DOTALL,
-    )
+    # Intel macOS (x86_64-darwin) was dropped when its last supported Nixpkgs
+    # release (26.05) reached end of security support (AUD-015); every
+    # remaining system uses the one commit-pinned nixpkgs input.
+    systems = re.search(r"systems = \[(.*?)\];", flake_text, re.DOTALL)
+    assert systems is not None
+    assert re.findall(r'"([^"]+)"', systems.group(1)) == [
+        "aarch64-darwin",
+        "aarch64-linux",
+        "x86_64-linux",
+    ]
+    assert "x86_64-darwin" not in flake_text
 
 
 def test_readme_images_use_package_metadata_safe_urls() -> None:

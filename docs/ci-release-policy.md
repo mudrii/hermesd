@@ -14,7 +14,7 @@ and their evidence live in [`dependency-decisions.md`](dependency-decisions.md).
 | Tests | CI `test` matrix + `macos` job | behavior on Python 3.11–3.14 and macOS, run in parallel with `pytest-xdist`; coverage and its 96% floor are measured once, on Python 3.11 |
 | Package | CI `package` job | wheel/sdist build, exact-pin metadata, install + behavior smoke, twine |
 | Docker | CI `docker` job | image builds; installed CLI and git-checkpoint support work |
-| Nix | CI `nix` matrix (Linux + macOS, x86_64 + arm64) | flake builds the package, runs its pytest suite, smokes the installed CLI and Git checkpoint collection |
+| Nix | CI `nix` matrix (x86_64 and arm64 Linux, Apple silicon macOS) | flake builds the package, runs its pytest suite, smokes the installed CLI and Git checkpoint collection |
 | Workflow lint | CI `workflow-lint` job | pinned `actionlint` (with pinned `shellcheck`) and `zizmor` find no workflow defects; accepted zizmor rules are justified in `.github/zizmor.yml` |
 | Dependency review | CI `dependency-review` job (pull requests) | changed runtime, development, and unknown-scope dependencies meet the vulnerability policy |
 | **CI gate** | CI `gate` job | single aggregate required check: every expected job succeeded or every intentionally omitted job was skipped |
@@ -114,16 +114,13 @@ after creation. They do not prove protected-`main` ancestry; the
   environment. Docker installs that lock. Nix deliberately uses the versions
   in its commit-pinned nixpkgs package set and validates that set independently
   with the full tests and installed CLI/Git smoke checks.
-- Intel macOS uses the separately pinned `nixpkgs-26.05-darwin` package set;
-  the primary Nixpkgs revision no longer supports `x86_64-darwin`. All four
-  systems remain required in CI. **Decision deadline (AUD-015, reviewed
-  2026-11-28):** upstream security support for `nixpkgs-26.05-darwin` ends
-  2026-12-31. Before 2026-12-31, either migrate `nixpkgsIntelDarwin` to a
-  supported Intel Darwin source or drop `x86_64-darwin` from `flake.nix` and
-  `.github/workflows/ci.yml` (`macos-15-intel`). Nixpkgs 26.05 is the final
-  upstream release supporting this target. The platform decision is still
-  open. The Intel job passed on the protected `main` release checkpoint `0181e7e`.
-  [Nixpkgs 26.05 support announcement](https://nixos.org/blog/announcements/2026/nixos-2605/) · [Intel Nix CI job](https://github.com/mudrii/hermesd/actions/runs/46283740934/job/141411579844)
+- **Intel macOS is not a Nix flake target (AUD-015, decided 2026-11-30).**
+  Nixpkgs 26.05 was the final upstream release supporting `x86_64-darwin`,
+  and its security support ends 2026-12-31, so no supported package set
+  remained to migrate to. The flake now offers `aarch64-darwin`,
+  `aarch64-linux`, and `x86_64-linux` from one commit-pinned nixpkgs input,
+  and CI requires all three. Intel Mac users install the PyPI package, whose
+  pure-Python wheel and pinned dependencies remain supported there.
 - Dependabot opens weekly PRs for GitHub Actions and uv (minor/patch grouped,
   majors separate) and Docker, after a seven-day cooldown on every ecosystem.
   Docker updates never move the `python` base image across minor or major
