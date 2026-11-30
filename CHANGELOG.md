@@ -7,6 +7,10 @@ and this project uses date-based versions in `YYYY.M.D` form.
 
 ## [Unreleased]
 
+### Changed
+
+- **Runtime dependency:** `pydantic` 2.13.4 → 2.14.1 (`pydantic-core` 2.46.4 → 2.50.1). The exact published pin and `uv.lock` move together.
+
 ## [2026.11.29] - 2026-11-29
 
 [Release notes and verification](docs/releases/2026.11.29.md)

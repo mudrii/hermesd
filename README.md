@@ -688,7 +688,7 @@ This source tree declares three exact direct runtime dependencies:
 |---------|---------|---------|
 | `rich` | `==14.3.3` | TUI rendering (Live, Layout, Panel, Table, Text) |
 | `pyyaml` | `==6.0.3` | Reading config.yaml |
-| `pydantic` | `==2.13.4` | Data models and validation |
+| `pydantic` | `==2.14.1` | Data models and validation |
 
 These direct pins do not freeze every transitive dependency in a fresh PyPI installation. Development and Docker use `uv.lock`; Nix uses its separately validated pinned package set. See the [dependency and release policy](docs/ci-release-policy.md#dependency-policy-ci-06070813) for update and validation requirements. hermesd does not depend on or import the Hermes Agent package.
 
