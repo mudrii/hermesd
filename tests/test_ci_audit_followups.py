@@ -126,21 +126,21 @@ def _run_gate(
     [
         (
             "changes=success dependency-review=success static=success security=success "
-            "test=success macos=success package=success docker=success nix=success",
+            "test=success macos=success package=success workflow-lint=success docker=success nix=success",
             True,
             True,
             True,
         ),
         (
             "changes=success dependency-review=success static=success security=success "
-            "test=success macos=success package=success docker=skipped nix=skipped",
+            "test=success macos=success package=success workflow-lint=success docker=skipped nix=skipped",
             False,
             False,
             True,
         ),
         (
             "changes=success dependency-review=skipped static=success security=success "
-            "test=success macos=success package=success docker=success nix=success",
+            "test=success macos=success package=success workflow-lint=success docker=success nix=success",
             True,
             True,
             False,
@@ -167,38 +167,45 @@ def test_ci_gate_accepts_only_the_expected_success_or_skip_states(
     [
         (
             "changes=failure dependency-review=success static=success security=success "
-            "test=success macos=success package=success docker=skipped nix=skipped",
+            "test=success macos=success package=success workflow-lint=success docker=skipped nix=skipped",
             False,
             False,
             True,
         ),
         (
             "changes=success dependency-review=cancelled static=success security=success "
-            "test=success macos=success package=success docker=skipped nix=skipped",
+            "test=success macos=success package=success workflow-lint=success docker=skipped nix=skipped",
             False,
             False,
             True,
         ),
         (
             "changes=success dependency-review= static=success security=success test=success "
-            "macos=success package=success docker=skipped nix=skipped",
+            "macos=success package=success workflow-lint=success docker=skipped nix=skipped",
             False,
             False,
             True,
         ),
         (
             "changes=success dependency-review=skipped static=success security=success "
-            "test=success macos=success package=success docker=success nix=skipped",
+            "test=success macos=success package=success workflow-lint=success docker=success nix=skipped",
             False,
             False,
             False,
         ),
         (
             "changes=success dependency-review=success static=success security=success "
-            "test=success macos=success package=success docker=skipped nix=skipped",
+            "test=success macos=success package=success workflow-lint=success docker=skipped nix=skipped",
             False,
             False,
             False,
+        ),
+        (
+            "changes=success dependency-review=success static=success security=success "
+            "test=success macos=success package=success workflow-lint=failure docker=skipped nix=skipped",
+            False,
+            False,
+            True,
         ),
     ],
 )
@@ -216,6 +223,51 @@ def test_ci_gate_rejects_failed_missing_cancelled_and_unexpected_outcomes(
     )
     assert completed.returncode != 0
     assert "::error::" in completed.stdout
+
+
+ACTIONLINT_VERSION = "1.7.12.25"
+SHELLCHECK_VERSION = "0.11.0.1"
+ZIZMOR_VERSION = "1.33.1"
+
+
+def test_workflow_lint_is_pinned_required_and_uses_no_new_actions() -> None:
+    ci = _workflow(".github/workflows/ci.yml")
+    job = ci["jobs"]["workflow-lint"]
+    assert job["runs-on"] == "ubuntu-24.04"
+    assert isinstance(job["timeout-minutes"], int)
+    assert "permissions" not in job  # inherits top-level contents: read
+    commands = [step["run"] for step in job["steps"] if "run" in step]
+    assert commands == [
+        f"uvx --from actionlint-py=={ACTIONLINT_VERSION} "
+        f"--with shellcheck-py=={SHELLCHECK_VERSION} actionlint",
+        f"uvx zizmor=={ZIZMOR_VERSION} --offline --config .github/zizmor.yml .",
+    ]
+    uses = {step["uses"].split("@")[0] for step in job["steps"] if "uses" in step}
+    assert uses == {"actions/checkout", "./.github/actions/locked-env"}
+
+    gate = ci["jobs"]["gate"]
+    assert "workflow-lint" in gate["needs"]
+    assert "workflow-lint=${{ needs.workflow-lint.result }}" in gate["steps"][0]["env"]["RESULTS"]
+
+
+def test_zizmor_config_documents_every_accepted_finding() -> None:
+    config_text = Path(".github/zizmor.yml").read_text()
+    config = yaml.safe_load(config_text)
+    # Each accepted audit is narrowly scoped and carries a written reason.
+    assert set(config["rules"]) == {"self-repository"}
+    assert config["rules"]["self-repository"] == {"disable": True}
+    assert "actionlint" in config_text
+
+
+def test_python_canary_is_non_blocking_and_outside_the_gate() -> None:
+    ci = _workflow(".github/workflows/ci.yml")
+    canary = ci["jobs"]["python-canary"]
+    assert canary["continue-on-error"] is True
+    assert isinstance(canary["timeout-minutes"], int)
+    assert "python-canary" not in ci["jobs"]["gate"]["needs"]
+    assert "python-canary" not in ci["jobs"]["gate"]["steps"][0]["env"]["RESULTS"]
+    commands = [step["run"] for step in canary["steps"] if "run" in step]
+    assert commands == ["uv run pytest tests/ -n auto -q -ra --tb=short -W error::ResourceWarning"]
 
 
 def test_dependabot_group_uses_group_update_type_values() -> None:
@@ -242,6 +294,12 @@ def test_nix_build_uses_supported_build_tooling_and_runtime_git() -> None:
     assert "python.pkgs.pytestCheckHook" in flake
     assert "python.pkgs.packaging" in flake
     assert 'pytestFlags = [ "tests" ];' in flake
+    # pytest-xdist's nixpkgs setup hook appends --numprocesses=$NIX_BUILD_CORES,
+    # so the checkPhase suite runs in parallel without a hard-coded -n.
+    check_inputs = re.search(r"nativeCheckInputs = \[(.*?)\];", flake, re.DOTALL)
+    assert check_inputs is not None
+    assert "python.pkgs.pytest-xdist" in check_inputs.group(1)
+    assert "dontUsePytestXdist" not in flake
     assert "pkgs.git" in flake
     assert "makeWrapperArgs" in flake
     assert "pkgs.lib.makeBinPath [ pkgs.git ]" in flake

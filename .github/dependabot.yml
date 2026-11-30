@@ -1,4 +1,7 @@
 version: 2
+# Every ecosystem waits seven days after a release before proposing a version
+# update (supply-chain cooldown; zizmor's dependabot-cooldown audit enforces
+# the floor). Security updates are not delayed by cooldown.
 updates:
   # Routine minor/patch action bumps arrive as one grouped PR; major version
   # bumps stay separate PRs so each gets individual review (audit CI-08).
@@ -6,6 +9,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     groups:
       actions-minor-and-patch:
@@ -16,13 +21,37 @@ updates:
   # every bump through the full CI gate. Weekly PRs keep that maintenance
   # deliberate and reviewable; Dependabot security alerts and dependency
   # security updates (repository settings) are unaffected by this cadence.
+  # Minor/patch bumps are grouped; majors stay separate PRs.
+  #
+  # Not relied on: `[tool.uv] build-constraint-dependencies` (the exact
+  # hatchling build-backend set in pyproject.toml) is not a documented
+  # Dependabot update target, so bump it by hand: run `uv build -v` without
+  # the constraints, copy the "Selecting:" versions, then `uv lock` and update
+  # BUILD_CONSTRAINTS in tests/test_package_metadata.py.
   - package-ecosystem: uv
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
+    groups:
+      uv-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+  # The image's Python interpreter baseline (python:3.11-slim) changes only by
+  # deliberate decision, separate from image maintenance (CI-18): Dependabot
+  # may refresh the pinned digest, never the minor version.
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: python
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
