@@ -104,3 +104,24 @@ open Dependabot alerts. The earlier scheduled audit at `1183277` recorded the
 
 `scripts/pip_audit_gate.py` reported no known vulnerabilities with both
 changes in the lock.
+
+## 2026-11: grouped update after v2026.11.29 (Pydantic 2.14.4, PyYAML 6.0.4)
+
+**Decision: upgrade after the v2026.11.29 release.** These updates were held
+out of that release so its runtime closure stayed exactly as validated.
+Dependabot's new `uv-minor-and-patch` group then proposed them as one PR,
+which supersedes the individual pydantic 2.14.1 update:
+
+- Runtime: `pydantic` 2.13.4 → 2.14.4 (`pydantic-core` 2.46.4 → 2.50.5) and
+  `pyyaml` 6.0.3 → 6.0.4.
+- Development: `pip` 26.2.1 → 26.3, `pytest` 9.1.1 → 9.2.0, and `ruff`
+  0.16.6 → 0.17.6.
+
+Validation on Python 3.11 against `main`: 4,323 passed, 1 opt-in skip, 96.88%
+coverage. `ruff` 0.17.6, format, and strict `mypy` were clean, and
+`scripts/pip_audit_gate.py` found no known vulnerabilities. `uv lock --check`
+passed, and the built wheel's exact pins match `uv.lock` (`pydantic==2.14.4`,
+`pyyaml==6.0.4`, `rich==14.3.3`). The full CI matrix (Python 3.11–3.14, macOS,
+Docker, Nix, and the non-blocking 3.15 canary) validates it on the pull
+request.
+

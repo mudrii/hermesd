@@ -7,6 +7,10 @@ and this project uses date-based versions in `YYYY.M.D` form.
 
 ## [Unreleased]
 
+### Changed
+
+- **Runtime dependencies:** `pydantic` 2.13.4 → 2.14.4 (`pydantic-core` 2.46.4 → 2.50.5) and `pyyaml` 6.0.3 → 6.0.4. The exact published pins and `uv.lock` move together. Development tools: `pip` 26.3, `pytest` 9.2.0, `ruff` 0.17.6.
+
 ## [2026.11.29] - 2026-11-29
 
 [Release notes and verification](docs/releases/2026.11.29.md)
