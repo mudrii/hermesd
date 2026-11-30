@@ -10,6 +10,7 @@ and this project uses date-based versions in `YYYY.M.D` form.
 ### Changed
 
 - **Runtime dependencies:** `pydantic` 2.13.4 → 2.14.4 (`pydantic-core` 2.46.4 → 2.50.5) and `pyyaml` 6.0.3 → 6.0.4. The exact published pins and `uv.lock` move together. Development tools: `pip` 26.3, `pytest` 9.2.0, `ruff` 0.17.6.
+- **CI actions:** `actions/dependency-review-action` v4.7.3 → v5.0.1 and `dorny/paths-filter` v3.0.2 → v4.0.3, both pinned by commit SHA. Both majors only move the action runtime from Node 20 to Node 24, which removes the Node 20 deprecation warnings on every CI run; the inputs CI uses are unchanged. Supersedes Dependabot PRs #25 and #26.
 
 ### Removed
 
