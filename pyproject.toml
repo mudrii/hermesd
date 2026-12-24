@@ -36,7 +36,7 @@ dependencies = [
     # together with uv.lock; scripts/check_wheel_pins.py enforces the match in
     # CI by comparing wheel metadata against uv.lock.
     "rich==14.3.3",
-    "pyyaml==6.0.4",
+    "pyyaml==6.0.5",
     "pydantic==2.14.4",
 ]
 
